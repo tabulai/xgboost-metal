@@ -64,6 +64,24 @@ def test_quantile_matrix():
     compare(X, y, bins=64, rounds=3, params={"max_depth": 6}, quantile=True)
 
 
+@pytest.mark.parametrize("schedule,cert_i32,bins", [(1, 0, 256), (2, 1, 256), (2, 1, 33)])
+def test_reconstruct_bin_zero_from_tile_total(schedule, cert_i32, bins):
+    X, y = zero_heavy(rows=8193, cols=65)
+    params = {
+        "max_depth": 6,
+        "metal_features_per_group": 4,
+        "metal_histogram_rows": 2048,
+        "metal_histogram_schedule": schedule,
+        "metal_histogram_skip_first_bin": 1,
+        "metal_histogram_unit_hessian": 0,
+        "metal_histogram_i32": cert_i32,
+        "metal_split_simd_pairs": 1,
+    }
+    _, stats = compare(X, y, bins=bins, rounds=3, params=params)
+    assert all(item["tuning"]["histogram_skip_first_bin"] == 1 for item in stats)
+    assert all(item["tuning"]["root_screening"] == 1 for item in stats)
+
+
 def test_selected_by_first_bin_share():
     X, y = zero_heavy(rows=8193, cols=32)
     data = xgb.DMatrix(X, label=y)
