@@ -104,6 +104,45 @@ inline bool screen_gain(long gradient, float scale, float h_lo, float h_hi,
   return true;
 }
 
+// Convert the two unsigned 32-bit limbs, add them, and apply the scorer's
+// power-of-two scale. On the guarded normal range the scaling is exact. Each
+// conversion and the addition err by at most 2^-23 relative (RTE or RTZ).
+inline float screen_native_magnitude(long value, float scale) {
+  uint power = (as_type<uint>(scale) >> 23) & 255u;
+  if (power < 2 || power > 253) return INFINITY;
+  ulong bits = as_type<ulong>(value);
+  ulong magnitude = value < 0 ? 0ul - bits : bits;
+  float unscaled = fma(float(uint(magnitude >> 32)), 0x1p32f, float(uint(magnitude)));
+  return unscaled * as_type<float>((254u - power) << 23);
+}
+
+// Reject a poor native quotient before using it in an enclosure. The callers
+// bound the operands away from overflow and underflow. The fused residual
+// gives a relative quotient error below 2^-19 when this check passes.
+inline bool screen_native_quotient(float numerator, float denominator, thread float& quotient) {
+  quotient = fast::divide(numerator, denominator);
+  return fabs(fma(-quotient, denominator, numerator)) <= numerator * 0x1p-20f;
+}
+
+// For nonnegative lambda the curvature addition cannot cancel. The guarded
+// ranges keep G^2, G/D, its square, and G^2/D finite and normal. Converting
+// G and H, forming the quotient, and the software scorer's rounding cost
+// less than 2^-16 relative in total, including the native division error
+// budget used by screen_gain. Step outward again at the interval endpoints.
+inline bool screen_native_gain(long gradient, float scale, float hessian, float lambda,
+                               thread float& lo, thread float& hi) {
+  if (!gradient) { lo = hi = 0; return true; }
+  float g = screen_native_magnitude(gradient, scale);
+  float d = hessian + lambda;
+  if (!(lambda >= 0 && g >= 0x1p-30f && g <= 0x1p30f && d >= 0x1p-30f && d <= 0x1p30f))
+    return false;
+  float gain;
+  if (!screen_native_quotient(g * g, d, gain)) return false;
+  lo = screen_down_positive(gain * (1 - 0x1p-16f), 1);
+  hi = screen_up_positive(gain * (1 + 0x1p-16f), 1);
+  return true;
+}
+
 // Classify one child: kScreenInvalid when the exact scorer certainly rejects
 // its Hessian, kScreenUncertain when that or its gain bound is undecided.
 inline uint screen_child(long2 sums, float2 scale, constant SplitParams& p,
@@ -120,9 +159,14 @@ inline uint screen_child(long2 sums, float2 scale, constant SplitParams& p,
 
 // The parent gain is the same expression for the node total, without the
 // min_child_weight test. A nonpositive Hessian gives exactly zero.
+template <bool NativeOnly = false>
 inline bool screen_parent_gain(long2 sums, float2 scale, constant SplitParams& p,
                                thread float& lo, thread float& hi) {
   if (sums.y <= 0) { lo = hi = 0; return true; }
+  float h = screen_native_magnitude(sums.y, scale.y);
+  if (h >= 0x1p-60f && h <= 0x1p30f && screen_native_gain(sums.x, scale.x, h, p.reg_lambda, lo, hi))
+    return true;
+  if (NativeOnly) return false;
   float h_lo, h_hi;
   return screen_statistic(sums.y, scale.y, h_lo, h_hi) &&
          screen_gain(sums.x, scale.x, h_lo, h_hi, p, lo, hi);
@@ -131,9 +175,39 @@ inline bool screen_parent_gain(long2 sums, float2 scale, constant SplitParams& p
 // A certainly invalid child makes the exact scorer return before any write,
 // whatever the other child is. Otherwise enclose RN32(RN64(RN32(RN64(lg + rg))
 // - parent_gain)), using monotonicity of each rounding.
+template <bool NativeOnly = false>
 inline uint screen_candidate(long2 left, long2 right, float2 scale, float parent_lo,
                              float parent_hi, constant SplitParams& p,
                              thread float& lo, thread float& hi) {
+  if (left.y <= 0 || right.y <= 0) return kScreenInvalid;
+  // The common path evaluates G_l^2/D_l + G_r^2/D_r with a single
+  // division. The nonnegative products and sum cannot cancel. Keep every
+  // intermediate normal (or exactly zero) and finite, including the
+  // weights and their squares in the exact scorer.
+  float2 h(screen_native_magnitude(left.y, scale.y), screen_native_magnitude(right.y, scale.y));
+  if (all(h >= 0x1p-60f) && all(h <= 0x1p30f) && p.reg_lambda >= 0) {
+    float minimum = fabs(p.min_child_weight);
+    if (screen_up_positive(min(h.x, h.y) * (1 + 0x1p-19f), 1) < minimum) return kScreenInvalid;
+    float2 d = h + p.reg_lambda;
+    if (screen_down_positive(min(h.x, h.y) * (1 - 0x1p-19f), 1) >= minimum &&
+        all(d >= 0x1p-20f) && all(d <= 0x1p20f)) {
+      float2 g(screen_native_magnitude(left.x, scale.x), screen_native_magnitude(right.x, scale.x));
+      if (all((g == 0 || g >= 0x1p-20f) && g <= 0x1p20f)) {
+        float2 products = (g * g) * d.yx;
+        float gain;
+        // A 2^-16 relative allowance covers both input conversions, the
+        // products, sum, native division, and exact scorer's roundings.
+        if (screen_native_quotient(products.x + products.y, d.x * d.y, gain)) {
+          float sum_lo = gain == 0 ? 0 : screen_down_positive(gain * (1 - 0x1p-16f), 1);
+          float sum_hi = gain == 0 ? 0 : screen_up_positive(gain * (1 + 0x1p-16f), 1);
+          lo = screen_down(sum_lo - parent_hi);
+          hi = screen_up(sum_hi - parent_lo);
+          return kScreenValid;
+        }
+      }
+    }
+  }
+  if (NativeOnly) return kScreenUncertain;
   float a_lo, a_hi, b_lo, b_hi;
   uint a = screen_child(left, scale, p, a_lo, a_hi);
   if (a == kScreenInvalid) return kScreenInvalid;
@@ -463,24 +537,32 @@ constant uint kScreenLaneBins = 8;
 inline long2 screen_load_bin(device const uint* hist, ulong offset) {
   return as_type<long2>(*reinterpret_cast<device const uint4*>(hist + offset));
 }
-template <uint Mode>
-inline void screen_simd_values(device const uint* histogram, device const uint* parent_histogram,
+template <uint Mode, bool Materialize = false>
+inline void screen_simd_values(device uint* histogram, device const uint* parent_histogram,
                                ulong offset, ulong parent_offset, ulong built_offset, bool derived,
-                               uint base, uint count, thread long2* values) {
+                               uint base, uint count, uint bins, thread long2* values) {
   for (uint k = 0; k < kScreenLaneBins; ++k) {
     uint bin = base + k;
+    ulong word = ulong(bin) * 4;
     values[k] = long2(0);
-    if (bin < count)
-      values[k] = Mode != kScreenRoot && derived ?
-          screen_load_bin(parent_histogram, parent_offset + ulong(bin) * 4) -
-              screen_load_bin(histogram, built_offset + ulong(bin) * 4) :
-          screen_load_bin(histogram, offset + ulong(bin) * 4);
+    if (Mode == kScreenSubtracted && Materialize && derived && bin < bins) {
+      long2 value = screen_load_bin(parent_histogram, parent_offset + word) -
+                    screen_load_bin(histogram, built_offset + word);
+      *reinterpret_cast<device uint4*>(histogram + offset + word) = as_type<uint4>(value);
+      if (bin < count) values[k] = value;
+    } else if (bin < count) {
+      values[k] = Mode == kScreenTerminal && derived ?
+          screen_load_bin(parent_histogram, parent_offset + word) -
+              screen_load_bin(histogram, built_offset + word) :
+          screen_load_bin(histogram, offset + word);
+    }
   }
 }
 
 // Stage the candidates of `mask` whose SIMD-wide rank falls in [window,
 // window + 32) as {entry, left, right}: bit k is bin base + k forward and bit
 // 8 + k its backward (missing-left) twin, whose entry carries 0x100.
+template <bool Dense>
 inline void screen_simd_stage(uint mask, uint rank, uint window, uint base, thread const long2* values,
                               long2 preceding, long2 present, long2 total_int,
                               threadgroup uint* slot_entry, threadgroup long2* slot_left,
@@ -498,7 +580,7 @@ inline void screen_simd_stage(uint mask, uint rank, uint window, uint base, thre
       }
       ++position;
     }
-    if (mask & (1u << (k + kScreenLaneBins))) {
+    if (!Dense && (mask & (1u << (k + kScreenLaneBins)))) {
       if (position >= window && position < window + 32) {
         long2 right = present - left;
         slot_entry[position - window] = (base + k) | 0x100u;
@@ -513,12 +595,17 @@ inline void screen_simd_stage(uint mask, uint rank, uint window, uint base, thre
 
 // The node cutoff of evaluate_screened_feature for one SIMD group.
 inline float screen_simd_cutoff(float simd_lower, bool node_cut_enabled, device atomic_uint* cell, uint lane) {
-  if (node_cut_enabled && lane == 0 && simd_lower > -INFINITY)
-    atomic_fetch_max_explicit(cell, fp32_order_key(screen_safe_cutoff(simd_lower)), memory_order_relaxed);
   float cutoff = simd_lower;
   if (node_cut_enabled) {
     uint key = 0;
-    if (lane == 0) key = atomic_load_explicit(cell, memory_order_relaxed);
+    if (lane == 0) {
+      key = atomic_load_explicit(cell, memory_order_relaxed);
+      uint local = simd_lower > -INFINITY ? fp32_order_key(screen_safe_cutoff(simd_lower)) : 0u;
+      // Most features cannot raise the bound. Reserve the contended atomic
+      // update for features that can still improve the value we observed.
+      if (local > key)
+        key = max(local, atomic_fetch_max_explicit(cell, local, memory_order_relaxed));
+    }
     cutoff = max(cutoff, screen_decode_key(simd_broadcast(key, 0)));
   }
   return cutoff > -INFINITY ? screen_safe_cutoff(cutoff) : cutoff;
@@ -535,6 +622,7 @@ inline void screen_simd_statistics(device atomic_uint* statistics, uint4 local, 
 
 // A compact round: lane t screens the t-th staged candidate of this window.
 struct ScreenHeld { uint entry, kind; float hi; long2 left, right; };
+template <bool NativeOnly>
 inline ScreenHeld screen_simd_round(uint window, uint candidates, uint lane, bool screen, float2 scale,
                                     float parent_lo, float parent_hi, constant SplitParams& p,
                                     thread float& lower, thread uint4& stats,
@@ -546,21 +634,22 @@ inline ScreenHeld screen_simd_round(uint window, uint candidates, uint lane, boo
     held.left = slot_left[lane];
     held.right = slot_right[lane];
     float lo = 0, hi = 0;
-    held.kind = screen ? screen_candidate(held.left, held.right, scale, parent_lo, parent_hi, p, lo, hi) :
-                         kScreenUncertain;
+    held.kind = screen ? screen_candidate<NativeOnly>(held.left, held.right, scale, parent_lo, parent_hi, p, lo, hi) :
+                        kScreenUncertain;
     if (held.kind == kScreenValid) { held.hi = hi; lower = max(lower, lo); }
-    stats += uint4(1, uint(held.kind == kScreenValid), uint(held.kind == kScreenUncertain), 0);
+    if (!NativeOnly)
+      stats += uint4(1, uint(held.kind == kScreenValid), uint(held.kind == kScreenUncertain), 0);
   }
   return held;
 }
 
-template <uint Scorer>
+template <uint Scorer, bool Dense>
 inline void screen_simd_score(thread Split& best, thread uint& order, ScreenHeld held, Split initial,
                               uint count, uint feature, int sign, float2 scale, float2 node_bounds,
                               float parent_gain, device const float* cuts, device const float* minima,
                               constant SplitParams& p) {
   uint bin = held.entry & 0xffu;
-  bool reverse = held.entry >> 8;
+  bool reverse = !Dense && (held.entry >> 8);
   float threshold = reverse ? (bin == 0 ? minima[feature] : cuts[ulong(feature) * p.bins + bin - 1]) :
                               cuts[ulong(feature) * p.bins + bin];
   Split candidate = initial;
@@ -574,7 +663,7 @@ inline void screen_simd_score(thread Split& best, thread uint& order, ScreenHeld
   }
 }
 
-template <uint Scorer, uint Mode>
+template <uint Scorer, uint Mode, bool NativeOnly>
 inline void evaluate_screened_feature_simd(
     device uint* histogram, device const float2* scales,
     device const float* cuts, device const uint* counts, device const float* minima,
@@ -598,71 +687,97 @@ inline void evaluate_screened_feature_simd(
       ulong feature_offset = ulong(feature) * (p.bins + 1);
       parent_offset = (ulong(task.parent) * entries + feature_offset) * 4;
       built_offset = (ulong(task.built) * entries + feature_offset) * 4;
-      // The derived slot is this node's own slot (task.other == node).
-      if (Mode == kScreenSubtracted) {
-        for (uint bin = lane; bin <= p.bins; bin += 32) {
-          long2 value = screen_load_bin(parent_histogram, parent_offset + ulong(bin) * 4) -
-                        screen_load_bin(histogram, built_offset + ulong(bin) * 4);
-          *reinterpret_cast<device uint4*>(histogram + offset + ulong(bin) * 4) = as_type<uint4>(value);
-        }
+      if (Mode == kScreenSubtracted && lane == 0) {
+        ulong missing_offset = ulong(p.bins) * 4;
+        long2 value = NativeOnly ? long2(0) :
+            screen_load_bin(parent_histogram, parent_offset + missing_offset) -
+            screen_load_bin(histogram, built_offset + missing_offset);
+        *reinterpret_cast<device uint4*>(histogram + offset + missing_offset) = as_type<uint4>(value);
       }
     }
   }
   uint base = lane * kScreenLaneBins;
   long2 values[kScreenLaneBins];
-  screen_simd_values<Mode>(histogram, parent_histogram, offset, parent_offset, built_offset, derived,
-                           base, count, values);
+  // Keep the computed sibling bins in registers for the first scoring pass.
+  screen_simd_values<Mode, true>(histogram, parent_histogram, offset, parent_offset, built_offset, derived,
+                                 base, count, p.bins, values);
   long2 lane_total = 0;
   for (uint k = 0; k < kScreenLaneBins; ++k) lane_total += values[k];
   long2 inclusive = histogram_prefix(lane_total, lane);
   long2 preceding = inclusive - lane_total;
   long2 present = histogram_broadcast(inclusive, 31);
-  long2 total_int = Mode == kScreenRoot ? present + load_hist_int(histogram, offset + ulong(p.bins) * 4) :
-                                          node_sums[node];
+  // The native-only variant requires fully present input. All candidate
+  // statistics come from the forward scan and the exact node total.
+  long2 total_int = Mode == kScreenRoot ?
+      (NativeOnly ? present : present + load_hist_int(histogram, offset + ulong(p.bins) * 4)) : node_sums[node];
   long2 missing = total_int - present;
   float2 scale = scales[p.group];
   bool open = allowed[index] != 0;
-  bool has_missing = missing.x != 0 || missing.y != 0;
+  bool has_missing = !NativeOnly && (missing.x != 0 || missing.y != 0);
   float2 node_bounds = bounds[node];
-  float parent_lo = 0, parent_hi = 0;
-  bool screen = !(as_type<uint>(p.reg_alpha) & 0x7fffffffu) &&
-                !(as_type<uint>(p.max_delta_step) & 0x7fffffffu) && isfinite(p.reg_lambda) &&
-                monotone[feature] == 0 && as_type<uint>(node_bounds.x) == 0xff800000u &&
-                as_type<uint>(node_bounds.y) == 0x7f800000u &&
-                screen_parent_gain(total_int, scale, p, parent_lo, parent_hi);
   // Candidate set: forward at the first or a nonzero bin, backward (with
   // missing statistics) at the last or a nonzero bin.
-  uint candidate_mask = 0;
+  uint candidate_mask = 0, occupied = 0;
   for (uint k = 0; k < kScreenLaneBins; ++k) {
     uint bin = base + k;
     bool candidate_bin = open && bin < count;
     bool nonzero = values[k].x != 0 || values[k].y != 0;
+    if (NativeOnly) occupied += uint(nonzero);
     if (candidate_bin && (nonzero || bin == 0)) candidate_mask |= 1u << k;
     if (candidate_bin && has_missing && (nonzero || bin + 1 == count)) candidate_mask |= 1u << (k + kScreenLaneBins);
   }
   bool node_cut_enabled = Mode != kScreenRoot && sp.node_cut;
   device atomic_uint* cell = node_cut_enabled ? node_cut + sp.cut_offset + node : node_cut;
+  if (NativeOnly && !has_missing && (!open || simd_sum(occupied) <= 1)) {
+    // A feature confined to one bin leaves one child empty at every cut.
+    // Keep the parent record if all features of the node could be invalid.
+    if (lane == 0) {
+      Split result = {-INFINITY, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0};
+      if (!node_cut_enabled || !atomic_load_explicit(cell, memory_order_relaxed)) {
+        float4 stats;
+        if (Mode != kScreenRoot && sp.inherit) {
+          Split source = inherited[node / 2];
+          auto sum = split_stat_value_bits_fast(total_int.x, scale.x);
+          stats = (node & 1) ? float4(source.right_weight, cox_float_result(sum), source.right_h, 0) :
+                               float4(source.left_weight, cox_float_result(sum), source.left_h, 0);
+        } else {
+          stats = screen_parent_stats<Scorer>(total_int, scale, p, node_bounds);
+        }
+        result.left_weight = result.right_weight = result.parent_weight = stats.x;
+        result.total_g = stats.y;
+        result.total_h = stats.z;
+      }
+      output[index] = result;
+    }
+    return;
+  }
+  float parent_lo = 0, parent_hi = 0;
+  bool screen = !(as_type<uint>(p.reg_alpha) & 0x7fffffffu) &&
+                !(as_type<uint>(p.max_delta_step) & 0x7fffffffu) && isfinite(p.reg_lambda) &&
+                monotone[feature] == 0 && as_type<uint>(node_bounds.x) == 0xff800000u &&
+                as_type<uint>(node_bounds.y) == 0x7f800000u &&
+                screen_parent_gain<NativeOnly>(total_int, scale, p, parent_lo, parent_hi);
   uint candidate_count = popcount(candidate_mask);
-  uint candidate_rank = simd_prefix_exclusive_sum(candidate_count);
   uint candidates = simd_sum(candidate_count);
   if (candidates <= 64) {
     // Compact form for sparse histograms (small, deep nodes): pack the
     // candidates into lanes, so a lane screens at most two instead of
     // walking all eight of its bins in lockstep with the others.
+    uint candidate_rank = simd_prefix_exclusive_sum(candidate_count);
     float lower = -INFINITY;
     uint4 local_stats(0);
-    screen_simd_stage(candidate_mask, candidate_rank, 0, base, values, preceding, present, total_int,
+    screen_simd_stage<NativeOnly>(candidate_mask, candidate_rank, 0, base, values, preceding, present, total_int,
                       slot_entry, slot_left, slot_right);
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    ScreenHeld first = screen_simd_round(0, candidates, lane, screen, scale, parent_lo, parent_hi, p, lower,
+    ScreenHeld first = screen_simd_round<NativeOnly>(0, candidates, lane, screen, scale, parent_lo, parent_hi, p, lower,
                                          local_stats, slot_entry, slot_left, slot_right);
     ScreenHeld second = {0, kScreenInvalid, 0, long2(0), long2(0)};
     if (candidates > 32) {
       simdgroup_barrier(mem_flags::mem_threadgroup);
-      screen_simd_stage(candidate_mask, candidate_rank, 32, base, values, preceding, present, total_int,
+      screen_simd_stage<NativeOnly>(candidate_mask, candidate_rank, 32, base, values, preceding, present, total_int,
                         slot_entry, slot_left, slot_right);
       simdgroup_barrier(mem_flags::mem_threadgroup);
-      second = screen_simd_round(32, candidates, lane, screen, scale, parent_lo, parent_hi, p, lower,
+      second = screen_simd_round<NativeOnly>(32, candidates, lane, screen, scale, parent_lo, parent_hi, p, lower,
                                  local_stats, slot_entry, slot_left, slot_right);
     }
     float cutoff = screen_simd_cutoff(simd_max(lower), node_cut_enabled, cell, lane);
@@ -670,7 +785,8 @@ inline void evaluate_screened_feature_simd(
     bool second_survives = second.kind == kScreenUncertain || (second.kind == kScreenValid && second.hi >= cutoff);
     uint mine = uint(first_survives) + uint(second_survives);
     uint survivor_total = simd_sum(mine);
-    if (sp.statistics) screen_simd_statistics(statistics, uint4(local_stats.xyz, mine), survivor_total, lane);
+    if (!NativeOnly && sp.statistics)
+      screen_simd_statistics(statistics, uint4(local_stats.xyz, mine), survivor_total, lane);
     if (!survivor_total && cutoff > -INFINITY) {
       if (lane == 0) {
         Split losing = {-INFINITY, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0};
@@ -688,10 +804,10 @@ inline void evaluate_screened_feature_simd(
     uint order = 0xffffffffu;
     int sign = monotone[feature];
     if (first_survives)
-      screen_simd_score<Scorer>(best, order, first, initial, count, feature, sign, scale, node_bounds,
+      screen_simd_score<Scorer, NativeOnly>(best, order, first, initial, count, feature, sign, scale, node_bounds,
                                 node_stats.w, cuts, minima, p);
     if (second_survives)
-      screen_simd_score<Scorer>(best, order, second, initial, count, feature, sign, scale, node_bounds,
+      screen_simd_score<Scorer, NativeOnly>(best, order, second, initial, count, feature, sign, scale, node_bounds,
                                 node_stats.w, cuts, minima, p);
     float maximum = simd_max(best.gain);
     uint first_order = simd_min(best.gain == maximum ? order : 0xffffffffu);
@@ -711,25 +827,26 @@ inline void evaluate_screened_feature_simd(
     long2 left = running + value;
     running = left;
     bool forward = candidate_mask & (1u << k);
-    bool backward = candidate_mask & (1u << (k + kScreenLaneBins));
+    bool backward = !NativeOnly && (candidate_mask & (1u << (k + kScreenLaneBins)));
     uint forward_class = kScreenInvalid, backward_class = kScreenInvalid;
     forward_hi[k] = 0; backward_hi[k] = 0;
     if (forward) {
       float lo = 0, hi = 0;
-      forward_class = screen ? screen_candidate(left, total_int - left, scale, parent_lo, parent_hi, p, lo, hi) :
-                               kScreenUncertain;
+      forward_class = screen ? screen_candidate<NativeOnly>(left, total_int - left, scale, parent_lo, parent_hi,
+                                                            p, lo, hi) : kScreenUncertain;
       if (forward_class == kScreenValid) { forward_hi[k] = hi; lower = max(lower, lo); }
     }
     if (backward) {
       float lo = 0, hi = 0;
       long2 right = present - (left - value);
-      backward_class = screen ? screen_candidate(total_int - right, right, scale, parent_lo, parent_hi, p, lo, hi) :
-                                kScreenUncertain;
+      backward_class = screen ? screen_candidate<NativeOnly>(total_int - right, right, scale, parent_lo, parent_hi,
+                                                             p, lo, hi) : kScreenUncertain;
       if (backward_class == kScreenValid) { backward_hi[k] = hi; lower = max(lower, lo); }
     }
     classes |= (forward_class << (2 * k)) | (backward_class << (2 * k + 16));
-    local_stats += uint4(0, uint(forward_class == kScreenValid) + uint(backward_class == kScreenValid),
-                         uint(forward_class == kScreenUncertain) + uint(backward_class == kScreenUncertain), 0);
+    if (!NativeOnly)
+      local_stats += uint4(0, uint(forward_class == kScreenValid) + uint(backward_class == kScreenValid),
+                           uint(forward_class == kScreenUncertain) + uint(backward_class == kScreenUncertain), 0);
   }
   float cutoff = screen_simd_cutoff(simd_max(lower), node_cut_enabled, cell, lane);
   // Pass 2: survivors are uncertain candidates and certified ones whose upper
@@ -745,7 +862,7 @@ inline void evaluate_screened_feature_simd(
   uint mine = popcount(mask);
   uint rank = simd_prefix_exclusive_sum(mine);
   uint survivor_total = simd_sum(mine);
-  if (sp.statistics)
+  if (!NativeOnly && sp.statistics)
     screen_simd_statistics(statistics, uint4(candidate_count, local_stats.yz, mine), survivor_total, lane);
   if (!survivor_total && cutoff > -INFINITY) {
     if (lane == 0) {
@@ -757,7 +874,8 @@ inline void evaluate_screened_feature_simd(
   // Survivors are scored one per lane in windows of 32. Stage the first
   // window while this lane's bins are still live, so scoring starts from
   // registers; further windows (rare) reload the bins.
-  screen_simd_stage(mask, rank, 0, base, values, preceding, present, total_int, slot_entry, slot_left, slot_right);
+  screen_simd_stage<NativeOnly>(mask, rank, 0, base, values, preceding, present, total_int,
+                                slot_entry, slot_left, slot_right);
   simdgroup_barrier(mem_flags::mem_threadgroup);
   ScreenHeld held = {0, kScreenInvalid, 0, long2(0), long2(0)};
   if (lane < survivor_total) held = {slot_entry[lane], kScreenValid, 0, slot_left[lane], slot_right[lane]};
@@ -771,20 +889,20 @@ inline void evaluate_screened_feature_simd(
   uint order = 0xffffffffu;
   int sign = monotone[feature];
   if (held.kind == kScreenValid)
-    screen_simd_score<Scorer>(best, order, held, initial, count, feature, sign, scale, node_bounds,
+    screen_simd_score<Scorer, NativeOnly>(best, order, held, initial, count, feature, sign, scale, node_bounds,
                               node_stats.w, cuts, minima, p);
   for (uint window = 32; window < survivor_total; window += 32) {
     simdgroup_barrier(mem_flags::mem_threadgroup);
     if (mask && rank < window + 32 && rank + mine > window) {
       screen_simd_values<Mode>(histogram, parent_histogram, offset, parent_offset, built_offset, derived,
-                               base, count, values);
-      screen_simd_stage(mask, rank, window, base, values, preceding, present, total_int,
+                               base, count, p.bins, values);
+      screen_simd_stage<NativeOnly>(mask, rank, window, base, values, preceding, present, total_int,
                         slot_entry, slot_left, slot_right);
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
     if (window + lane < survivor_total) {
       ScreenHeld next = {slot_entry[lane], kScreenValid, 0, slot_left[lane], slot_right[lane]};
-      screen_simd_score<Scorer>(best, order, next, initial, count, feature, sign, scale, node_bounds,
+      screen_simd_score<Scorer, NativeOnly>(best, order, next, initial, count, feature, sign, scale, node_bounds,
                                 node_stats.w, cuts, minima, p);
     }
   }
@@ -861,32 +979,35 @@ SCREEN_ROOT_KERNEL(evaluate_splits_screened_root_gain_stats, 1)
 SCREEN_ROOT_KERNEL(evaluate_splits_screened_root_gain_stats_score, 2)
 
 // SIMD-group twins: the same bindings and grid, dispatched with 32 threads.
-#define SCREEN_SIMD_SPLIT_KERNEL(name, scorer, mode) \
+#define SCREEN_SIMD_SPLIT_KERNEL(name, scorer, mode, native_only) \
   kernel void name(SCREEN_SPLIT_ARGUMENTS) { \
     SCREEN_SIMD_STORAGE; \
     if (tid >= 32) return; \
-    evaluate_screened_feature_simd<scorer, mode>(histogram, scales, cuts, counts, minima, monotone, \
+    evaluate_screened_feature_simd<scorer, mode, native_only>(histogram, scales, cuts, counts, minima, monotone, \
         bounds, allowed, output, node_sums, p, parent_histogram, subtraction, node_cut, statistics, \
         inherited, sp, id, tid, slot_entry, slot_left, slot_right); \
   }
-SCREEN_SIMD_SPLIT_KERNEL(evaluate_splits_screened_subtracted_gain_simd, 0, kScreenSubtracted)
-SCREEN_SIMD_SPLIT_KERNEL(evaluate_splits_screened_subtracted_gain_stats_simd, 1, kScreenSubtracted)
-SCREEN_SIMD_SPLIT_KERNEL(evaluate_splits_screened_subtracted_gain_stats_score_simd, 2, kScreenSubtracted)
-SCREEN_SIMD_SPLIT_KERNEL(evaluate_splits_screened_terminal_gain_simd, 0, kScreenTerminal)
-SCREEN_SIMD_SPLIT_KERNEL(evaluate_splits_screened_terminal_gain_stats_simd, 1, kScreenTerminal)
-SCREEN_SIMD_SPLIT_KERNEL(evaluate_splits_screened_terminal_gain_stats_score_simd, 2, kScreenTerminal)
+SCREEN_SIMD_SPLIT_KERNEL(evaluate_splits_screened_subtracted_gain_simd, 0, kScreenSubtracted, false)
+SCREEN_SIMD_SPLIT_KERNEL(evaluate_splits_screened_subtracted_gain_stats_simd, 1, kScreenSubtracted, false)
+SCREEN_SIMD_SPLIT_KERNEL(evaluate_splits_screened_subtracted_gain_stats_score_simd, 2, kScreenSubtracted, false)
+SCREEN_SIMD_SPLIT_KERNEL(evaluate_splits_screened_terminal_gain_simd, 0, kScreenTerminal, false)
+SCREEN_SIMD_SPLIT_KERNEL(evaluate_splits_screened_terminal_gain_stats_simd, 1, kScreenTerminal, false)
+SCREEN_SIMD_SPLIT_KERNEL(evaluate_splits_screened_terminal_gain_stats_score_simd, 2, kScreenTerminal, false)
+SCREEN_SIMD_SPLIT_KERNEL(evaluate_splits_screened_subtracted_gain_stats_simd_native, 1, kScreenSubtracted, true)
+SCREEN_SIMD_SPLIT_KERNEL(evaluate_splits_screened_terminal_gain_stats_simd_native, 1, kScreenTerminal, true)
 
-#define SCREEN_SIMD_ROOT_KERNEL(name, scorer) \
+#define SCREEN_SIMD_ROOT_KERNEL(name, scorer, native_only) \
   kernel void name(SCREEN_ROOT_ARGUMENTS) { \
     SCREEN_SIMD_STORAGE; \
     if (tid >= 32) return; \
-    evaluate_screened_feature_simd<scorer, kScreenRoot>(histogram, scales, cuts, counts, minima, monotone, \
+    evaluate_screened_feature_simd<scorer, kScreenRoot, native_only>(histogram, scales, cuts, counts, minima, monotone, \
         bounds, allowed, output, node_sums, p, histogram, nullptr, nullptr, statistics, nullptr, \
         sp, id, tid, slot_entry, slot_left, slot_right); \
   }
-SCREEN_SIMD_ROOT_KERNEL(evaluate_splits_screened_root_gain_simd, 0)
-SCREEN_SIMD_ROOT_KERNEL(evaluate_splits_screened_root_gain_stats_simd, 1)
-SCREEN_SIMD_ROOT_KERNEL(evaluate_splits_screened_root_gain_stats_score_simd, 2)
+SCREEN_SIMD_ROOT_KERNEL(evaluate_splits_screened_root_gain_simd, 0, false)
+SCREEN_SIMD_ROOT_KERNEL(evaluate_splits_screened_root_gain_stats_simd, 1, false)
+SCREEN_SIMD_ROOT_KERNEL(evaluate_splits_screened_root_gain_stats_score_simd, 2, false)
+SCREEN_SIMD_ROOT_KERNEL(evaluate_splits_screened_root_gain_stats_simd_native, 1, true)
 #undef SCREEN_SIMD_ROOT_KERNEL
 #undef SCREEN_SIMD_SPLIT_KERNEL
 #undef SCREEN_SIMD_STORAGE

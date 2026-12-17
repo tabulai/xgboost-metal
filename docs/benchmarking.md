@@ -750,6 +750,17 @@ about four fifths, and a continuous feature's is about one over the bin count.
 same-binary control or one to force it. Host-driven trees keep the original
 histogram kernels.
 
+Fully present matrices with at least 512 features and at least half their
+sampled entries in bin 0 can skip all-zero words in the four-feature packed
+histogram kernel. This path computes one exact integer sum per row tile and
+reduces each feature's nonzero bins as it writes the histogram. It subtracts
+that sum from the tile total to recover bin 0. The native split scorer on
+this path uses only the forward scan because the input is fully present.
+It uses 8,192 rows per tile and 192 threads by default.
+`histogram_skip_first_bin` reports actual selection. Set
+`metal_histogram_skip_first_bin=0` to restore the private bin-0 accumulation
+path and its tuning defaults.
+
 `metal_histogram_unit_hessian` targets unweighted squared error. Every row
 then has the same quantized Hessian, so a bin's Hessian sum is its row count
 times that constant, modulo 2^64. Threadgroups add only gradients plus a 32-bit
