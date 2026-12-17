@@ -160,6 +160,28 @@ The M4 results below were measured on an **Apple M4 Max** MacBook Pro (16 CPU co
 
 Measured on macOS 26.6.2 with Python 3.13.3, NumPy 2.5.2 and the MNIST `train.csv.gz` and `test.csv.gz` files. Each configuration ran three trials per backend, each in a fresh process, alternating CPU and GPU. Training times are medians of the three fits; inference and ingestion times are medians of the 30 warmed calls per backend. CSV loading is excluded. Classifier `fit`, `predict` and `predict_proba` times include the classifier's internal matrix construction; `Booster.predict` is timed on a test `DMatrix` built before each call, so it excludes construction and does not reuse cached predictions. Predictions were identical across trials of each backend. The default-classifier rows use [`mnist_classification.py`](benchmarks/mnist_classification.py) and the others [`mnist_detail.py`](benchmarks/mnist_detail.py), which record individual timings, predictions, package versions, and input hashes. The tuned row's settings were not fully recorded before December 17, 2026, so its earlier numbers are not comparable. The laptop's GPU fits ran slower right after the 16-core CPU fits: alternating only with the previous `xgboost-metal` build (`3a84667`), the default-classifier fit took **3.69 s** against **9.67 s** (2.62× faster), with identical predictions, accuracy, and log loss. See [benchmarking](docs/benchmarking.md#tree-scheduling-and-scratch-storage) for the kernel changes.
 
+### M4 Max paired Metal benchmarks
+
+Both Metal Release builds ran 100 boosting rounds per fit on the same Apple M4 Max with macOS 26.6.2. The table reports median times from fresh processes with alternating build order. Speedup is the baseline median divided by the `main` median.
+
+| Training workload | Baseline (`6691a97`) | `main` (`105b45c`) | Speedup |
+| --- | ---: | ---: | ---: |
+| MNIST, depth 6 | 3.696 s | 2.469 s | **1.50×** |
+| Dense regression, depth 6 | 93.1 ms | 92.0 ms | 1.01× |
+| Regression with 15% missing, depth 6 | 104.5 ms | 97.9 ms | 1.07× |
+| Dense regression, depth 8 | 144.0 ms | 139.9 ms | 1.03× |
+| Regression with 15% missing, depth 8 | 165.7 ms | 150.4 ms | 1.10× |
+| Dense regression, depth 10 | 255.3 ms | 240.6 ms | 1.06× |
+| Regression with 15% missing, depth 10 | 305.5 ms | 269.7 ms | 1.13× |
+| Dense regression, depth 12, host-driven | 1.803 s | 1.665 s | 1.08× |
+| Regression with 15% missing, depth 12, host-driven | 1.803 s | 1.668 s | 1.08× |
+
+The regression benchmark used prebuilt matrices with 65,536 rows, 32 features, and 256 bins. Each workload ran three paired trials with a 20-round warmup. The saved models and predictions matched **bit for bit** across all 48 fits within their respective workloads. See the [deep-tree benchmark instructions](docs/benchmarking.md#reproducible-comparisons).
+
+MNIST used the same 60,000-image training split and 10,000-image test split, `float64` pixels divided by 255, and a depth-6 `XGBClassifier` with learning rate 0.3 and seed 42. Across six paired trials, median fit time fell **33.2%** and mean fit time fell **30.2%**, from 3.708 s to 2.588 s. Fit timing includes classifier matrix preparation. CSV loading and warmup ran before timing.
+
+The saved UBJ model, predicted class labels, and predicted class probabilities matched **bit for bit across all 12 MNIST fits**. Both builds achieved **98.00%** test accuracy and **0.06466** log loss. The per-trial timings and matching SHA-256 hashes are recorded in [PR #3](https://github.com/tabulai/xgboost-metal/pull/3).
+
 ### MNIST on Mac Studio M1 Ultra
 
 Measured on an **Apple M1 Ultra** Mac Studio (20 CPU cores, 128 GB unified memory, macOS 26.5.1) using the published `xgboost-metal 0.1.0` wheel and the OpenMP-enabled `xgboost 3.4.1` wheel with 20 CPU threads. Both use the same `XGBClassifier` settings: 100 rounds, `max_depth=6`, `learning_rate=0.3`, `tree_method="hist"`, and `random_state=42`. The `float64` input matches the type in the M4 default-classifier result; the `float32` row repeats the earlier M1 comparison.
