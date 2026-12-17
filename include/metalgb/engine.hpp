@@ -150,6 +150,11 @@ struct Matrix : std::enable_shared_from_this<Matrix> {
   // with a missing-flag plane (one ushort per row and chunk).
   [[nodiscard]] Buffer packed_bins(u32 chunk) const;
   [[nodiscard]] bool packed_bins_masked() const { return histogram_bins == 256 && !quantized_dense; }
+  // Mean share of present values in bin 0 over the features, from a strided
+  // sample of at most 4096 rows and 1024 features; cached until the bins
+  // change. Histograms sum bin 0 privately when it dominates (zeros of
+  // nonnegative features).
+  [[nodiscard]] double first_bin_share() const;
   void make_quantile_cuts(MatrixParams const& params);
   void export_cuts();
   [[nodiscard]] std::shared_ptr<Matrix> slice(std::span<int const> indices, bool allow_groups) const;
@@ -160,6 +165,7 @@ struct Matrix : std::enable_shared_from_this<Matrix> {
   mutable Buffer partition_data_, partition_bounds_, materialized_dense_;
   mutable Buffer packed_bins_;
   mutable u32 packed_chunk_{0};
+  mutable double first_bin_share_{-1};
   std::weak_ptr<Matrix const> slice_parent_;
   Buffer slice_indices_;
   std::uint64_t slice_parent_generation_{0};

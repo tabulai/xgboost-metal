@@ -200,9 +200,11 @@ def test_empty_frontiers_and_unsplit_roots(case):
                                     {"metal_fallback_parallel_root": 0}])
 def test_host_driver_screens_roots_and_descendants(params):
     X, y = inputs(rows=769, density=0.6)
+    # Host batches use the node cutoff from metal_split_simd_pairs (node,
+    # feature) pairs; two-node lossguide batches stay below it.
     actual, stats = compare(X, y, bins=64, rounds=2,
                             params={"metal_gpu_tree": 0, "metal_fallback_parallel_splits": 1, **params},
-                            expected_cutoff=0)
+                            expected_cutoff=0 if "grow_policy" in params else None)
     assert all(item["tuning"]["gpu_tree"] == 0 for item in stats)
 
 

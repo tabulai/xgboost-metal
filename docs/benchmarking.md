@@ -606,7 +606,10 @@ write a losing `-inf` record when nothing survives. Split selection
 only consumer, keeps the first strictly greater gain, so these records cannot
 be selected. The exact parent statistics are computed only when a feature group
 has survivors or has seen no certified bound. Host-driven trees that select
-the fallback scorer use only the per-feature cutoff.
+the fallback scorer use the node cutoff for batches of at least
+`metal_split_simd_pairs` (node, feature) pairs, with cells cleared per batch;
+smaller batches, such as lossguide's two-node batches, keep the per-feature
+cutoff, because the clear cost more than it saved there.
 
 With screening, `metal_split_inherit_parent=1` takes a GPU-driver child's exact
 weight and cover from its parent's selected split. The GPU apply step has
@@ -614,8 +617,42 @@ already written that split, and its scorer computed both values from the
 child's integer sums. The child then recomputes only its gain and gradient
 total, with the same functions, avoiding the parent division and a barrier.
 The GPU driver's node bounds are infinite, so these weights are unclamped.
-The root and host-driven trees compute parent statistics as before.
-`split_inherit_parent` reports selection; set it to zero for a control.
+Host-driven trees that select the screened fallback scorer inherit the same
+way from the host's copy of each parent's selected split: screening requires
+no monotone constraints, so their node bounds are infinite too. The root
+computes parent statistics as before. `split_inherit_parent` reports
+selection; set it to zero for a control.
+
+`metal_split_simd_tier=1` (the default) evaluates screened candidates with one
+32-lane SIMD group per (node, feature) instead of a 256-thread group, following
+the SIMD-group tier of the frontier kernels in mlx-learn's Metal CART. In the
+256-thread form, the binary64 parent statistics and exact scorer are long
+serial chains run by one lane while the other seven SIMD groups wait at
+barriers. On deep levels with thousands of small (node, feature) pairs, that
+latency, not arithmetic or memory, bounded the dispatch. Each lane of the SIMD
+form owns eight contiguous bins. When a pair has at most 64 candidates (small
+nodes, whose histograms are mostly empty), the candidates are first packed one
+per lane, so a lane screens at most two instead of walking all eight bins in
+lockstep with the others. Survivors are scored one per lane, staged in
+threadgroup memory in windows of 32. Candidates, bounds, cutoffs, survivors and
+the gain-then-order selection are those of the 256-thread form, so with the
+per-feature cutoff every record is byte-identical, and with the node cutoff
+the records of features that can win are. The SIMD form is selected for
+dispatches with at least `metal_split_simd_pairs` (default 512) (node, feature)
+pairs: a level's node capacity times the feature count for GPU-driven trees,
+and the batch's pairs for host-driven ones. Smaller dispatches leave most of
+the GPU idle, where the 256-thread form's shorter per-pair screening latency
+won. `split_simd_tier` reports whether any level of the latest tree selected it;
+set `metal_split_simd_tier=0` for a same-binary control.
+
+On an M4 Max, a standalone harness evaluated one level of 512 nodes by 32
+features on synthetic histograms. It took 3.8 ms in the 256-thread form, 1.1 ms
+(50-row nodes) to 1.4 ms (400-row nodes) in the SIMD form, and 0.49 to 0.74 ms
+with the node cutoff as well; the records matched the 256-thread form in every
+case, including inputs whose statistics cannot be certified, where every
+candidate is scored exactly. Pooling the survivors of eight features into one
+SIMD group was 1.5 times faster still without the node cutoff, but slower
+with it, and is not used.
 
 Latest-tree tuning fields `split_screening`, `root_screening` and
 `split_node_cutoff` report selection. `metal_split_screening_stats=1` adds
@@ -696,6 +733,22 @@ fit in one row tile, and `fill_histogram_built` skips their slices. The store
 writes every bin, including zero bins, and 0 + total is the same modulo-2^64
 sum. A missing bin is cleared before its SIMD-group sums are added. Zero-row
 built nodes still receive the fill. Shared slices no longer add zero pairs.
+
+`metal_histogram_first_bin` sums bin 0 privately. Bin 0 holds each feature's
+smallest values, so the zeros of nonnegative features, such as MNIST pixels,
+counts, one-hot or ReLU outputs, all land there, and every lane of a
+threadgroup contends for that bin's atomics. With the option, each thread keeps
+a private sum of its bin-0 contributions per feature, as the kernels already do
+for missing values, and each SIMD group adds its total once. Integer sums are
+exact and associative, so histograms are unchanged. The private sums hold
+registers, which slowed continuous data by a few percent, so the `_z` kernel
+twins are selected by default only when bin 0 holds at least an eighth of the
+present values, averaged over features. The share is estimated once per
+quantization from a strided sample of at most 4096 rows per feature; MNIST's is
+about four fifths, and a continuous feature's is about one over the bin count.
+`histogram_first_bin` reports selection; set the option to zero for a
+same-binary control or one to force it. Host-driven trees keep the original
+histogram kernels.
 
 `metal_histogram_unit_hessian` targets unweighted squared error. Every row
 then has the same quantized Hessian, so a bin's Hessian sum is its row count
