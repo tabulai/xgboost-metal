@@ -124,7 +124,7 @@ struct HistogramSlice {
 // - A single owner stores every bin, zeros included, instead of adding into a
 //   cleared slice: 0 + total is the same modulo-2^64 value. Shared slices skip
 //   adding zero pairs, which leaves their sums unchanged.
-template <uint Packed, bool Missing, bool Present, bool Unit, bool CertI32, uint MaxFeatures>
+template <uint Packed, bool Missing, bool Present, bool Unit, bool CertI32, uint MaxFeatures, bool FirstBin>
 inline void histogram_tiled_body(device const ushort* bins, device const uint* row_ids,
                                  device const long2* gradients, device atomic_uint* hist,
                                  constant HistParams& p, HistogramSlice slice, long unit,
@@ -167,6 +167,14 @@ inline void histogram_tiled_body(device const ushort* bins, device const uint* r
   auto words = reinterpret_cast<device const uint*>(bins);
   ulong2 missing[MaxFeatures];
   for (uint f = 0; f < MaxFeatures; ++f) missing[f] = ulong2(0);
+  // FirstBin: bin 0 holds each feature's smallest values, so zeros of
+  // nonnegative data (pixels, counts, one-hot or ReLU features) land there
+  // and every lane would contend for its atomics. Sum it privately, like
+  // missing values, and add once per SIMD group: integer sums are exact and
+  // associative. The host selects these twins only when bin 0 dominates;
+  // otherwise the private sums cost occupancy.
+  ulong2 first_bin[MaxFeatures];
+  for (uint f = 0; f < MaxFeatures; ++f) first_bin[f] = ulong2(0);
   for (uint i = slice.begin + tid; i < slice.end; i += 256) {
     uint row = row_ids[i];
     uint codes[MaxFeatures];
@@ -225,6 +233,10 @@ inline void histogram_tiled_body(device const ushort* bins, device const uint* r
           ulong offset = global_begin + (f * bins_per_feature + p.bins) * 4;
           add64(hist + offset, value.x); add64(hist + offset + 2, value.y);
         }
+      } else if (FirstBin && bin == 0) {
+        // CertI32 keeps 32-bit words, whose sums wrap exactly like the atomics.
+        first_bin[f] += CertI32 ? ulong2(sg_bits, Unit ? 1u : sh_bits) :
+                        Unit ? ulong2(as_type<ulong>(value.x), 1) : as_type<ulong2>(value);
       } else if (CertI32) {
         if (Unit) {
           uint idx = f * p.bins + bin;
@@ -254,6 +266,30 @@ inline void histogram_tiled_body(device const ushort* bins, device const uint* r
         ulong offset = global_begin + (f * bins_per_feature + p.bins) * 4;
         add64(hist + offset, as_type<long>(value.x));
         add64(hist + offset + 2, as_type<long>(value.y));
+      }
+    }
+  }
+  if (FirstBin) {
+    uint lane = tid & 31;
+    for (uint f = 0; f < MaxFeatures; ++f) {
+      if (f >= features) break;
+      ulong2 value = histogram_missing_reduce(first_bin[f], lane);
+      if (lane != 0 || (value.x == 0 && value.y == 0)) continue;
+      uint idx = f * p.bins;
+      if (CertI32) {
+        if (Unit) {
+          atomic_fetch_add_explicit(local + idx, uint(value.x), memory_order_relaxed);
+          atomic_fetch_add_explicit(counts + idx, uint(value.y), memory_order_relaxed);
+        } else {
+          atomic_fetch_add_explicit(local + idx * 2, uint(value.x), memory_order_relaxed);
+          atomic_fetch_add_explicit(local + idx * 2 + 1, uint(value.y), memory_order_relaxed);
+        }
+      } else if (Unit) {
+        add64(local + idx * 2, as_type<long>(value.x));
+        atomic_fetch_add_explicit(counts + idx, uint(value.y), memory_order_relaxed);
+      } else {
+        add64(local + idx * 4, as_type<long>(value.x));
+        add64(local + idx * 4 + 2, as_type<long>(value.y));
       }
     }
   }
@@ -296,7 +332,7 @@ inline void histogram_tiled_body(device const ushort* bins, device const uint* r
 // is cleared before the device barrier that precedes any missing-bin atomic,
 // so missing sums still add into zero. Unit kernels select count-based
 // Hessians only when the tree's check found no mismatch.
-template <uint Packed, bool Missing, bool Present, bool Unit, uint LocalWords, uint MaxFeatures>
+template <uint Packed, bool Missing, bool Present, bool Unit, uint LocalWords, uint MaxFeatures, bool FirstBin>
 inline void histogram_tiled(device const ushort* bins, device const uint* row_ids,
                             device const long2* gradients, device const float2* scales,
                             device const HistTask* tasks,
@@ -357,10 +393,10 @@ inline void histogram_tiled(device const ushort* bins, device const uint* row_id
       if (sub == 0 && work.single) threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
       else threadgroup_barrier(mem_flags::mem_threadgroup);
       if (unit_active) {
-        histogram_tiled_body<Packed, Missing, Present, true, false, SubMax>(
+        histogram_tiled_body<Packed, Missing, Present, true, false, SubMax, FirstBin>(
             bins, row_ids, gradients, hist, p, sub_slice, unit, 0, 0, block, tid, local);
       } else {
-        histogram_tiled_body<Packed, Missing, Present, false, false, SubMax>(
+        histogram_tiled_body<Packed, Missing, Present, false, false, SubMax, FirstBin>(
             bins, row_ids, gradients, hist, p, sub_slice, 0, 0, 0, block, tid, local);
       }
     }
@@ -374,17 +410,17 @@ inline void histogram_tiled(device const ushort* bins, device const uint* row_id
   else threadgroup_barrier(mem_flags::mem_threadgroup);
   if (unit_active) {
     if (cert_i32)
-      histogram_tiled_body<Packed, Missing, Present, true, true, MaxFeatures>(
+      histogram_tiled_body<Packed, Missing, Present, true, true, MaxFeatures, FirstBin>(
           bins, row_ids, gradients, hist, p, slice, unit, shift_g, 0, block, tid, local);
     else
-      histogram_tiled_body<Packed, Missing, Present, true, false, MaxFeatures>(
+      histogram_tiled_body<Packed, Missing, Present, true, false, MaxFeatures, FirstBin>(
           bins, row_ids, gradients, hist, p, slice, unit, 0, 0, block, tid, local);
   } else {
     if (cert_i32)
-      histogram_tiled_body<Packed, Missing, Present, false, true, MaxFeatures>(
+      histogram_tiled_body<Packed, Missing, Present, false, true, MaxFeatures, FirstBin>(
           bins, row_ids, gradients, hist, p, slice, 0, shift_g, shift_h, block, tid, local);
     else
-      histogram_tiled_body<Packed, Missing, Present, false, false, MaxFeatures>(
+      histogram_tiled_body<Packed, Missing, Present, false, false, MaxFeatures, FirstBin>(
           bins, row_ids, gradients, hist, p, slice, 0, 0, 0, block, tid, local);
   }
 }
@@ -400,12 +436,16 @@ inline void histogram_tiled(device const ushort* bins, device const uint* row_id
 // Scratch suffixes follow metal_histogram_compact_scratch: c1/c2 are the
 // compact one/two-feature sizes, w1/w4/w8 the single and grouped sizes.
 // The layout argument is histogram_tiled_body's Packed selector.
-#define HISTOGRAM_TILED_KERNEL(name, packed, missing, present, unit, words, features) \
+#define HISTOGRAM_TILED_KERNEL_BODY(name, packed, missing, present, unit, words, features, first) \
   kernel void name(HISTOGRAM_TILED_ARGUMENTS) { \
     threadgroup atomic_uint local[words]; \
-    histogram_tiled<packed, missing, present, unit, words, features>( \
+    histogram_tiled<packed, missing, present, unit, words, features, first>( \
         bins, row_ids, gradients, scales, tasks, hist, unit_mismatch, p, block, grid, tid, local); \
   }
+// Each kernel has a _z twin that sums bin 0 privately (FirstBin).
+#define HISTOGRAM_TILED_KERNEL(name, packed, missing, present, unit, words, features) \
+  HISTOGRAM_TILED_KERNEL_BODY(name, packed, missing, present, unit, words, features, false) \
+  HISTOGRAM_TILED_KERNEL_BODY(name##_z, packed, missing, present, unit, words, features, true)
 #define HISTOGRAM_TILED_SOURCES(name, missing, present, words, features) \
   HISTOGRAM_TILED_KERNEL(name, 0, missing, present, false, words, features) \
   HISTOGRAM_TILED_KERNEL(name##_packed, 1, missing, present, false, words, features) \
@@ -433,4 +473,5 @@ HISTOGRAM_TILED_MASK_SOURCES(histogram_tiled_present_w8, true, 4 * 1024, 8)
 #undef HISTOGRAM_TILED_MASK_SOURCES
 #undef HISTOGRAM_TILED_SOURCES
 #undef HISTOGRAM_TILED_KERNEL
+#undef HISTOGRAM_TILED_KERNEL_BODY
 #undef HISTOGRAM_TILED_ARGUMENTS

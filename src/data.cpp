@@ -1301,7 +1301,7 @@ void Matrix::quantize(u32 requested_bins, Matrix const* reference) {
   max_bin = requested_bins;
   quantized_types_changed_ = reference && reference->quantized_types_changed_;
   partition_data_ = {}; partition_bounds_ = {};
-  packed_bins_ = {}; packed_chunk_ = 0;
+  packed_bins_ = {}; packed_chunk_ = 0; first_bin_share_ = -1;
   export_cuts();
 }
 void Matrix::decode_quantiles(Buffer const& output, bool representative, bool numeric_only) const {
@@ -1424,6 +1424,31 @@ Buffer Matrix::packed_bins(u32 chunk) const {
     packed_chunk_ = chunk;
   }
   return packed_bins_;
+}
+double Matrix::first_bin_share() const {
+  if (!bins || !rows || !cols || histogram_bins > 65534) return 0;
+  std::lock_guard lock(recode_mutex_);
+  if (first_bin_share_ < 0) {
+    // Canonical bins are column-major uint16 codes; 65535 marks a missing value.
+    // At most 1024 evenly spaced features keep the one-time scan short.
+    auto codes = bins.as<std::uint16_t>();
+    std::uint32_t stride = std::max<std::uint32_t>(1, rows / 4096);
+    u32 feature_stride = std::max<u32>(1, cols / 1024), sampled = 0;
+    double total = 0;
+    for (u32 feature = 0; feature < cols; feature += feature_stride, ++sampled) {
+      std::uint64_t present = 0, first = 0;
+      auto column = codes + std::size_t(feature) * rows;
+      for (u32 row = 0; row < rows; row += stride) {
+        auto code = column[row];
+        if (code == 65535) continue;
+        ++present;
+        first += code == 0;
+      }
+      if (present) total += double(first) / double(present);
+    }
+    first_bin_share_ = total / sampled;
+  }
+  return first_bin_share_;
 }
 Buffer Matrix::partition_category_bounds() const {
   if (!quantized_types_changed_ || cuts_categorical_) return {};
@@ -1631,7 +1656,7 @@ void Matrix::append(Matrix const& batch) {
     feature_names = batch.feature_names; feature_types = batch.feature_types;
     max_bin = 0; bins = {}; ++generation; refresh_metadata();
     slice_parent_.reset(); slice_indices_ = {};
-    packed_bins_ = {}; packed_chunk_ = 0;
+    packed_bins_ = {}; packed_chunk_ = 0; first_bin_share_ = -1;
     return;
   }
   std::vector<float> values(checked_product(new_rows, batch.cols));
@@ -1664,6 +1689,6 @@ void Matrix::append(Matrix const& batch) {
   feature_names = batch.feature_names; feature_types = batch.feature_types;
   max_bin = 0; ++generation; refresh_metadata();
   slice_parent_.reset(); slice_indices_ = {};
-  packed_bins_ = {}; packed_chunk_ = 0;
+  packed_bins_ = {}; packed_chunk_ = 0; first_bin_share_ = -1;
 }
 }  // namespace metalgb
