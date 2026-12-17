@@ -130,33 +130,35 @@ The table compares the same stated `XGBClassifier` settings (`float64` pixels di
 | Machine | Metal GPU fit | Stock CPU fit | CPU / GPU time | GPU accuracy | CPU accuracy |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | M5 Ultra, 36 CPU threads | 3.88 s | 15.15 s | 3.91× | 98.00% | 97.84% |
-| M4 Max, 16 CPU threads | 9.47 s | 37.75 s | 3.99× | 98.00% | 97.84% |
+| M4 Max, 16 CPU threads | 4.39 s | 27.71 s | 6.32× | 98.00% | 97.84% |
 | M1 Ultra, 20 CPU threads | 9.38 s | 24.03 s | 2.56× | 97.95% | 97.84% |
 
-These measurements are **indicative rather than a controlled hardware-only comparison**. Metal builds, operating systems, dates, and machine activity differ. The M1 used the `xgboost-metal 0.1.0` wheel; the M5 used the newer source build. The M5 data was converted from standard MNIST IDX files; hashes of the older MNIST CSV files have not been verified against it. Other processes were active during the M1 measurements. Each M5 backend used three separate, alternating process trials. The [MNIST benchmark script](benchmarks/mnist_classification.py) records timings, quality, package versions, and input hashes.
+These measurements are **indicative rather than a controlled hardware-only comparison**. Metal builds, operating systems, dates, and machine activity differ. The M1 used the `xgboost-metal 0.1.0` wheel; the M5 used the newer source build. The M4 Max row was re-measured on December 17, 2026 with the SIMD-group split evaluation and private bin-0 histogram kernels ([details](#m4-max-benchmark-details)); the M5 Ultra and M1 Ultra rows predate those kernels, so their Metal times are not current for those machines. The M5 data was converted from standard MNIST IDX files; hashes of the older MNIST CSV files have not been verified against it. Other processes were active during the M1 measurements. Each M5 backend used three separate, alternating process trials. The [MNIST benchmark script](benchmarks/mnist_classification.py) records timings, quality, package versions, and input hashes.
 
 ### M4 Max benchmark details
 
-The M4 results below were measured on an **Apple M4 Max** (16 CPU cores, 128 GB unified memory, Release build without Metal validation layers), comparing `xgboost-metal` on the Apple GPU against regular OpenMP-enabled `xgboost 3.4.1` using all 16 CPU cores. Separate M1 Ultra MNIST measurements follow the M4 MNIST table.
+The M4 results below were measured on an **Apple M4 Max** MacBook Pro (16 CPU cores, 128 GB unified memory, Release build without Metal validation layers), comparing `xgboost-metal` on the Apple GPU against regular OpenMP-enabled `xgboost 3.4.1` using all 16 CPU cores. The MNIST table was re-measured on December 17, 2026; the core training table below it dates from November 3, 2026. Separate M1 Ultra MNIST measurements follow the M4 MNIST table.
 
 ### MNIST 10-Class Classification (`60,000 × 784` Train → `10,000 × 784` Test)
 
 | Configuration | Metric | `xgboost-metal` (GPU) | `xgboost 3.4.1` (16-Core CPU) | Speedup / Delta |
 | --- | --- | ---: | ---: | --- |
-| **Default `XGBClassifier`** (`float64` `X/255`, `100` rounds = `1,000` trees, `max_depth=6`) | Train (`fit`) | **`9.47 s`** | `37.75 s` | **3.98× faster** |
-| | Inference (`predict`) | **`7.29 ms`** | `18.18 ms` | **2.50× faster** |
-| | Inference (`predict_proba`) | **`7.16 ms`** | `18.72 ms` | **2.61× faster** |
+| **Default `XGBClassifier`** (`float64` `X/255`, `100` rounds = `1,000` trees, `max_depth=6`) | Train (`fit`) | **`4.39 s`** | `27.71 s` | **6.32× faster** |
+| | Inference (`predict`) | **`5.08 ms`** | `15.42 ms` | **3.04× faster** |
+| | Inference (`predict_proba`) | **`5.10 ms`** | `14.27 ms` | **2.80× faster** |
 | | Test Accuracy / Log-Loss | **`98.00%` / `0.0647`** | `97.84%` / `0.0685` | **`+0.16%`** (`98.96%` agreement) |
-| **Native `DMatrix` + `xgb.train`** (`float32`, `100` rounds = `1,000` trees, `max_depth=6`) | `DMatrix` Train Ingest (`188 MB`) | **`12.40 ms`** | `49.91 ms` | **4.03× faster** |
-| | Pure `xgb.train` | **`9.41 s`** | `31.71 s` | **3.37× faster** |
-| | Pure `Booster.predict(dtest)` | **`2.16 ms`** | `14.18 ms` | **6.56× faster** |
+| **Native `DMatrix` + `xgb.train`** (`float32`, `100` rounds = `1,000` trees, `max_depth=6`) | `DMatrix` Train Ingest (`188 MB`) | **`5.90 ms`** | `30.30 ms` | **5.14× faster** |
+| | Pure `xgb.train` | **`4.24 s`** | `26.80 s` | **6.32× faster** |
+| | Pure `Booster.predict(dtest)` | **`2.15 ms`** | `13.14 ms` | **6.10× faster** |
 | | Test Accuracy / Log-Loss | **`98.00%` / `0.0647`** | `97.84%` / `0.0685` | **`+0.16%`** |
-| **Native Sparse `CSR`** (`19.1%` nonzero pixels, `100` rounds = `1,000` trees, `max_depth=6`) | Pure `xgb.train` (`CSR`) | **`6.13 s`** | `20.45 s` | **3.33× faster** |
-| | Pure `Booster.predict(dtest_csr)` | **`6.02 ms`** | `40.22 ms` | **6.68× faster** |
-| | Test Accuracy / Log-Loss | **`97.71%` / `0.0735`** | `97.60%` / `0.0752` | **`+0.11%`** |
-| **Tuned `XGBClassifier`** (`300` rounds = `3,000` trees, `max_depth=5`, `subsample=0.66`, `colsample_bytree=0.53`) | Train (`fit`) | **`26.97 s`** | `76.04 s` | **2.82× faster** |
-| | Inference (`predict_proba`) | **`7.50 ms`** | `34.21 ms` | **4.56× faster** |
-| | Test Accuracy / Log-Loss | **`97.87%` / `0.0654`** | `97.75%` / `0.0705` | **`+0.12%`** (`99.44%` agreement) |
+| **Native Sparse `CSR`** (`19.1%` nonzero pixels, `100` rounds = `1,000` trees, `max_depth=6`) | Pure `xgb.train` (`CSR`) | **`5.27 s`** | `18.07 s` | **3.43× faster** |
+| | Pure `Booster.predict(dtest_csr)` | **`6.89 ms`** | `38.16 ms` | **5.54× faster** |
+| | Test Accuracy / Log-Loss | **`97.71%` / `0.0735`** | `97.60%` / `0.0752` | **`+0.11%`** (`98.66%` agreement) |
+| **Tuned `XGBClassifier`** (`300` rounds = `3,000` trees, `max_depth=5`, `learning_rate=0.1`, `subsample=0.66`, `colsample_bytree=0.53`, `reg_lambda=7.28`, `reg_alpha=0.68`, `min_child_weight=2`) | Train (`fit`) | **`15.22 s`** | `62.88 s` | **4.13× faster** |
+| | Inference (`predict_proba`) | **`7.64 ms`** | `30.96 ms` | **4.06× faster** |
+| | Test Accuracy / Log-Loss | **`97.89%` / `0.0661`** | `97.70%` / `0.0721` | **`+0.19%`** (`99.39%` agreement) |
+
+Measured on macOS 26.6.2 with Python 3.13.3, NumPy 2.5.2 and the MNIST `train.csv.gz` and `test.csv.gz` files. Each configuration ran three trials per backend, each in a fresh process, alternating CPU and GPU. Training times are medians of the three fits; inference and ingestion times are medians of the 30 warmed calls per backend. CSV loading is excluded. Classifier `fit`, `predict` and `predict_proba` times include the classifier's internal matrix construction; `Booster.predict` is timed on a test `DMatrix` built before each call, so it excludes construction and does not reuse cached predictions. Predictions were identical across trials of each backend. The default-classifier rows use [`mnist_classification.py`](benchmarks/mnist_classification.py) and the others [`mnist_detail.py`](benchmarks/mnist_detail.py), which record individual timings, predictions, package versions, and input hashes. The tuned row's settings were not fully recorded before December 17, 2026, so its earlier numbers are not comparable. The laptop's GPU fits ran slower right after the 16-core CPU fits: alternating only with the previous `xgboost-metal` build (`3a84667`), the default-classifier fit took **3.69 s** against **9.67 s** (2.62× faster), with identical predictions, accuracy, and log loss. See [benchmarking](docs/benchmarking.md#tree-scheduling-and-scratch-storage) for the kernel changes.
 
 ### MNIST on Mac Studio M1 Ultra
 
