@@ -29,32 +29,43 @@ Buffer Learner::pooled_buffer(std::vector<Buffer>& pool, std::size_t bytes) {
   for (auto& buffer : pool)
     if (buffer.use_count() == 1 && buffer.size() >= bytes && (!best || buffer.size() < best->size())) best = &buffer;
   if (best) return best->prefix(bytes);
-  if (pool.size() >= 64) std::erase_if(pool, [](Buffer const& buffer) { return buffer.use_count() == 1; });
+  if (pool.size() >= 256) std::erase_if(pool, [](Buffer const& buffer) { return buffer.use_count() == 1; });
   return pool.emplace_back(bytes).prefix(bytes);
 }
 Buffer Learner::round_output(std::size_t bytes) { return pooled_buffer(round_output_pool_, bytes); }
+Buffer Learner::hist_pool(std::size_t bytes) { return pooled_buffer(hist_pool_, bytes); }
 void Learner::retire_round() {
   auto round = std::move(inflight_.front());
   inflight_.pop_front();
+  auto round_id = round.trees.front().round;
+  auto trees_before = trees.size();
   try {
     record("gradient_tree", round.command->wait());
-    u32 levels = 0;
-    auto tree = replay_gpu_tree(round.tree, levels);
-    // The next round's margins were computed from the emitted table, so it
-    // must equal the host model byte for byte before the tree is published.
-    auto const& meta = *round.tree.meta.as<TreeMeta>();
-    require(meta.count == tree.nodes.size() &&
-            !std::memcmp(round.tree.nodes.data(), tree.nodes.data(), tree.nodes.size() * sizeof(Node)),
-            "GPU-emitted tree nodes differ from the host replay.");
-    trees.push_back(std::move(tree));
-    if (round.tree.round == async_tuning_round_) active_tuning["gpu_tree_levels"] = levels;
+    for (auto const& r : round.trees) {
+      u32 levels = 0;
+      auto tree = replay_gpu_tree(r, levels);
+      // The next round's margins were computed from the emitted table, so it
+      // must equal the host model byte for byte before the tree is published.
+      auto const& meta = *r.meta.as<TreeMeta>();
+      require(meta.count == tree.nodes.size() &&
+              !std::memcmp(r.nodes.data(), tree.nodes.data(), tree.nodes.size() * sizeof(Node)),
+              "GPU-emitted tree nodes differ from the host replay.");
+      trees.push_back(std::move(tree));
+      if (r.round == async_tuning_round_) {
+        active_tuning["gpu_tree_levels"] = levels;
+        if (r.unit_mismatch)
+          active_tuning["histogram_unit_hessian"] =
+              !reinterpret_cast<GradCert const*>(r.unit_mismatch.as<Pair>() + r.unit_groups)[r.group].unit_mismatch;
+      }
+    }
   } catch (...) {
     // Every later round derived its gradients from this round's margins.
     // Drop them and recompute training margins from the retained model.
     // Entries stay in place: an update interrupted by this retirement may
     // still reference its cache.
+    trees.resize(trees_before);
     abandon_rounds();
-    rounds = round.tree.round;
+    rounds = round_id;
     for (auto& cache : prediction_caches_) { cache.margins = {}; cache.rounds = 0; cache.deferred.reset(); }
     throw;
   }
@@ -425,6 +436,12 @@ Buffer Learner::encode_deferred_prediction(PredictionCache& cache, Command& comm
     command.dispatch("predict_csr", {b[0], deferred.csr_col_idx, deferred.csr_val, b[1], b[2], b[3], b[4],
                                      deferred.output, b[5], b[6], b[7], b[8]},
                      deferred.params, {div_up(deferred.params.rows, 256), deferred.params.groups, 1});
+  else if (deferred.bins) {
+    struct PredictBinsParams { PredictParams p; u32 hist_bins; } bp{deferred.params, deferred.hist_bins};
+    command.dispatch("predict_bins", {b[0], b[1], b[2], b[3], b[4], deferred.output, b[5], b[6], b[7], b[8],
+                                      deferred.bins, deferred.cuts, deferred.cut_counts},
+                     bp, {div_up(deferred.params.rows, 256), deferred.params.groups, 1}, {256, 1, 1});
+  }
   else
     command.dispatch("predict", {b[0], b[1], b[2], b[3], b[4], deferred.output, b[5], b[6], b[7], b[8]},
                      deferred.params, {div_up(deferred.params.rows, 256), deferred.params.groups, 1});
@@ -683,18 +700,36 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
                             integer("metal_gradient_root_fusion", 1);
   // Ordinary DMatrix feature storage is immutable. QuantileDMatrix can decode
   // changed feature types into the same storage, so retain its eager boundary.
-  bool defer_prediction = fuse_gradient_root && !data.is_quantile && !vector &&
+  bool defer_prediction = fuse_gradient_root && (!data.is_quantile || data.rows >= 16384) && !vector &&
                           integer("num_parallel_tree", 1) == 1 && objective() <= 10 &&
                           !weighted && data.get_info("base_margin").empty() &&
                           tree_updaters_.size() == 1 && integer("metal_defer_prediction", 1);
-  auto async_depth = integer("metal_async_rounds", 0);
+  auto async_depth = integer("metal_async_rounds",
+                             (data.rows >= 8192 && !integer("metal_split_screening_stats", 0)) ? 2 : 0);
   require(async_depth <= 4, "metal_async_rounds must be in [0, 4].");
   // Asynchronous rounds extend deferred updates: the next margin update reads
   // a GPU-emitted Node table, so an eligible GPU-driven round returns before
   // its command completes. Other updates first retire committed rounds.
+  auto req_depth = integer("max_depth", 6);
+  auto ct_param = integer("metal_concurrent_trees", 1);
   bool async = defer_prediction && async_depth && groups == 1 &&
                number("colsample_bylevel", 1) == 1 && number("colsample_bynode", 1) == 1;
-  if (!async) drain();
+  bool async_multi = defer_prediction && async_depth && groups > 1 &&
+                     number("colsample_bylevel", 1) == 1 && number("colsample_bynode", 1) == 1 &&
+                     integer("metal_batch_trees", 1) != 0 && ct_param != 0 &&
+                     data.rows >= 16384 && integer("metal_gpu_tree", 1) != 0 &&
+                     str("grow_policy", "depthwise") != "lossguide" &&
+                     integer("max_leaves", 0) == 0 &&
+                     req_depth >= 2 && req_depth <= (data.cols <= 128 ? 10u : 6u) &&
+                     data.histogram_bins <= 256 &&
+                     integer("metal_partition_scan", 1) != 0 &&
+                     integer("metal_fused_partition", 1) != 0 &&
+                     integer("metal_histogram_subtraction", 1) != 0 &&
+                     str("interaction_constraints").empty() &&
+                     std::none_of(data.categorical.as<std::uint8_t>(),
+                                  data.categorical.as<std::uint8_t>() + data.cols,
+                                  [](auto t) { return t != 0; });
+  if (!async && !async_multi) drain();
   // Retirement during this call must not report an older tree's depth.
   async_tuning_round_ = UINT32_MAX;
   if (!defer_prediction) flush_prediction_caches();
@@ -763,11 +798,23 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
     prediction = encode_deferred_prediction(*pending.cache, command);
     consumed_prediction = true;
   }
-  if (!custom_gradient) {
+  bool fused_grad_partial = !custom_gradient && !is_linear() && !is_tree_update() && !sampling &&
+                            objective() <= 10 && groups == 1 && gradient_groups == 1 && data.rows >= 4096;
+  Buffer fused_partial;
+  if (fused_grad_partial) {
+    fused_partial = scratch(round_buffers_.partial,
+                            checked_product(div_up(data.rows, kGradientRowsPerTile),
+                                            kGradientPartialWords * sizeof(u32)));
+    command.dispatch("gradients_and_partial_sums",
+                     {prediction, data.labels, data.weights, gradient, fused_partial}, p,
+                     {div_up(data.rows, kGradientRowsPerTile), 1, 1}, {256, 1, 1});
+  } else if (!custom_gradient) {
     if (objective() == 11 || objective() == 12) smooth_gradients(command, data, prediction, gradient, p);
     else if (objective() == 13 || objective() == 14) distribution_gradients(command, data, prediction, gradient, p);
     else if (objective() == 15 || objective() == 16) survival_gradients(command, data, prediction, gradient, p);
     else if (objective() >= 17) ranking_gradients(command, data, prediction, gradient, p, iteration);
+    else if ((objective() == 3 || objective() == 4) && groups > 1 && groups <= 32)
+      command.dispatch("gradients_softmax", {prediction, data.labels, data.weights, gradient}, p, {div_up(data.rows, 256), 1, 1});
     else command.dispatch("gradients", {prediction, data.labels, data.weights, gradient}, p, {div_up(data.rows, 256), groups, 1});
   }
   if (is_linear()) {
@@ -779,15 +826,17 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
   Buffer scales, quantized, value_scales, quantized_values;
   if (!is_tree_update() && !sampling) {
     auto quantize = [&](Buffer const& source, u32 columns, Buffer& scale, Buffer& output, bool values) {
-      Buffer partial = scratch(values ? round_buffers_.value_partial : round_buffers_.partial,
-                               checked_product(checked_product(div_up(data.rows, kGradientRowsPerTile), columns),
-                                               kGradientPartialWords * sizeof(u32)));
+      Buffer partial = (!values && fused_grad_partial) ? fused_partial :
+          scratch(values ? round_buffers_.value_partial : round_buffers_.partial,
+                  checked_product(checked_product(div_up(data.rows, kGradientRowsPerTile), columns),
+                                  kGradientPartialWords * sizeof(u32)));
       scale = scratch(values ? round_buffers_.value_scale : round_buffers_.scale,
                       checked_product(columns, sizeof(Pair) + sizeof(GradCert)));
       output = scratch(values ? round_buffers_.value_quantized : round_buffers_.quantized,
                        checked_product(checked_product(data.rows, columns), 2 * sizeof(std::int64_t)));
       auto qp = p; qp.groups = columns;
-      command.dispatch("gradient_partial_sums", {source, partial}, qp, {div_up(data.rows, kGradientRowsPerTile), columns, 1});
+      if (values || !fused_grad_partial)
+        command.dispatch("gradient_partial_sums", {source, partial}, qp, {div_up(data.rows, kGradientRowsPerTile), columns, 1});
       command.dispatch("gradient_scales", {partial, scale}, qp, {2, columns, 1});
       command.dispatch("quantize_gradients", {source, scale, output}, qp, {div_up(data.rows, 256), columns, 1});
     };
@@ -799,9 +848,8 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
   // still covers both command buffers. Explicitly coalesced prologues keep
   // their single encoder; asynchronous rounds already overlap host work with
   // the previous round, so a second command buffer would only add overhead.
-  bool commit_early = fuse_gradient_root && !coalesce_prologue && !async &&
+  bool commit_early = fuse_gradient_root && !coalesce_prologue && !async && !async_multi &&
                       integer("metal_commit_early", 1) != 0;
-  if (commit_early) command.flush();
   auto parallel = integer("num_parallel_tree", 1);
   auto eta = number("learning_rate", 0.3f) / parallel;
   auto tree_groups = vector ? 1u : groups;
@@ -814,18 +862,126 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
   if (batch_trees && !fuse_gradient_root)
     batch_owned.emplace("GPU tree batch", integer("metal_coalesce_encoders", 0), integer("metal_compute_fill", 0));
   Command* batch_cmd = batch_trees ? (fuse_gradient_root ? &command : &*batch_owned) : nullptr;
+  Buffer precomputed_roots;
+  std::size_t root_hist_bytes = 0;
+  if (batch_trees && !vector && tree_groups > 1 && data.quantized_dense && data.rows > 0 &&
+      data.rows <= (1u << 24) && data.cols >= 64 && data.histogram_bins <= 256 &&
+      integer("metal_gpu_tree", 1) != 0 && str("grow_policy", "depthwise") != "lossguide" &&
+      integer("max_leaves", 0) == 0 && integer("max_depth", 6) >= 2 && integer("max_depth", 6) <= 10 &&
+      integer("metal_partition_scan", 1) != 0 && integer("metal_fused_partition", 1) != 0 &&
+      integer("metal_histogram_subtraction", 1) != 0 && integer("metal_histogram_first_bin", 1) != 0 &&
+      integer("metal_histogram_skip_first_bin", 1) != 0 && integer("metal_histogram_packed_bins", 16) != 0 &&
+      integer("metal_histogram_schedule", 2) != 0 && integer("metal_histogram_single_owner", 1) != 0 &&
+      str("interaction_constraints").empty() &&
+      std::none_of(data.categorical.as<std::uint8_t>(), data.categorical.as<std::uint8_t>() + data.cols,
+                   [](auto t) { return t != 0; }) &&
+      data.first_bin_share() >= 0.5) {
+    if (auto csc = data.nonzero_csc()) {
+      root_hist_bytes = checked_product(checked_product(data.cols, std::size_t(data.histogram_bins) + 1),
+                                        4 * sizeof(u32));
+      precomputed_roots = scratch(round_buffers_.root_hist, checked_product(tree_groups, root_hist_bytes));
+      HistParams rp{data.rows, data.cols, data.histogram_bins, tree_groups, 0, 0, 0, 1};
+      batch_cmd->dispatch("histogram_root_csc_multiclass",
+                          {csc.col_ptr, csc.entries, quantized, scales, data.cut_counts, precomputed_roots},
+                          rp, {data.cols, div_up(tree_groups, 4), 1}, {256, 1, 1});
+    }
+  }
+  std::uint64_t est_per_tree =
+      (std::uint64_t{1} << std::min<u32>(req_depth, 10u)) * std::uint64_t(data.cols) *
+          (std::uint64_t(data.histogram_bins) + 1u) * 16u +
+      std::uint64_t(data.rows) * 16u + (4ULL << 20);
+  std::uint64_t mem_budget = std::min<std::uint64_t>(3ULL << 30, Runtime::get().recommended_working_set() / 16u);
+  u32 auto_lanes = static_cast<u32>(std::clamp<std::uint64_t>(mem_budget / std::max<std::uint64_t>(est_per_tree, 1u), 1u, 10u));
+  u32 max_lanes = ct_param > 1 ? std::min<u32>(ct_param, 10u) : auto_lanes;
+  bool concurrent_trees = batch_trees && ct_param != 0 && total_trees >= 2 && data.rows >= 16384 &&
+                          !vector && integer("metal_gpu_tree", 1) != 0 &&
+                          str("grow_policy", "depthwise") != "lossguide" &&
+                          integer("max_leaves", 0) == 0 &&
+                          req_depth >= 2 && req_depth <= (data.cols <= 128 ? 10u : 6u) &&
+                          data.histogram_bins <= 256 &&
+                          integer("metal_partition_scan", 1) != 0 &&
+                          integer("metal_fused_partition", 1) != 0 &&
+                          integer("metal_histogram_subtraction", 1) != 0 &&
+                          str("interaction_constraints").empty() &&
+                          std::none_of(data.categorical.as<std::uint8_t>(),
+                                       data.categorical.as<std::uint8_t>() + data.cols,
+                                       [](auto t) { return t != 0; });
+  async_multi = async_multi && concurrent_trees && parallel == 1 && fuse_gradient_root &&
+                !integer("metal_split_screening_stats", 0);
+  u32 num_lanes = concurrent_trees ? std::min<u32>(static_cast<u32>(total_trees), max_lanes) : 0u;
+  if (commit_early) command.flush();
   std::vector<GpuTreeRound> batch_rounds(batch_trees ? total_trees : 0);
+  Buffer batch_nodes, batch_metas;
+  u32 async_multi_node_cap = 0;
+  if (async_multi) {
+    async_multi_node_cap = (u32{1} << (req_depth + 1u)) - 1u;
+    batch_nodes = round_output(checked_product(checked_product(total_trees, async_multi_node_cap), sizeof(Node)));
+    batch_metas = round_output(checked_product(total_trees, sizeof(TreeMeta)));
+  }
   GpuTreeRound async_tree;
   std::size_t k = 0;
-  for (u32 group = 0; group < tree_groups; ++group) for (u32 t = 0; t < parallel; ++t, ++k) {
+  if (concurrent_trees) {
+    // Process trees in concurrent lockstep waves of up to `num_lanes` inside
+    // a single MTLDispatchTypeConcurrent compute encoder on `batch_cmd`.
+    std::vector<std::unique_ptr<Command>> wave_cmds;
+    std::vector<Command const*> wave_ptrs;
+    wave_cmds.reserve(num_lanes);
+    wave_ptrs.reserve(num_lanes);
+    u32 wave_index = 0;
+    for (u32 group = 0; group < tree_groups; ++group) for (u32 t = 0; t < parallel; ++t, ++k) {
+      if (!concurrent_trees) {
+        // Fell back to host driver on an earlier tree in this round.
+        auto tree = grow(data, quantized, scales, group, eta, false,
+                         vector ? gradient_groups : 1, vector ? groups : 1, nullptr, nullptr);
+        tree.group = group; tree.round = rounds;
+        trees.push_back(std::move(tree));
+        continue;
+      }
+      u32 lane = static_cast<u32>(wave_cmds.size());
+      auto rec = std::make_unique<Command>("GPU tree lane", false, true, /*record_only=*/true);
+      batch_rounds[k].emit_nodes = async_multi;
+      batch_rounds[k].batch_index = wave_index;
+      batch_rounds[k].root_is_batch_only = false;
+      if (async_multi) {
+        auto node_bytes = std::size_t(async_multi_node_cap) * sizeof(Node);
+        batch_rounds[k].nodes = batch_nodes.subrange(std::size_t(group) * node_bytes, node_bytes);
+        batch_rounds[k].meta = batch_metas.subrange(std::size_t(group) * sizeof(TreeMeta), sizeof(TreeMeta));
+      }
+      Buffer root_slice = precomputed_roots ?
+          precomputed_roots.subrange(std::size_t(group) * root_hist_bytes, root_hist_bytes) : Buffer{};
+      auto tree = grow(data, quantized, scales, group, eta, false,
+                       vector ? gradient_groups : 1, vector ? groups : 1,
+                       rec.get(), &batch_rounds[k], root_slice, static_cast<int>(lane));
+      if (batch_rounds[k]) {
+        wave_ptrs.push_back(rec.get());
+        wave_cmds.push_back(std::move(rec));
+        if (wave_cmds.size() == num_lanes || k + 1 == total_trees) {
+          batch_cmd->replay_concurrent(wave_ptrs);
+          if (commit_early && k + 1 < total_trees) batch_cmd->flush();
+          wave_cmds.clear();
+          wave_ptrs.clear();
+          ++wave_index;
+        }
+        continue;
+      }
+      concurrent_trees = false;
+      batch_trees = false;
+      async_multi = false;
+      pending.publish();
+      tree.group = group; tree.round = rounds;
+      trees.push_back(std::move(tree));
+    }
+  } else for (u32 group = 0; group < tree_groups; ++group) for (u32 t = 0; t < parallel; ++t, ++k) {
     if (batch_trees) {
       batch_rounds[k].emit_nodes = false;
       batch_rounds[k].batch_index = static_cast<u32>(k);
       batch_rounds[k].root_is_batch_only = !fuse_gradient_root;
       if (k > 0 && commit_early) batch_cmd->flush();
+      Buffer root_slice = precomputed_roots ?
+          precomputed_roots.subrange(std::size_t(group) * root_hist_bytes, root_hist_bytes) : Buffer{};
       auto tree = grow(data, quantized, scales, group, eta, false,
                        vector ? gradient_groups : 1, vector ? groups : 1,
-                       batch_cmd, &batch_rounds[k]);
+                       batch_cmd, &batch_rounds[k], root_slice);
       if (batch_rounds[k]) continue;
       batch_trees = false;
       pending.publish();
@@ -864,12 +1020,53 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
         modify_tree(tree, data, sampled_refresh ? sampled.values : gradient, eta, updater, sampled_refresh);
     trees.push_back(std::move(tree));
   }
+  if (async_multi && batch_trees) {
+    auto margin_bytes = static_cast<std::size_t>(data.rows) * groups * sizeof(float);
+    auto next_prediction = round_buffers ? pooled_buffer(margin_pool_, margin_bytes) : Buffer(margin_bytes);
+    command.commit();
+    auto round_id = batch_rounds.front().round;
+    inflight_.push_back(InFlightRound{std::move(owned_command), std::move(batch_rounds), batch_nodes, batch_metas});
+    pending.publish();
+    ++rounds;
+    active_tuning["prediction_cache_deferred"] = 1;
+    active_tuning["prediction_cache_consumed"] = consumed_prediction;
+    active_tuning["async_rounds"] = async_depth;
+    active_tuning["batch_trees"] = 1;
+    active_tuning["round_buffers"] = round_buffers;
+    active_tuning["commit_early"] = commit_early;
+    PredictParams pp{data.rows, data.cols, groups, static_cast<u32>(total_trees), rounds - 1, rounds, objective(), 1, 1, groups, 0, 0};
+    auto input = data.is_sparse() ? data.sparse_->csr_row_ptr : data.partition_data();
+    auto bounds = data.partition_category_bounds();
+    pp.bin_partition = static_cast<u32>(static_cast<bool>(bounds));
+    auto const& unused = batch_metas;
+    bool use_bins_pred = !data.is_sparse() && data.bins && data.cuts && data.cut_counts &&
+                         data.cuts_sorted && data.histogram_bins <= 65534 && !bounds &&
+                         input.native() == data.data.native() &&
+                         std::none_of(data.categorical.as<std::uint8_t>(),
+                                      data.categorical.as<std::uint8_t>() + data.cols,
+                                      [](auto t) { return t != 0; });
+    prediction_cache(data).deferred = DeferredPrediction{{input, batch_nodes, batch_metas, unused, prediction,
+                                                          unused, unused, unused, bounds ? bounds : unused},
+                                                         next_prediction, pp, rounds,
+                                                         data.is_sparse() ? data.sparse_->csr_col_idx : Buffer{},
+                                                         data.is_sparse() ? data.partition_data() : Buffer{},
+                                                         use_bins_pred ? data.bins : Buffer{},
+                                                         use_bins_pred ? data.cuts : Buffer{},
+                                                         use_bins_pred ? data.cut_counts : Buffer{},
+                                                         use_bins_pred ? data.histogram_bins : 0u};
+    async_tuning_round_ = round_id;
+    while (!inflight_.empty() && (inflight_.size() > async_depth || inflight_.front().command->completed()))
+      retire_round();
+    return;
+  }
   if (batch_trees) {
     record(fuse_gradient_root ? "gradient_tree" : "gpu_tree", batch_cmd->wait());
     pending.publish();
     for (std::size_t idx = 0; idx < total_trees; ++idx) {
       auto const& round = batch_rounds[idx];
-      if (round.unit_mismatch) active_tuning["histogram_unit_hessian"] = !round.unit_mismatch.as<u32>()[0];
+      if (round.unit_mismatch)
+        active_tuning["histogram_unit_hessian"] =
+            !reinterpret_cast<GradCert const*>(round.unit_mismatch.as<Pair>() + round.unit_groups)[round.group].unit_mismatch;
       if (round.screen_counters) {
         auto const* values = round.screen_counters.as<u32>();
         split_screening.candidates += values[0]; split_screening.certified += values[1];
@@ -886,7 +1083,9 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
   if (async_tree) {
     auto next_prediction = round_buffers ? pooled_buffer(margin_pool_, margin_bytes) : Buffer(margin_bytes);
     command.commit();
-    inflight_.push_back(InFlightRound{std::move(owned_command), async_tree});
+    std::vector<GpuTreeRound> single_tree;
+    single_tree.push_back(async_tree);
+    inflight_.push_back(InFlightRound{std::move(owned_command), std::move(single_tree), {}, {}});
     // The committed command now produces this cache version.
     pending.publish();
     ++rounds;
@@ -904,11 +1103,21 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
     auto bounds = data.partition_category_bounds();
     pp.bin_partition = static_cast<u32>(static_cast<bool>(bounds));
     auto const& unused = async_tree.meta;
+    bool use_bins_pred = !data.is_sparse() && data.bins && data.cuts && data.cut_counts &&
+                         data.cuts_sorted && data.histogram_bins <= 65534 && !bounds &&
+                         input.native() == data.data.native() &&
+                         std::none_of(data.categorical.as<std::uint8_t>(),
+                                      data.categorical.as<std::uint8_t>() + data.cols,
+                                      [](auto t) { return t != 0; });
     prediction_cache(data).deferred = DeferredPrediction{{input, async_tree.nodes, async_tree.meta, unused, prediction,
                                                           unused, unused, unused, bounds ? bounds : unused},
                                                          next_prediction, pp, rounds,
                                                          data.is_sparse() ? data.sparse_->csr_col_idx : Buffer{},
-                                                         data.is_sparse() ? data.partition_data() : Buffer{}};
+                                                         data.is_sparse() ? data.partition_data() : Buffer{},
+                                                         use_bins_pred ? data.bins : Buffer{},
+                                                         use_bins_pred ? data.cuts : Buffer{},
+                                                         use_bins_pred ? data.cut_counts : Buffer{},
+                                                         use_bins_pred ? data.histogram_bins : 0u};
     async_tuning_round_ = async_tree.round;
     // Retire completed rounds in order, then bound the rounds in flight.
     while (!inflight_.empty() && (inflight_.size() > async_depth || inflight_.front().command->completed()))
@@ -961,9 +1170,20 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
     } else {
       auto input = unpartitioned ? data.data : data.partition_data();
       if (defer_prediction && active_tuning["gpu_tree"]) {
+        bool use_bins_pred = !unpartitioned && data.bins && data.cuts && data.cut_counts &&
+                             data.cuts_sorted && data.histogram_bins <= 65534 && !bounds &&
+                             input.native() == data.data.native() &&
+                             std::none_of(data.categorical.as<std::uint8_t>(),
+                                          data.categorical.as<std::uint8_t>() + data.cols,
+                                          [](auto t) { return t != 0; });
         cached.deferred = DeferredPrediction{{input, forest_nodes_, forest_trees_, base_buffer_, prediction,
                                               forest_categories_, forest_weights_, forest_leaf_weights_,
-                                              bounds ? bounds : base_buffer_}, next_prediction, pp, version};
+                                              bounds ? bounds : base_buffer_}, next_prediction, pp, version,
+                                             {}, {},
+                                             use_bins_pred ? data.bins : Buffer{},
+                                             use_bins_pred ? data.cuts : Buffer{},
+                                             use_bins_pred ? data.cut_counts : Buffer{},
+                                             use_bins_pred ? data.histogram_bins : 0u};
         active_tuning["prediction_cache_deferred"] = 1;
       } else {
         Command cache("update training predictions");
@@ -996,6 +1216,8 @@ void Learner::reset(bool clear_dropout) {
     ranking_bias_work_initialized_ = false;
   }
   tree_workspace_.clear(); tree_workspace_inputs_.clear();
+  parallel_workspaces_.clear(); parallel_workspace_inputs_.clear();
+  hist_pool_.clear();
   round_buffers_ = {}; margin_pool_.clear(); round_output_pool_.clear();
   refresh_workspace_.clear();
   sampling_workspace_.clear();

@@ -386,7 +386,7 @@ kernel void vector_leaf_sums(device const float* data [[buffer(0)]],
     index = left ? uint(node.left) : uint(node.right);
     node = nodes[index];
   }
-  auto pair = gradient[ulong(id.x) * p.targets + id.y];
+  auto pair = gradient[ulong(id.y) * p.rows + id.x];
   auto offset = (ulong(index) * p.targets + id.y) * 4;
   add64(sums + offset, pair.x); add64(sums + offset + 2, pair.y);
 }

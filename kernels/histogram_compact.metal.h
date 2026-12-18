@@ -19,7 +19,7 @@ inline void histogram_compact_single(
   for (uint i = task.begin + tid; i < task.end; i += 256) {
     uint row = row_ids[i];
     uint bin = load_bin(bins, ulong(task.feature) * p.rows + row, p.bins);
-    long2 value = gradients[ulong(row) * p.groups + p.group + block.y];
+    long2 value = gradients[ulong(p.group + block.y) * p.rows + row];
     if (Missing && bin == 0xffffffffu) {
       missing += as_type<ulong2>(value);
     } else {
@@ -62,7 +62,7 @@ inline void histogram_compact_pair(
   ulong2 missing[2] = {ulong2(0), ulong2(0)};
   for (uint i = task.begin + tid; i < task.end; i += 256) {
     uint row = row_ids[i];
-    long2 value = gradients[ulong(row) * p.groups + p.group + block.y];
+    long2 value = gradients[ulong(p.group + block.y) * p.rows + row];
     for (uint f = 0; f < features; ++f) {
       uint bin = load_bin(bins, ulong(task.feature + f) * p.rows + row, p.bins);
       if (bin == 0xffffffffu) {
@@ -147,5 +147,16 @@ kernel void fill_histogram_built(device uint4* histogram [[buffer(0)]],
   uint count = counts[block.y];
   if ((plan.padding & kHistogramPlanSingleOwner) && count && count <= plan.rows_per_tile) return;
   ulong offset = (ulong(block.y) * p.cols + block.x) * (p.bins + 1);
+  for (uint bin = tid; bin <= p.bins; bin += 256) histogram[offset + bin] = uint4(0);
+}
+
+kernel void fill_histogram_built_list(device uint4* histogram [[buffer(0)]],
+                                      device const uint* fill_nodes [[buffer(1)]],
+                                      constant HistParams& p [[buffer(2)]],
+                                      uint2 block [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]]) {
+  if (block.x >= p.cols) return;
+  uint node = fill_nodes[block.y];
+  ulong offset = (ulong(node) * p.cols + block.x) * (p.bins + 1);
   for (uint bin = tid; bin <= p.bins; bin += 256) histogram[offset + bin] = uint4(0);
 }

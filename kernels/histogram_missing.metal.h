@@ -32,7 +32,7 @@ kernel void histogram_missing(device const ushort* bins [[buffer(0)]],
   for (uint i = task.begin + tid; i < task.end; i += 256) {
     uint row = row_ids[i];
     uint bin = load_bin(bins, ulong(task.feature) * p.rows + row, p.bins);
-    long2 value = gradients[ulong(row) * p.groups + p.group + block.y];
+    long2 value = gradients[ulong(p.group + block.y) * p.rows + row];
     if (bin == 0xffffffffu) {
       missing += as_type<ulong2>(value);
     } else if (p.bins <= 512) {
@@ -81,7 +81,7 @@ kernel void histogram_grouped_missing(device const ushort* bins [[buffer(0)]],
   ulong2 missing[4] = {ulong2(0), ulong2(0), ulong2(0), ulong2(0)};
   for (uint i = task.begin + tid; i < task.end; i += 256) {
     uint row = row_ids[i];
-    long2 value = gradients[ulong(row) * p.groups + p.group + block.y];
+    long2 value = gradients[ulong(p.group + block.y) * p.rows + row];
     for (uint f = 0; f < features; ++f) {
       uint bin = load_bin(bins, ulong(task.feature + f) * p.rows + row, p.bins);
       if (bin == 0xffffffffu) {

@@ -27,7 +27,7 @@ kernel void histogram_present(device const ushort* bins [[buffer(0)]],
     uint row = row_ids[i];
     uint bin = load_bin(bins, ulong(task.feature) * p.rows + row, p.bins);
     if (bin == 0xffffffffu) continue;
-    long2 value = gradients[ulong(row) * p.groups + p.group + block.y];
+    long2 value = gradients[ulong(p.group + block.y) * p.rows + row];
     if (p.bins <= 512) {
       add64(local + bin * 4, value.x); add64(local + bin * 4 + 2, value.y);
     } else {
@@ -75,7 +75,7 @@ kernel void histogram_grouped_present(device const ushort* bins [[buffer(0)]],
       any_present = any_present || row_bins[f] != 0xffffffffu;
     }
     if (!any_present) continue;
-    long2 value = gradients[ulong(row) * p.groups + p.group + block.y];
+    long2 value = gradients[ulong(p.group + block.y) * p.rows + row];
     for (uint f = 0; f < features; ++f) {
       uint bin = row_bins[f];
       if (bin == 0xffffffffu) continue;

@@ -49,7 +49,7 @@ kernel void histogram_csr_accumulate(device const uint* csr_row_ptr [[buffer(0)]
     uint row_nnz = 0;
     if (tid < chunk_rows) {
       uint row = row_ids[chunk + tid];
-      long2 g = gradients[ulong(row) * p.groups + grad_group];
+      long2 g = gradients[ulong(grad_group) * p.rows + row];
       thread_node_sum += as_type<ulong2>(g);
       uint rb = csr_row_ptr[row], re = csr_row_ptr[row + 1];
       row_nnz = re - rb;
@@ -284,7 +284,7 @@ kernel void vector_leaf_sums_csr(device const uint* csr_row_ptr [[buffer(0)]],
     index = left ? uint(node.left) : uint(node.right);
     node = nodes[index];
   }
-  auto pair = gradient[ulong(id.x) * p.targets + id.y];
+  auto pair = gradient[ulong(id.y) * p.rows + id.x];
   auto offset = (ulong(index) * p.targets + id.y) * 4;
   add64(sums + offset, pair.x);
   add64(sums + offset + 2, pair.y);

@@ -12,7 +12,7 @@ kernel void tree_rows_compact_sampled(device const long2* gradients [[buffer(0)]
   uint row = block * 256 + tid;
   bool keep = false;
   if (row < p.rows) {
-    long2 q = gradients[ulong(row) * p.groups + p.group];
+    long2 q = gradients[ulong(p.group) * p.rows + row];
     keep = (q.x != 0 || q.y != 0);
   }
   uint prefix = simd_prefix_exclusive_sum(uint(keep));
