@@ -114,15 +114,23 @@ kernel void select_dense_root_split(device const Split* candidates [[buffer(0)]]
                                       device const float* minima [[buffer(7)]],
                                       constant SplitParams& p [[buffer(8)]], uint tid [[thread_index_in_threadgroup]]) {
   threadgroup ScalarRootCertificate warps[16];
+  threadgroup float warp_gains[8];
+  threadgroup uint warp_feats[8];
   uint lane = tid & 31, warp = tid / 32;
   float gain = -INFINITY;
   uint feature = 0xffffffffu;
-  for (uint f = lane; f < p.cols; f += 32) {
+  for (uint f = tid; f < p.cols; f += 256) {
     float other = candidates[f].gain;
     if (other > gain || (other == gain && f < feature)) { gain = other; feature = f; }
   }
   float maximum = simd_max(gain);
   feature = simd_min(gain == maximum ? feature : 0xffffffffu);
+  if (lane == 0) { warp_gains[warp] = maximum; warp_feats[warp] = feature; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float wg = lane < 8 ? warp_gains[lane] : -INFINITY;
+  uint wf = lane < 8 ? warp_feats[lane] : 0xffffffffu;
+  float wmax = simd_max(wg);
+  feature = simd_min(wg == wmax ? wf : 0xffffffffu);
   Split result = candidates[feature];
   bool numeric = result.feature >= 0 && !result.split_type;
   ScalarRootRange root{0, counts[0], 0}, selected{0, 0, 0};

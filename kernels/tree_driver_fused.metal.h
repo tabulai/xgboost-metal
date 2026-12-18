@@ -103,7 +103,9 @@ inline void tree_driver_fused_prepare(TreeDriverState state,
   // These are tightly packed 12-byte argument records, not Metal uint3
   // vectors (which have 16-byte alignment/storage). Reset both atomic task
   // counters every level, including an empty/error frontier in a reused bank.
-  plan_histogram_args[0] = TreeDriverDispatch{(nodes + 63) / 64, 1, 1};
+  bool depth_fused = (p.control_flags & kTreeDriverFusedEval) && p.padding2 && state.depth >= p.padding2;
+  plan_histogram_args[0] = depth_fused ?
+      TreeDriverDispatch{0, 1, 1} : TreeDriverDispatch{(nodes + 63) / 64, 1, 1};
   histogram_args[0] = TreeDriverDispatch{0, 1, 1};
   // Parallel planning uses one threadgroup per parent; parallel selection uses
   // one SIMD-group threadgroup per node. Zero flags keep the original grids.
@@ -112,12 +114,19 @@ inline void tree_driver_fused_prepare(TreeDriverState state,
   partition_args[0] = TreeDriverDispatch{0, 1, 1};
   partition_scan_args[0] = TreeDriverDispatch{(parents + 63) / 64, 1, 1};
   uint features = p.parallel_splits ? p.split.cols : (p.split.cols + 63) / 64;
-  evaluate_args[0] = TreeDriverDispatch{nodes ? features : 0, nodes, 1};
+  uint level_cap = state.depth < p.max_depth ? (1u << state.depth) : 0u;
+  bool simd_swap = p.padding1 && state.depth > 0 &&
+      (ulong(level_cap) * p.split.cols >= ulong(p.padding1));
+  evaluate_args[0] = depth_fused ?
+      TreeDriverDispatch{nodes ? features : 0, 0, 1} :
+      simd_swap ? TreeDriverDispatch{nodes, nodes ? features : 0, 1} :
+                  TreeDriverDispatch{nodes ? features : 0, nodes, 1};
   select_args[0] = TreeDriverDispatch{
       p.control_flags & kTreeDriverParallelSelect ? nodes : (nodes + 63) / 64, 1, 1};
-  subtract_args[0] = TreeDriverDispatch{
-      nodes ? (p.histogram_entries + 255) / 256 : 0,
-      histogram[0].subtract ? parents : 0, 1};
+  subtract_args[0] = (p.control_flags & kTreeDriverFillBuiltList) ?
+      TreeDriverDispatch{p.split.cols, 0, 1} :
+      TreeDriverDispatch{nodes ? (p.histogram_entries + 255) / 256 : 0,
+                         histogram[0].subtract ? parents : 0, 1};
   ulong bytes = ulong(nodes) * p.histogram_entries * 16;
   zero_bytes[0] = bytes;
   zero_args[0] = TreeDriverDispatch{uint(min((bytes + 4095) / 4096, 65535ul)), 1, 1};

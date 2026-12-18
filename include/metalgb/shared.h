@@ -103,13 +103,18 @@ struct HistogramPlanParams { u32 nodes, cols, features, rows_per_tile, subtract,
 // A tagged HistTask.node is the only task building that histogram slice.
 enum : u32 {
   kHistogramTileRecords = 1, kHistogramTileMajor = 2, kHistogramCertI32 = 4,
+  kHistogramRootDepth = 8,
   kHistogramPackedShift = 16,
   kHistogramPlanTiles = 1, kHistogramPlanSingleOwner = 2,
-  kHistogramSingleOwnerTag = 0x80000000u
+  kHistogramSingleOwnerTag = 0x80000000u,
+  kHistogramFirstTileTag = 0x40000000u,
+  kHistogramNodeMask = 0x3fffffffu
 };
 struct GradCert {
   u32 max_g_lo, max_g_hi, or_g_lo, or_g_hi;
   u32 max_h_lo, max_h_hi, or_h_lo, or_h_hi;
+  u32 abs_mismatch, unit_mismatch, pad0, pad1;
+  u32 root_g_lo, root_g_hi, root_h_lo, root_h_hi;
 };
 struct SplitParams {
   u32 nodes, cols, bins, group;
@@ -121,6 +126,9 @@ struct SplitParams {
 // cells, node_cut enables them, statistics enables candidate counters and
 // inherit takes nonroot parent statistics from the parent's selected split.
 struct ScreenParams { u32 cut_offset{0}, node_cut{0}, statistics{0}, inherit{0}; };
+struct FusedHistEvalParams { HistParams hp; ScreenParams scr; u32 surv_cap, scored_cap, fused_max_rows, pad1; };
+struct ScreenSurvivor { u32 node, feature, bin; float hi; IntPair left; };
+struct ScreenExactPair { u32 node, feature; };
 struct Split {
   // Applied scalar statistics are filled only after the winning feature is
   // selected. parent_weight/total_h retain the original node statistics.
@@ -163,7 +171,8 @@ enum : u32 { kTreeDriverCapacityError = 1, kTreeDriverNodeError = 2 };
 // Parallel expansion handles at most kTreeDriverSlots.
 enum : u32 {
   kTreeDriverParallelSelect = 1, kTreeDriverParallelPlan = 2, kTreeDriverDenseRoot = 4,
-  kTreeDriverSampledRows = 8, kTreeDriverMonotone = 16
+  kTreeDriverSampledRows = 8, kTreeDriverMonotone = 16, kTreeDriverFillBuiltList = 32,
+  kTreeDriverFusedEval = 64
 };
 enum : u32 { kTreeDriverSlots = 512 };
 struct TreeSampleParams {
@@ -240,6 +249,9 @@ static_assert(sizeof(IntPair) == 16);
 static_assert(sizeof(SplitParams) == 64);
 static_assert(sizeof(Split) == 96);
 static_assert(sizeof(ScreenParams) == 16);
+static_assert(sizeof(FusedHistEvalParams) == 64);
+static_assert(sizeof(ScreenSurvivor) == 32);
+static_assert(sizeof(ScreenExactPair) == 8);
 static_assert(sizeof(ScalarTileParams) == 80);
 static_assert(sizeof(ScalarTileChoice) == 112);
 static_assert(sizeof(VectorSplitParams) == 80);
@@ -271,7 +283,7 @@ static_assert(sizeof(TreeDriverParams) == 136);
 static_assert(sizeof(TreeDriverDispatch) == 12);
 static_assert(sizeof(TreeEmitParams) == 16);
 static_assert(sizeof(TreeEmitSweepParams) == 16);
-static_assert(sizeof(GradCert) == 32);
+static_assert(sizeof(GradCert) == 64);
 static_assert(sizeof(TreeSampleParams) == 32);
 static_assert(sizeof(IngestParams) == 64);
 }  // namespace metalgb

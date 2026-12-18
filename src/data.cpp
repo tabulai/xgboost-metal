@@ -1301,7 +1301,7 @@ void Matrix::quantize(u32 requested_bins, Matrix const* reference) {
   max_bin = requested_bins;
   quantized_types_changed_ = reference && reference->quantized_types_changed_;
   partition_data_ = {}; partition_bounds_ = {};
-  packed_bins_ = {}; packed_chunk_ = 0; first_bin_share_ = -1;
+  packed_bins_ = {}; packed_chunk_ = 0; nonzero_csc_ = {}; nonzero_csc_built_ = false; first_bin_share_ = -1;
   export_cuts();
 }
 void Matrix::decode_quantiles(Buffer const& output, bool representative, bool numeric_only) const {
@@ -1349,9 +1349,15 @@ void Matrix::update_feature_types() {
   if (max_bin) export_cuts();
   if (is_quantile) {
     if (is_sparse()) {
-      decode_quantiles(sparse_->csr_val, false);
+      Buffer next(sparse_->csr_val.size());
+      decode_quantiles(next, false);
+      sparse_->csr_val = std::move(next);
       sparse_->csc_col_ptr = {}; sparse_->csc_row_idx = {}; sparse_->csc_val = {};
-    } else decode_quantiles(data, false);
+    } else {
+      Buffer next(data.size());
+      decode_quantiles(next, false);
+      data = std::move(next);
+    }
   }
   ++generation;
   slice_parent_.reset(); slice_indices_ = {};
@@ -1425,6 +1431,39 @@ Buffer Matrix::packed_bins(u32 chunk) const {
   }
   return packed_bins_;
 }
+Matrix::NonzeroCsc Matrix::nonzero_csc() const {
+  if (!bins || !rows || !cols || !quantized_dense || histogram_bins > 256 || rows > (1u << 24)) return {};
+  std::lock_guard lock(recode_mutex_);
+  if (!nonzero_csc_built_) {
+    Buffer col_counts(checked_product(cols, sizeof(u32)));
+    PackBinsParams p{rows, cols, histogram_bins, 0, 0};
+    {
+      Command command("count nonzero histogram bins");
+      command.dispatch("count_nonzero_bins", {bins, col_counts}, p, {cols, 1, 1});
+      command.wait();
+    }
+    Buffer col_ptr(checked_product(std::size_t(cols) + 1, sizeof(u32)));
+    auto const* counts = col_counts.as<u32>();
+    auto* ptr = col_ptr.as<u32>();
+    std::uint64_t total = 0;
+    for (u32 f = 0; f < cols; ++f) {
+      ptr[f] = static_cast<u32>(total);
+      total += counts[f];
+    }
+    ptr[cols] = static_cast<u32>(total);
+    if (total <= UINT32_MAX) {
+      Buffer entries(checked_product(std::max<std::size_t>(total, 1), sizeof(u32)));
+      if (total > 0) {
+        Command command("fill nonzero histogram bins");
+        command.dispatch("fill_nonzero_bins", {bins, col_ptr, entries}, p, {cols, 1, 1});
+        command.wait();
+      }
+      nonzero_csc_ = NonzeroCsc{std::move(col_ptr), std::move(entries), static_cast<u32>(total)};
+    }
+    nonzero_csc_built_ = true;
+  }
+  return nonzero_csc_;
+}
 double Matrix::first_bin_share() const {
   if (!bins || !rows || !cols || histogram_bins > 65534) return 0;
   std::lock_guard lock(recode_mutex_);
@@ -1465,12 +1504,18 @@ Buffer Matrix::partition_category_bounds() const {
 }
 void Matrix::export_cuts() {
   cut_ptr = {0}; cut_values.clear();
+  cuts_sorted = true;
   for (u32 c = 0; c < cols; ++c) {
     auto n = cut_counts.as<u32>()[c];
     auto values = cuts.as<float>() + static_cast<std::size_t>(c) * histogram_bins;
     if (!categorical.as<std::uint8_t>()[c]) cut_values.push_back(-std::numeric_limits<float>::infinity());
     cut_values.insert(cut_values.end(), values, values + n);
     cut_ptr.push_back(cut_values.size());
+    if (cuts_sorted && n > 1) {
+      for (u32 j = 0; j + 1 < n; ++j) {
+        if (!(values[j] <= values[j + 1])) { cuts_sorted = false; break; }
+      }
+    }
   }
 }
 std::shared_ptr<Matrix> Matrix::slice(std::span<int const> indices, bool allow_groups) const {
@@ -1656,7 +1701,7 @@ void Matrix::append(Matrix const& batch) {
     feature_names = batch.feature_names; feature_types = batch.feature_types;
     max_bin = 0; bins = {}; ++generation; refresh_metadata();
     slice_parent_.reset(); slice_indices_ = {};
-    packed_bins_ = {}; packed_chunk_ = 0; first_bin_share_ = -1;
+    packed_bins_ = {}; packed_chunk_ = 0; nonzero_csc_ = {}; nonzero_csc_built_ = false; first_bin_share_ = -1;
     return;
   }
   std::vector<float> values(checked_product(new_rows, batch.cols));
@@ -1689,6 +1734,6 @@ void Matrix::append(Matrix const& batch) {
   feature_names = batch.feature_names; feature_types = batch.feature_types;
   max_bin = 0; ++generation; refresh_metadata();
   slice_parent_.reset(); slice_indices_ = {};
-  packed_bins_ = {}; packed_chunk_ = 0; first_bin_share_ = -1;
+  packed_bins_ = {}; packed_chunk_ = 0; nonzero_csc_ = {}; nonzero_csc_built_ = false; first_bin_share_ = -1;
 }
 }  // namespace metalgb

@@ -69,25 +69,23 @@ kernel void tree_emit_multiply_sweep(device uint* output [[buffer(0)]],
 // totals, then applied parent statistics for expanded nodes. An invalid
 // driver state emits one zero leaf, keeping the consumer's traversal in
 // bounds until the host rejects that round.
-kernel void tree_emit_nodes(device const TreeDriverState* state [[buffer(0)]],
-                            device const uint* flags [[buffer(1)]],
-                            device const uint* history [[buffer(2)]],
-                            device uint* nodes [[buffer(3)]],
-                            device TreeMeta* meta [[buffer(4)]],
-                            constant TreeEmitParams& p [[buffer(5)]],
-                            uint tid [[thread_index_in_threadgroup]],
-                            uint threads [[threads_per_threadgroup]],
-                            uint simd [[simdgroup_index_in_threadgroup]],
-                            uint simds [[simdgroups_per_threadgroup]],
-                            uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup ushort parent_of[kTreeEmitNodes];
-  threadgroup ushort first_child[kTreeEmitNodes];
-  threadgroup uint totals[kTreeEmitThreads / 32];
+template <bool BatchOffset>
+inline void tree_emit_nodes_body(device const TreeDriverState* state,
+                                 device const uint* flags,
+                                 device const uint* history,
+                                 device uint* nodes,
+                                 device TreeMeta* meta,
+                                 constant TreeEmitParams& p,
+                                 uint tid, uint threads, uint simd, uint simds, uint lane,
+                                 threadgroup ushort* parent_of,
+                                 threadgroup ushort* first_child,
+                                 threadgroup uint* totals) {
   TreeDriverState s = state[0];
   uint capacity = min(p.node_capacity, kTreeEmitNodes);
+  uint node_begin = BatchOffset ? p.group * p.node_capacity : 0u;
   if (s.error || !s.node_count || s.node_count > capacity) {
     if (tid < kTreeEmitNodeWords) nodes[tid] = tid < 4 ? 0xffffffffu : 0u;
-    if (!tid) meta[0] = TreeMeta{0, 1, p.group, p.round, 0, 1, 0};
+    if (!tid) meta[0] = TreeMeta{node_begin, 1, p.group, p.round, 0, 1, 0};
     return;
   }
   uint count = s.node_count;
@@ -150,5 +148,41 @@ kernel void tree_emit_nodes(device const TreeDriverState* state [[buffer(0)]],
     for (uint word = 0; word < kTreeEmitNodeWords; ++word)
       nodes[ulong(id) * kTreeEmitNodeWords + word] = node[word];
   }
-  if (!tid) meta[0] = TreeMeta{0, count, p.group, p.round, 0, 1, 0};
+  if (!tid) meta[0] = TreeMeta{node_begin, count, p.group, p.round, 0, 1, 0};
+}
+
+kernel void tree_emit_nodes(device const TreeDriverState* state [[buffer(0)]],
+                            device const uint* flags [[buffer(1)]],
+                            device const uint* history [[buffer(2)]],
+                            device uint* nodes [[buffer(3)]],
+                            device TreeMeta* meta [[buffer(4)]],
+                            constant TreeEmitParams& p [[buffer(5)]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint threads [[threads_per_threadgroup]],
+                            uint simd [[simdgroup_index_in_threadgroup]],
+                            uint simds [[simdgroups_per_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup ushort parent_of[kTreeEmitNodes];
+  threadgroup ushort first_child[kTreeEmitNodes];
+  threadgroup uint totals[kTreeEmitThreads / 32];
+  tree_emit_nodes_body<false>(state, flags, history, nodes, meta, p, tid, threads, simd, simds, lane,
+                              parent_of, first_child, totals);
+}
+
+kernel void tree_emit_nodes_batch(device const TreeDriverState* state [[buffer(0)]],
+                                  device const uint* flags [[buffer(1)]],
+                                  device const uint* history [[buffer(2)]],
+                                  device uint* nodes [[buffer(3)]],
+                                  device TreeMeta* meta [[buffer(4)]],
+                                  constant TreeEmitParams& p [[buffer(5)]],
+                                  uint tid [[thread_index_in_threadgroup]],
+                                  uint threads [[threads_per_threadgroup]],
+                                  uint simd [[simdgroup_index_in_threadgroup]],
+                                  uint simds [[simdgroups_per_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup ushort parent_of[kTreeEmitNodes];
+  threadgroup ushort first_child[kTreeEmitNodes];
+  threadgroup uint totals[kTreeEmitThreads / 32];
+  tree_emit_nodes_body<true>(state, flags, history, nodes, meta, p, tid, threads, simd, simds, lane,
+                             parent_of, first_child, totals);
 }

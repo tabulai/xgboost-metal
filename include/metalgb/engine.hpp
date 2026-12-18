@@ -103,7 +103,7 @@ struct Matrix : std::enable_shared_from_this<Matrix> {
   u32 cut_tile_size{0}, cut_tile_count{0};
   u32 summary_group_size{0}, summary_batch_count{0};
   u32 weighted_summary_stages{0}, weighted_summary_batch_count{0};
-  bool is_simple{true}, is_quantile{false}, quantized_dense{false};
+  bool is_simple{true}, is_quantile{false}, quantized_dense{false}, cuts_sorted{false};
   double quantize_seconds{0};
   std::uint64_t quantize_commands{0};
   Buffer bins, cuts, cut_counts, cut_minima, categorical;
@@ -150,6 +150,8 @@ struct Matrix : std::enable_shared_from_this<Matrix> {
   // with a missing-flag plane (one ushort per row and chunk).
   [[nodiscard]] Buffer packed_bins(u32 chunk) const;
   [[nodiscard]] bool packed_bins_masked() const { return histogram_bins == 256 && !quantized_dense; }
+  struct NonzeroCsc { Buffer col_ptr, entries; u32 nnz{0}; explicit operator bool() const { return static_cast<bool>(col_ptr); } };
+  [[nodiscard]] NonzeroCsc nonzero_csc() const;
   // Mean share of present values in bin 0 over the features, from a strided
   // sample of at most 4096 rows and 1024 features; cached until the bins
   // change. Histograms sum bin 0 privately when it dominates (zeros of
@@ -165,6 +167,8 @@ struct Matrix : std::enable_shared_from_this<Matrix> {
   mutable Buffer partition_data_, partition_bounds_, materialized_dense_;
   mutable Buffer packed_bins_;
   mutable u32 packed_chunk_{0};
+  mutable NonzeroCsc nonzero_csc_;
+  mutable bool nonzero_csc_built_{false};
   mutable double first_bin_share_{-1};
   std::weak_ptr<Matrix const> slice_parent_;
   Buffer slice_indices_;
@@ -193,6 +197,7 @@ struct GpuTreeRound {
   u32 group{0}, round{0}, node_capacity{0}, batch_index{0};
   bool record_paths{true}, emit_nodes{true}, root_is_batch_only{false};
   Buffer unit_mismatch{}, screen_counters{};
+  u32 unit_groups{0};
   explicit operator bool() const { return static_cast<bool>(state); }
 };
 // Host assembly of a completed GPU-driven tree, shared by both round modes.
@@ -265,19 +270,22 @@ class Learner {
   [[nodiscard]] bool has_inflight_rounds() const { return !inflight_.empty(); }
   // Reusable buffer for an asynchronous round's GPU outputs.
   Buffer round_output(std::size_t bytes);
+  Buffer hist_pool(std::size_t bytes);
  private:
   std::vector<Tree> trees_to_update_;
   bool update_original_weights_{false};
   std::vector<std::string> tree_updaters_{"grow_metal_hist"};
   std::vector<Buffer> tree_workspace_;
   std::vector<std::vector<std::uint8_t>> tree_workspace_inputs_;
+  std::vector<std::vector<Buffer>> parallel_workspaces_;
+  std::vector<std::vector<std::vector<std::uint8_t>>> parallel_workspace_inputs_;
   // Persistent per-round scratch (metal_round_buffers). Pooled buffers are
   // reused only when no host reference remains, so a margin buffer returned
   // to a caller is never rewritten.
   struct RoundBuffers {
-    Buffer gradient, partial, scale, quantized, value_partial, value_scale, value_quantized;
+    Buffer gradient, partial, scale, quantized, value_partial, value_scale, value_quantized, root_hist;
   } round_buffers_;
-  std::vector<Buffer> margin_pool_, round_output_pool_, metric_pool_;
+  std::vector<Buffer> margin_pool_, round_output_pool_, metric_pool_, hist_pool_;
   Buffer pooled_buffer(std::vector<Buffer>& pool, std::size_t bytes);
   // A committed round. Its GPU outputs stay referenced until retirement, so
   // the output pool cannot hand them out while the host may still read them.
@@ -285,7 +293,8 @@ class Learner {
   // orders, and are read by the host only after drain().
   struct InFlightRound {
     std::unique_ptr<Command> command;
-    GpuTreeRound tree;
+    std::vector<GpuTreeRound> trees;
+    Buffer batch_nodes, batch_metas;
   };
   std::deque<InFlightRound> inflight_;
   u32 async_tuning_round_{UINT32_MAX};
@@ -352,6 +361,8 @@ class Learner {
     PredictParams params;
     u32 rounds;
     Buffer csr_col_idx{}, csr_val{};
+    Buffer bins{}, cuts{}, cut_counts{};
+    u32 hist_bins{0};
   };
   struct PredictionCache {
     std::weak_ptr<Matrix const> matrix;
@@ -428,7 +439,8 @@ class Learner {
   double metric(Matrix const& data, Buffer const& prediction, std::string const& name);
   Tree grow(Matrix& data, Buffer const& gradients, Buffer const& scales, u32 group, float eta,
             bool compact = false, u32 targets = 1, u32 outputs = 1, Command* root_command = nullptr,
-            GpuTreeRound* async_round = nullptr);
+            GpuTreeRound* async_round = nullptr, Buffer const& precomputed_root = {},
+            int workspace_slot = -1);
   void update_vector_leaves(Tree& tree, Matrix const& data, Buffer const& gradient, Buffer const& scales, float eta);
 };
 }  // namespace metalgb

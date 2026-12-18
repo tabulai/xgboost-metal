@@ -23,6 +23,33 @@ kernel void gradient_partial_sums(device const Pair* gradient [[buffer(0)]],
     partial[offset + lane] = atomic_load_explicit(mass + lane, memory_order_relaxed);
 }
 
+kernel void gradients_and_partial_sums(device const float* predictions [[buffer(0)]],
+                                       device const float* labels [[buffer(1)]],
+                                       device const float* weights [[buffer(2)]],
+                                       device Pair* output [[buffer(3)]],
+                                       device uint* partial [[buffer(4)]],
+                                       constant GradientParams& p [[buffer(5)]],
+                                       uint2 block [[threadgroup_position_in_grid]],
+                                       uint lane [[thread_index_in_threadgroup]]) {
+  threadgroup atomic_uint mass[kGradientPartialWords];
+  if (lane < kGradientPartialWords) atomic_store_explicit(mass + lane, 0, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  ulong begin = ulong(block.x) * kGradientRowsPerTile;
+  ulong end = min(begin + kGradientRowsPerTile, ulong(p.rows));
+  uint group = block.y;
+  for (ulong row = begin + lane; row < end; row += 256) {
+    Pair value = compute_gradient_pair(predictions, labels, weights, p, uint(row), group);
+    output[row * p.groups + group] = value;
+    mass_atomic_bits(mass, as_type<uint>(value.g) & 0x7fffffffu);
+    mass_atomic_bits(mass + kObjectiveMassWords, as_type<uint>(value.h) & 0x7fffffffu);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  ulong tiles = (ulong(p.rows) + kGradientRowsPerTile - 1) / kGradientRowsPerTile;
+  ulong offset = (ulong(group) * tiles + block.x) * kGradientPartialWords;
+  if (lane < kGradientPartialWords)
+    partial[offset + lane] = atomic_load_explicit(mass + lane, memory_order_relaxed);
+}
+
 kernel void gradient_scales(device const uint* partial [[buffer(0)]],
                              device float2* scales [[buffer(1)]],
                              constant GradientParams& p [[buffer(2)]],
@@ -62,6 +89,7 @@ kernel void gradient_scales(device const uint* partial [[buffer(0)]],
     reinterpret_cast<device float*>(scales)[block.y * 2 + block.x] =
         as_type<float>(uint(62 - exponent + 127) << 23);
     if (block.x == 0)
-      reinterpret_cast<device GradCert*>(scales + p.groups)[block.y] = GradCert{0, 0, 0, 0, 0, 0, 0, 0};
+      reinterpret_cast<device GradCert*>(scales + p.groups)[block.y] =
+          GradCert{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
   }
 }

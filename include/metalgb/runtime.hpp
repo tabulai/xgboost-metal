@@ -1,11 +1,13 @@
 #pragma once
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <initializer_list>
 #include <memory>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace metalgb {
@@ -25,10 +27,14 @@ class Buffer {
   static Buffer view_subrange_readonly(void const* data, std::size_t bytes,
                                        std::size_t& byte_offset, bool* zero_copied = nullptr,
                                        bool prefer_zero_copy = false);
-  [[nodiscard]] void* data() const;
+  [[nodiscard]] void* data() const {
+    return ptr_ ? static_cast<char*>(ptr_) + offset_ : nullptr;
+  }
   [[nodiscard]] std::size_t size() const { return bytes_; }
+  [[nodiscard]] std::size_t offset() const { return offset_; }
   [[nodiscard]] void* native() const { return object_.get(); }
   [[nodiscard]] Buffer prefix(std::size_t bytes) const;
+  [[nodiscard]] Buffer subrange(std::size_t byte_offset, std::size_t bytes) const;
   // Grow geometrically, preserving only the initialized prefix. Returns true
   // when a new allocation was needed; size() is the resulting byte capacity.
   bool reserve(std::size_t bytes, std::size_t preserve_bytes);
@@ -40,6 +46,8 @@ class Buffer {
   void zero() const { if (bytes_) std::memset(data(), 0, bytes_); }
  private:
   std::shared_ptr<void> object_;
+  void* ptr_{nullptr};
+  std::size_t offset_{0};
   std::size_t bytes_{0};
 };
 
@@ -52,9 +60,11 @@ class Runtime {
   [[nodiscard]] std::string info() const;
   [[nodiscard]] void* device() const;
   [[nodiscard]] void* queue() const;
+  [[nodiscard]] std::uint64_t recommended_working_set() const;
   [[nodiscard]] void* pipeline(std::string_view name);
   static void const* shared_mtl_buffer_contents(void* mtl_buffer);
  private:
+  friend class Command;
   Runtime();
   ~Runtime();
   struct Impl;
@@ -63,7 +73,8 @@ class Runtime {
 
 class Command {
  public:
-  explicit Command(std::string_view label, bool coalesce = false, bool compute_fill = false);
+  explicit Command(std::string_view label, bool coalesce = false, bool compute_fill = false,
+                   bool record_only = false);
   ~Command();
   Command(Command const&) = delete;
   Command& operator=(Command const&) = delete;
@@ -85,6 +96,9 @@ class Command {
   }
   void zero(Buffer const& buffer);
   void set_coalescing(bool enabled);
+  // Encode multiple independent recorded commands in lockstep inside one
+  // MTLDispatchTypeConcurrent compute encoder with buffer barriers between steps.
+  void replay_concurrent(std::span<Command const* const> lanes);
   // Submit the work encoded so far and continue in a new command buffer on
   // the same queue. Queue order and tracked buffers keep the dispatch order.
   void flush();
@@ -97,6 +111,19 @@ class Command {
   double wait();
   [[nodiscard]] std::size_t encoder_count() const { return encoder_count_; }
  private:
+  struct RecordedOp {
+    bool indirect{false};
+    char kernel[96]{};
+    std::uint8_t kernel_len{0};
+    Buffer buffers[32];
+    std::uint8_t num_buffers{0};
+    std::uint8_t params[256]{};
+    std::uint16_t param_size{0};
+    Buffer indirect_args;
+    Extent groups{};
+    Extent threads{256, 1, 1};
+    std::size_t threadgroup_bytes{0};
+  };
   void* begin_compute(std::string_view kernel);
   void end_compute();
   void submit_current();
@@ -104,8 +131,10 @@ class Command {
   struct Profile;
   std::unique_ptr<Profile> profile_;
   std::vector<void*> flushed_;
+  std::vector<RecordedOp> recorded_;
   std::string label_;
   bool started_{false};
+  bool record_only_{false};
   void* object_{nullptr};
   void* encoder_{nullptr};
   std::size_t encoder_count_{0};
