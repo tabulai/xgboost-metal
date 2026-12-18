@@ -87,6 +87,32 @@ execution target clear in shared application code.
 
 ## Benchmarks
 
+### M4 Max 100-round training benchmarks
+
+Compared the PR #5 Metal build (`6a94863`) with the previous Metal build (`24db1f9`) and stock XGBoost 3.4.1 on the same Apple M4 Max running macOS 26.6.2. Stock XGBoost used 16 OpenMP threads. Each time is the median of three 100-round fits per build, run in fresh processes with rotating build order.
+
+| Training workload | Metal (`24db1f9`) | Metal (`6a94863`) | Stock CPU | Speedup vs prior Metal | Speedup vs stock CPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| MNIST, depth 6 | 2.468 s | **1.146 s** | 22.783 s | 2.15× | 19.89× |
+| Fashion MNIST, depth 6 | 2.947 s | **1.557 s** | 28.941 s | 1.89× | 18.59× |
+| Dense regression, depth 6 | 94.0 ms | 63.4 ms | 222.6 ms | 1.48× | 3.51× |
+| Regression with 15% missing, depth 6 | 99.0 ms | 68.8 ms | 316.6 ms | 1.44× | 4.60× |
+| Dense regression, depth 8 | 137.9 ms | 90.1 ms | 463.9 ms | 1.53× | 5.15× |
+| Regression with 15% missing, depth 8 | 150.3 ms | 105.9 ms | 647.6 ms | 1.42× | 6.11× |
+| Dense regression, depth 10 | 242.7 ms | 144.8 ms | 953.9 ms | 1.68× | 6.59× |
+| Regression with 15% missing, depth 10 | 271.9 ms | 184.4 ms | 1.368 s | 1.47× | 7.42× |
+| Dense regression, depth 12, host-driven on Metal | 1.711 s | 598.6 ms | 2.192 s | 2.86× | 3.66× |
+| Regression with 15% missing, depth 12, host-driven on Metal | 1.705 s | 665.4 ms | 3.031 s | 2.56× | 4.56× |
+
+Regression timings measure `xgb.train` on prebuilt 65,536 × 32 matrices with 256 bins, after a 20-round warmup. Classification timings include matrix preparation inside `XGBClassifier.fit`, after a separate three-round warmup. Both image datasets used 60,000 training images and 10,000 test images, `float64` pixels divided by 255, learning rate 0.3, and seed 42.
+
+The two Metal builds produced **bit-for-bit identical UBJ and JSON models and predictions on all ten workloads**, including predicted labels and probabilities for both image datasets. Stock XGBoost matched all eight regression prediction arrays bit for bit. Its serialized model bytes differed on all ten workloads, and its predicted labels and probabilities differed on both image datasets. The per-workload parity results and matching SHA-256 hashes are recorded in [PR #5](https://github.com/tabulai/xgboost-metal/pull/5).
+
+| Dataset | Metal accuracy | Stock CPU accuracy | Metal log loss | Stock CPU log loss |
+| --- | ---: | ---: | ---: | ---: |
+| MNIST | 98.00% | 97.84% | 0.064656 | 0.068454 |
+| Fashion MNIST | 90.08% | 89.85% | 0.295224 | 0.288365 |
+
 ### Controlled regression: Metal GPU vs stock CPU
 
 Measured November 12, 2026 on an **M5 Ultra** (80-core GPU, 36 CPU cores, 512 GiB), **M4 Max** (16 CPU cores, 128 GiB), and **M1 Ultra** (20 CPU cores, 128 GiB). The Metal libraries were built in Release mode on each machine from commit `69a31a0`; CPU runs used the same OpenMP-enabled `xgboost 3.4.1` wheel and OpenMP runtime. All used Python 3.13.11 and NumPy 2.5.4. CPU thread counts used the available cores: 36, 16, and 20, respectively.
