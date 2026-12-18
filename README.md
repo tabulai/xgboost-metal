@@ -47,7 +47,7 @@ provide the same `xgboost` package:
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install "xgboost-metal[sklearn] @ https://github.com/tabulai/xgboost-metal/releases/download/v0.1.1/xgboost_metal-0.1.1-py3-none-macosx_14_0_arm64.whl"
+python -m pip install "xgboost-metal[sklearn] @ https://github.com/tabulai/xgboost-metal/releases/download/v0.1.2/xgboost_metal-0.1.2-py3-none-macosx_14_0_arm64.whl"
 ```
 
 The `sklearn` extra installs the dependencies for the example below; remove

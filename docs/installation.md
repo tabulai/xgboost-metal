@@ -18,18 +18,18 @@ same Python import name and should be installed in separate environments.
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install "xgboost-metal @ https://github.com/tabulai/xgboost-metal/releases/download/v0.1.1/xgboost_metal-0.1.1-py3-none-macosx_14_0_arm64.whl"
+python -m pip install "xgboost-metal @ https://github.com/tabulai/xgboost-metal/releases/download/v0.1.2/xgboost_metal-0.1.2-py3-none-macosx_14_0_arm64.whl"
 ```
 
 The core package has no required Python dependencies. For scikit-learn
 estimators and pandas dataframes, install the optional extra:
 
 ```sh
-python -m pip install "xgboost-metal[sklearn] @ https://github.com/tabulai/xgboost-metal/releases/download/v0.1.1/xgboost_metal-0.1.1-py3-none-macosx_14_0_arm64.whl"
+python -m pip install "xgboost-metal[sklearn] @ https://github.com/tabulai/xgboost-metal/releases/download/v0.1.2/xgboost_metal-0.1.2-py3-none-macosx_14_0_arm64.whl"
 ```
 
 For Arrow input, also install `pyarrow`. To install another release, replace
-both occurrences of `0.1.1` in the URL with its version.
+both occurrences of `0.1.2` in the URL with its version.
 
 The distribution is named `xgboost-metal`; its Python module is named
 `xgboost`, so use `import xgboost as xgb`. The package does not provide an
