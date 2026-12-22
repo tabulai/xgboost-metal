@@ -7,8 +7,8 @@ imply compatibility with every upstream feature.
 
 ## Changes for 3.6
 
-This source tree targets a development snapshot. The published 0.1.2 wheel
-targets 3.5.0-dev. Build from source to use the changes below.
+The xgboost-metal 0.1.3 wheel targets the XGBoost 3.6.0-dev snapshot above.
+Version 0.1.2 used the 3.5.0-dev baseline.
 
 - `reg:squaredlog1perror` fits in log1p space and returns predictions on the
   original scale. The older `reg:squaredlogerror` remains available.
