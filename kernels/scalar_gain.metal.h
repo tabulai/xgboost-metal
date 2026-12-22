@@ -125,6 +125,14 @@ inline ulong hist_gain_bits(ulong2 sum, float leaf, bool constrained, constant S
   return cox_fma_bits(cox_add_bits(alpha, alpha), w & ~kCoxSign, cost) ^ kCoxSign;
 }
 
+inline float hist_rounded_loss_change(ulong before, ulong after) {
+  float gain = cox_float_result(cox_add_bits(after, before ^ kCoxSign));
+  // SplitEntry rejects overflow when the binary64 change is stored in f32.
+  if (!isfinite(gain)) return -INFINITY;
+  // A gain at or below one binary64 epsilon of the parent is rounding noise.
+  return gain > 0 && cox_float_bits(gain) <= cox_scale_bits(before & ~kCoxSign, -52) ? 0 : gain;
+}
+
 inline float hist_loss_change(ulong2 left, ulong2 right, long2 total, float2 scale,
                               float lw, float rw, float2 bounds, constant SplitParams& p) {
   bool constrained = isfinite(bounds.x) || isfinite(bounds.y);
@@ -134,9 +142,5 @@ inline float hist_loss_change(ulong2 left, ulong2 right, long2 total, float2 sca
   ulong before = hist_gain_bits(parent, pw, constrained, p);
   ulong after = cox_add_bits(hist_gain_bits(left, lw, constrained, p),
                             hist_gain_bits(right, rw, constrained, p));
-  float gain = cox_float_result(cox_add_bits(after, before ^ kCoxSign));
-  // SplitEntry rejects overflow when the binary64 change is stored in f32.
-  if (!isfinite(gain)) return -INFINITY;
-  // A gain at or below one binary64 epsilon of the parent is rounding noise.
-  return gain > 0 && cox_float_bits(gain) <= cox_scale_bits(before & ~kCoxSign, -52) ? 0 : gain;
+  return hist_rounded_loss_change(before, after);
 }

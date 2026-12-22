@@ -766,8 +766,8 @@ inline void score_screened_survivors_body(
       if (cls == kScreenInvalid || (cls == kScreenValid && t_hi < cur_cut)) return;
     }
   }
-  float4 node_stats = scr.inherit ?
-      screen_inherited_parent<Scorer>(total_int, scale, sp, inherited + s.node / 2, s.node & 1) :
+  float3 node_stats = scr.inherit ?
+      screen_inherited_parent<Scorer>(total_int, scale, inherited + s.node / 2, s.node & 1) :
       screen_parent_stats<Scorer>(total_int, scale, sp, node_bounds);
   float w = node_stats.x;
   Split cand = {-INFINITY, 0, 0, 0, 0, 0, -1, 0, w, w, node_stats.y, node_stats.z};
@@ -776,8 +776,7 @@ inline void score_screened_survivors_body(
   bool reverse = (s.bin >> 8) != 0;
   float threshold = reverse ? (bin == 0 ? minima[s.feature] : cuts[ulong(s.feature) * sp.bins + bin - 1]) :
                               cuts[ulong(s.feature) * sp.bins + bin];
-  screen_exact<Scorer>(cand, left, right, scale, threshold, uint(reverse), s.feature,
-                       monotone[s.feature], node_bounds, node_stats.w, sp);
+  screen_exact<Scorer>(cand, left, right, scale, threshold, uint(reverse), s.feature, sp);
   if (cand.feature < 0 || !(cand.gain > -INFINITY)) return;
   uint gkey = fp32_order_key(cand.gain);
   cur_best = atomic_load_explicit(best_gain_cell, memory_order_relaxed);
@@ -834,15 +833,14 @@ inline void evaluate_exact_pairs_body(
                     as_type<uint>(node_bounds.x) == 0xff800000u &&
                     as_type<uint>(node_bounds.y) == 0x7f800000u &&
                     screen_parent_gain_tight(total_int, scale, sp, parent_lo, parent_hi);
-  float4 node_stats = scr.inherit ?
-      screen_inherited_parent<Scorer>(total_int, scale, sp, inherited + node / 2, node & 1) :
+  float3 node_stats = scr.inherit ?
+      screen_inherited_parent<Scorer>(total_int, scale, inherited + node / 2, node & 1) :
       screen_parent_stats<Scorer>(total_int, scale, sp, node_bounds);
   float w = node_stats.x;
   Split initial = {-INFINITY, 0, 0, 0, 0, 0, -1, 0, w, w, node_stats.y, node_stats.z};
   initial.parent_weight = w;
   Split best = initial;
   uint order = 0xffffffffu;
-  int sign = monotone[feature];
   ulong offset = (ulong(node) * sp.cols + feature) * (sp.bins + 1u) * 4ul;
   long2 miss = screen_load_bin(histogram, offset + ulong(sp.bins) * 4ul);
   bool has_missing = (miss.x != 0 || miss.y != 0);
@@ -865,8 +863,8 @@ inline void evaluate_exact_pairs_body(
       }
       if (run_exact) {
         ScreenHeld held = {bin, kScreenValid, 0, left, total_int - left};
-        screen_simd_score<Scorer, false>(best, order, held, initial, count, feature, sign,
-                                         scale, node_bounds, node_stats.w, cuts, minima, sp);
+        screen_simd_score<Scorer, false>(best, order, held, initial, count, feature, scale,
+                                         cuts, minima, sp);
       }
     }
     if (has_missing && in_range && (nonzero || bin + 1 == count)) {
@@ -880,8 +878,8 @@ inline void evaluate_exact_pairs_body(
       }
       if (run_exact) {
         ScreenHeld held = {bin | 0x100u, kScreenValid, 0, b_left, b_right};
-        screen_simd_score<Scorer, false>(best, order, held, initial, count, feature, sign,
-                                         scale, node_bounds, node_stats.w, cuts, minima, sp);
+        screen_simd_score<Scorer, false>(best, order, held, initial, count, feature, scale,
+                                         cuts, minima, sp);
       }
     }
   }
@@ -918,12 +916,9 @@ inline void select_splits_fused_body(
       long2 total_int = node_sums[node];
       float2 scale = scales[sp.group];
       float2 node_bounds = bounds[node];
-      float4 stats;
+      float3 stats;
       if (scr.inherit) {
-        Split source = inherited[node / 2];
-        auto sum_g = split_stat_value_bits_fast(total_int.x, scale.x);
-        stats = (node & 1) ? float4(source.right_weight, cox_float_result(sum_g), source.right_h, 0)
-                           : float4(source.left_weight, cox_float_result(sum_g), source.left_h, 0);
+        stats = screen_inherited_parent<Scorer>(total_int, scale, inherited + node / 2, node & 1);
       } else {
         stats = screen_parent_stats<Scorer>(total_int, scale, sp, node_bounds);
       }

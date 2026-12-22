@@ -39,8 +39,11 @@ with end-to-end time. Include batch size and whether prediction reuses a cached
 matrix or model result. Run warmups before timing, use repeated measurements,
 and report the median and range.
 
-For a multicore CPU baseline, use an OpenMP-enabled XGBoost build and report
-the available cores, hardware threads, and effective thread setting. Include
+For a multicore CPU baseline, use a Release build with parallelism enabled.
+For the pinned XGBoost 3.6 snapshot on macOS, configure a separate CPU build
+with `-DUSE_THREADPOOL=ON -DUSE_OPENMP=OFF`. Keep the single-threaded reference
+used by the compatibility tests separate. Report the available cores,
+hardware threads, and effective thread setting. Include
 the default all-thread configuration as the primary baseline. If thread tuning
 is performed, publish it as an additional result with its selection procedure.
 
@@ -556,7 +559,9 @@ removes redundant operations when their inputs are finite, preserving signed
 zero and every original rounding point. Other inputs retain the original
 arithmetic. This path requires compact splits and fast statistics, so its
 default use is limited to eligible missing-containing or depth-eight-and-deeper
-training. Set it to zero for the original scoring arithmetic.
+training. Set it to zero for the original unscreened scoring arithmetic.
+Screened candidates with fast statistics share the 3.6 scorer described below
+regardless of this flag.
 
 Latest-tree fields `histogram_compact_scratch`, `histogram_clear_built`, and
 `fused_score` report selected paths, not counts of executed operations. Setting
@@ -567,8 +572,8 @@ candidates that can still win. Each lane encloses the exact float32 gain of its
 forward and backward candidates using native float32 arithmetic. Every native
 result steps one or more ulps outward, which holds under round-to-nearest-even
 or round-toward-zero. The 24-bit truncation of each integer sum brackets its
-binary64 value. The child gain then lies within `G^2 / (H + lambda)` times
-`1 +- 2^-22`: the error from rounding the weight cancels at the optimum.
+binary64 value. The tighter bound allows a relative error of `2^-22` around
+`G^2 / (H + lambda)`, including the rounding in the 3.6 child score.
 Magnitude guards keep every operand normal. A candidate is skipped only when
 its upper bound is below the best lower bound certified in its node, so its
 exact gain is strictly smaller and it can neither win nor tie. Uncertain cases
@@ -582,10 +587,19 @@ Selection requires zero L1 regularization, no `max_delta_step` clamp, finite
 recheck node bounds and each feature's constraint. Screened twins replace the
 GPU driver's skip-empty sparse and compact nonroot scorers, and the host
 driver's descendant scorers when `fallback_parallel_splits` is selected (see
-its cut-count default above); the host's 32-lane evaluator stays unscreened.
-Without the
-node cutoff below, each per-feature `Split` is byte-identical to its
+its cut-count default above). The host's 32-lane evaluator stays unscreened.
+Without the node cutoff below, each per-feature `Split` is byte-identical to its
 unscreened twin.
+
+For surviving candidates, the fast statistics path rounds the gradient
+square and its quotient by the regularized Hessian separately in binary64.
+Five 11-bit steps supply the 52 fraction bits and three rounding bits. A
+native float estimate speeds up each step. Integer products and remainders
+determine each digit and the final ties-to-even rounding. Both child scores
+and the parent score stay in binary64 until the gain difference is stored as
+float32. Only a candidate that improves the lane's best gain needs new leaf
+weights. To compare against the general scorer, set `metal_split_screening=0`
+and check the serialized model and predictions on identical inputs.
 
 `metal_split_screening_root` applies the same screening to the parallel root
 scorer of either driver. It defaults to one for missing-containing input,
@@ -614,8 +628,8 @@ cutoff, because the clear cost more than it saved there.
 With screening, `metal_split_inherit_parent=1` takes a GPU-driver child's exact
 weight and cover from its parent's selected split. The GPU apply step has
 already written that split, and its scorer computed both values from the
-child's integer sums. The child then recomputes only its gain and gradient
-total, with the same functions, avoiding the parent division and a barrier.
+child's integer sums. Completing the node record then requires only the
+gradient total. This avoids recomputing the parent weight and a barrier.
 The GPU driver's node bounds are infinite, so these weights are unclamped.
 Host-driven trees that select the screened fallback scorer inherit the same
 way from the host's copy of each parent's selected split: screening requires

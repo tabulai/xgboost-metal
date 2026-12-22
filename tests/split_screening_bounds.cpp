@@ -63,6 +63,15 @@ CandidateSet candidate_cases(std::size_t count, std::mt19937_64& rng) {
     set.add(sign * numerator, denominator, -sign * numerator / 3, denominator / 2, 0x1p40f, 0x1p40f);
     set.add(sign * numerator, denominator, 0, 1ll << 52, 0x1p40f, 0x1p52f);
   }
+  // Exact zero, squares on either side of 2, and divisors close
+  // to powers of two exercise the screened binary64 quotient digits.
+  for (i64 g : {0ll, 1ll, 6369051672525772ll, 6369051672525773ll, (1ll << 53) - 1}) {
+    for (i64 h : {(1ll << 52) - 1, 1ll << 52, (1ll << 52) + 1, (1ll << 53) - 1}) {
+      set.add(g, h, -g, h, 0x1p52f, 0x1p52f);
+      set.add(g, h, 1, 1, 0x1p-126f, 0x1p127f);
+      set.add(g, h, -1, 1, 0x1p127f, 0x1p-126f);
+    }
+  }
   while (set.sums.size() < count) {
     auto kind = set.sums.size() % 12;
     switch (kind) {
@@ -159,7 +168,7 @@ Counts check_candidates(std::size_t cases, std::mt19937_64& rng) {
   Buffer sums(set.sums.data(), n * sizeof(set.sums[0]));
   Buffer scales(set.scales.data(), n * sizeof(set.scales[0]));
   Buffer exact(n * 4 * sizeof(u32)), enclosure(n * 4 * sizeof(float)), parents(n * 4 * sizeof(u32));
-  Buffer inherited(n * 2 * sizeof(u32));
+  Buffer screened(n * 4 * sizeof(u32));
   Counts counts;
   const float subnormal = std::numeric_limits<float>::denorm_min() * 3;
   struct Setting { float lambda, minimum; };
@@ -169,7 +178,7 @@ Counts check_candidates(std::size_t cases, std::mt19937_64& rng) {
     SplitParams p{};
     p.nodes = static_cast<u32>(n); p.reg_lambda = setting.lambda; p.min_child_weight = setting.minimum;
     Command command("screen enclosure probe");
-    command.dispatch("screen_probe_candidates", {sums, scales, exact, enclosure, parents, inherited}, p,
+    command.dispatch("screen_probe_candidates", {sums, scales, exact, enclosure, parents, screened}, p,
                      {div_up(n, 256), 1, 1});
     command.wait();
     auto e = exact.as<u32>();
@@ -186,8 +195,10 @@ Counts check_candidates(std::size_t cases, std::mt19937_64& rng) {
       u32 gain = e[4 * i], result = e[4 * i + 3];
       check(e[4 * i + 1] == gain && e[4 * i + 2] == gain, "Exact scorer families disagree:" + describe());
       check(q[4 * i + 1] == q[4 * i] && q[4 * i + 2] == q[4 * i], "Exact parent gains disagree:" + describe());
-      auto r = inherited.as<u32>();
-      check(r[2 * i] == q[4 * i] && r[2 * i + 1] == q[4 * i], "Gain from an inherited weight differs:" + describe());
+      auto r = screened.as<u32>() + 4 * i;
+      check(r[3] == 1, "Screened binary64 score differs:" + describe());
+      check(r[0] == gain, "Screened split gain differs:" + describe());
+      check(!r[1] && !r[2], "Screened leaf weights differ:" + describe());
       if (q[4 * i + 3]) {
         double exact_parent = bits_float(q[4 * i]);
         check(b[4 * i + 2] <= exact_parent && exact_parent <= b[4 * i + 3],
