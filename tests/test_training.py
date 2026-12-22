@@ -25,7 +25,7 @@ def test_real_metal_backend():
 
 @pytest.mark.parametrize("objective", ["reg:squarederror", "binary:logistic", "reg:logistic",
     "binary:logitraw", "multi:softprob", "multi:softmax", "count:poisson", "reg:gamma",
-    "reg:tweedie", "reg:squaredlogerror", "reg:pseudohubererror", "binary:hinge"])
+    "reg:tweedie", "reg:squaredlogerror", "reg:squaredlog1perror", "reg:pseudohubererror", "binary:hinge"])
 def test_objectives_against_reference(regression, reference, objective):
     X, y = regression
     params = dict(objective=objective, max_depth=3, max_bin=256, eta=0.2)
@@ -34,7 +34,7 @@ def test_objectives_against_reference(regression, reference, objective):
     if objective.startswith("multi:"):
         y = np.digitize(y, np.quantile(y, [1 / 3, 2 / 3])).astype(np.float32)
         params["num_class"] = 3
-    if objective in ["count:poisson", "reg:gamma", "reg:tweedie", "reg:squaredlogerror"]:
+    if objective in ["count:poisson", "reg:gamma", "reg:tweedie", "reg:squaredlogerror", "reg:squaredlog1perror"]:
         y = np.exp(y / 4).astype(np.float32)
     if objective == "reg:pseudohubererror":
         params["base_score"] = 0.0
@@ -190,3 +190,140 @@ def test_invalid_parameters(regression, params, match):
     X, y = regression
     with pytest.raises(xgb.core.XGBoostError, match=match):
         xgb.train(params, xgb.DMatrix(X, label=y), 1)
+
+
+@pytest.mark.parametrize("kind", ["json", "ubj"])
+def test_log1p_link_exchange(regression, reference, tmp_path, kind):
+    X, y = regression
+    y = np.expm1(y / 3)
+    weight = np.linspace(0.1, 2.0, len(y), dtype=np.float32)
+    params = dict(objective="reg:squaredlog1perror", max_depth=3, max_bin=32)
+    expected, files = reference(X, y, params, rounds=3, weight=weight)
+    data = xgb.DMatrix(X, label=y, weight=weight)
+    history = {}
+    model = xgb.train(params, data, 3, evals=[(data, "train")], evals_result=history, verbose_eval=False)
+    np.testing.assert_allclose(history["train"]["rmsle"], json.loads(
+        (files / "history.json").read_text())["train"]["rmsle"], rtol=3e-6)
+    for booster in (model, xgb.Booster(model_file=files / f"model.{kind}")):
+        np.testing.assert_allclose(booster.predict(data), expected["prediction"], rtol=3e-6, atol=3e-6)
+        np.testing.assert_allclose(booster.predict(data, output_margin=True), expected["margin"], atol=3e-6)
+    path = tmp_path / f"metal.{kind}"
+    model.save_model(path)
+    continued, _ = reference(X, y, params, weight=weight, model=path, continue_rounds=2)
+    model = xgb.train(params, data, 2, xgb_model=path)
+    np.testing.assert_allclose(model.predict(data), continued["prediction"], rtol=3e-6, atol=3e-6)
+
+
+def test_log1p_link_domain():
+    X = np.array([[0], [1]], dtype=np.float32)
+    params = dict(objective="reg:squaredlog1perror")
+    with pytest.raises(xgb.core.XGBoostError, match="label must be greater than -1"):
+        xgb.train(params, xgb.DMatrix(X, label=[-1, 0]), 1)
+    data = xgb.DMatrix(X, label=[0, 0])
+    with pytest.raises(xgb.core.XGBoostError, match="base_score must be greater than -1"):
+        xgb.train(dict(params, base_score=-1), data, 1)
+    model = xgb.train(params, data, 1)
+    data.set_base_margin(np.array([-100, 100], dtype=np.float32))
+    np.testing.assert_array_equal(model.predict(data),
+                                  [np.nextafter(np.float32(-1), np.float32(0)), np.finfo(np.float32).max])
+
+
+def test_callback_identity_and_schedule(regression):
+    from dataclasses import dataclass
+
+    @dataclass
+    class Counter(xgb.callback.TrainingCallback):
+        count: int = 0
+
+        def after_iteration(self, model, epoch, evals_log):
+            self.count += 1
+            return False
+
+    X, y = regression
+    data = xgb.DMatrix(X, label=y)
+    first, second = Counter(), Counter()
+    scheduler = xgb.callback.LearningRateScheduler([0.0, 0.5])
+    model = xgb.train(dict(base_score=0), data, 2, callbacks=[first, second, first, scheduler])
+    assert first.count == second.count == 2
+    np.testing.assert_array_equal(model.predict(data, iteration_range=(0, 1)), 0)
+    assert np.any(model.predict(data) != 0)
+    with pytest.raises(ValueError, match="negative"):
+        xgb.callback.EarlyStopping(rounds=-1)
+
+
+def test_custom_metric_validation(regression):
+    X, y = regression
+    data = xgb.DMatrix(X, label=y)
+    with pytest.raises(ValueError, match="Dataset name"):
+        xgb.train({}, data, 1, evals=[(data, "bad name")], verbose_eval=False)
+    for name, error in [("rmse", "Duplicate metric"), ("a b", "whitespace")]:
+        with pytest.raises(ValueError, match=error):
+            xgb.train({}, data, 1, evals=[(data, "train")], verbose_eval=False,
+                      custom_metric=lambda pred, d: (name, 0.0))
+    history = {}
+    xgb.train({}, data, 1, evals=[(data, "train")], verbose_eval=False, evals_result=history,
+              custom_metric=lambda pred, d: ("custom:small", 1e-12))
+    assert history["train"]["custom:small"] == [1e-12]
+
+
+@pytest.mark.parametrize("objective", ["count:poisson", "survival:cox", "reg:tweedie"])
+@pytest.mark.parametrize("base_score", [-1.0, 0.0])
+def test_log_link_intercept(reference, objective, base_score):
+    X = np.arange(24, dtype=np.float32).reshape(12, 2)
+    y = np.arange(1, 13, dtype=np.float32)
+    params = dict(objective=objective, base_score=base_score, max_depth=2)
+    expected, _ = reference(X, y, params, rounds=2)
+    data = xgb.DMatrix(X, label=y)
+    model = xgb.train(params, data, 2)
+    assert np.isfinite(model.predict(data)).all()
+    np.testing.assert_allclose(model.predict(data, output_margin=True), expected["margin"], atol=3e-5)
+
+
+def test_global_config_rejection_is_atomic():
+    original = xgb.get_config()
+    with pytest.raises(xgb.core.XGBoostError, match="verbosity"):
+        xgb.set_config(nthread=original["nthread"] + 1, verbosity=4)
+    assert xgb.get_config() == original
+
+
+def test_cv_custom_callback_stop(regression):
+    X, y = regression
+
+    class StopAfterTwo(xgb.callback.TrainingCallback):
+        def after_iteration(self, model, epoch, evals_log):
+            return epoch == 1
+
+    history = xgb.cv({}, xgb.DMatrix(X, label=y), 5, nfold=3, as_pandas=False, callbacks=[StopAfterTwo()])
+    assert history and all(len(values) == 2 for values in history.values())
+
+
+def test_sklearn_refit_and_iteration_range(regression):
+    X, y = regression
+    model = xgb.XGBRegressor(n_estimators=4, max_depth=2)
+    model.fit(X, y, eval_set=[(X, y)], verbose=False)
+    assert model.evals_result()
+    np.testing.assert_array_equal(model.predict(X, iteration_range=(2, 0)),
+                                  model.predict(X, iteration_range=(2, 4)))
+    model.fit(X, y)
+    with pytest.raises(xgb.core.XGBoostError, match="eval_set"):
+        model.evals_result()
+
+
+def test_sklearn_custom_metrics(regression):
+    X, y = regression
+
+    def bias(actual, prediction):
+        return np.mean(prediction - actual)
+
+    def spread(actual, prediction):
+        return np.std(prediction - actual)
+
+    model = xgb.XGBRegressor(n_estimators=2, max_depth=2, eval_metric=["mae", bias, spread])
+    model.fit(X, y, eval_set=[(X, y)], verbose=False)
+    history = model.evals_result()["validation_0"]
+    assert list(history) == ["mae", "bias", "spread"]
+    pred = model.predict(X)
+    assert history["bias"][-1] == pytest.approx(bias(y, pred))
+    assert history["spread"][-1] == pytest.approx(spread(y, pred))
+    with pytest.raises(ValueError, match="distinct"):
+        model.set_params(eval_metric=[bias, bias])

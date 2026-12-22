@@ -2,10 +2,10 @@
 // over a frontier of at most kTreeDriverSlots slots; the next level's
 // parameters and indirect arguments are still prepared by thread zero.
 //
-// Node IDs: an exclusive prefix over accepted slots, in slot order, equals
-// the serial `left = created; created += 2`. Terminal-ness depends only on
-// depth, so the same rank is the compacted selected-parent index on every
-// nonterminal level.
+// Count created sibling pairs in the low 16 bits and pairs needing further
+// evaluation in the high 16. Both counts fit the bounded frontier. One prefix
+// scan gives stable node IDs and a compact frontier, so terminal pairs never
+// consume column samples in the next level.
 //
 // Errors: the first node or capacity error in slot order stops exactly the
 // writes that the serial loop stops (a slot failing the capacity check still
@@ -100,15 +100,19 @@ kernel void tree_driver_apply_prepare_parallel(device TreeDriverState* state [[b
   uint accepted = 0;
   for (uint base = 0; active && base < frontier; base += threads) {
     uint slot = base + tid;
-    bool expand = false;
+    bool expand = false, evaluate = false;
     if (slot < frontier) {
       // Match Driver::Pop, including gain equality at min_split_loss.
-      float gain = best[slot].gain;
-      expand = best[slot].feature >= 0 && gain > 1.0e-6f &&
+      device const Split* best_slot = best + slot;
+      float gain = best_slot->gain;
+      expand = best_slot->feature >= 0 && gain > 0.0f &&
                fp32_greater_equal(gain, p.min_gain) && depth < p.max_depth;
+      evaluate = expand && depth + 1 < p.max_depth &&
+                 max(best_slot->left_h, best_slot->right_h) >= 2.0f * p.split.min_child_weight;
     }
-    uint rank = simd_prefix_exclusive_sum(uint(expand));
-    uint sum = simd_sum(uint(expand));
+    uint increment = uint(expand) + (uint(evaluate) << 16);
+    uint rank = simd_prefix_exclusive_sum(increment);
+    uint sum = simd_sum(increment);
     if (!lane) totals[group] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint chunk = 0;
@@ -119,9 +123,9 @@ kernel void tree_driver_apply_prepare_parallel(device TreeDriverState* state [[b
       chunk += total;
     }
     if (slot < frontier) {
-      ranks[slot] = rank | (expand ? 0x80000000u : 0u);
+      ranks[slot] = rank | (uint(expand) << 31) | (uint(evaluate) << 30);
       // The serial loop's `created` value when it reaches this slot.
-      uint id = ids[slot], position = created + 2 * rank, error = 0xffffffffu;
+      uint id = ids[slot], position = created + 2 * (rank & 0xffffu), error = 0xffffffffu;
       if (id >= position || id >= p.node_capacity) error = 2 * slot;
       else if (expand && (position > p.node_capacity || p.node_capacity - position < 2)) error = 2 * slot + 1;
       if (error != 0xffffffffu) atomic_fetch_min_explicit(&first_error, error, memory_order_relaxed);
@@ -130,7 +134,6 @@ kernel void tree_driver_apply_prepare_parallel(device TreeDriverState* state [[b
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   uint error = atomic_load_explicit(&first_error, memory_order_relaxed);
-  bool terminal = depth + 1 >= p.max_depth;
   for (uint slot = tid; active && slot < frontier && slot <= error / 2; slot += threads) {
     uint id = ids[slot];
     if (slot == error / 2) {
@@ -140,7 +143,7 @@ kernel void tree_driver_apply_prepare_parallel(device TreeDriverState* state [[b
       }
       break;
     }
-    uint packed = ranks[slot], rank = packed & 0x7fffffffu;
+    uint packed = ranks[slot], rank = packed & 0xffffu;
     bool expand = packed >> 31;
     Split split = best[slot];
     history[id] = split;
@@ -151,7 +154,8 @@ kernel void tree_driver_apply_prepare_parallel(device TreeDriverState* state [[b
     flags[left + 1] = 0;
     // Terminal children are created but never evaluated. Their inherited
     // covers, leaves and base weights must survive the host replay untouched.
-    if (terminal) continue;
+    if (!(packed & (1u << 30))) continue;
+    rank = (packed >> 16) & 0x3fffu;
     uint child = 2 * rank;
     next_ids[child] = left;
     next_ids[child + 1] = left + 1;
@@ -175,8 +179,8 @@ kernel void tree_driver_apply_prepare_parallel(device TreeDriverState* state [[b
   else if (active && error != 0xffffffffu)
     local_state.error = error & 1 ? kTreeDriverCapacityError : kTreeDriverNodeError;
   else if (active) {
-    local_state.node_count = created + 2 * accepted;
-    local_state.frontier_count = terminal ? 0 : 2 * accepted;
+    local_state.node_count = created + 2 * (accepted & 0xffffu);
+    local_state.frontier_count = 2 * (accepted >> 16);
   }
   tree_driver_fused_prepare(local_state, split, histogram, partition, parent_count, plan_histogram_args, histogram_args, plan_partition_args, partition_args, partition_scan_args, evaluate_args, select_args, subtract_args, zero_bytes, zero_args, p);
   state[0] = local_state;
@@ -249,15 +253,18 @@ kernel void tree_driver_select_apply_prepare_parallel(device TreeDriverState* st
   uint accepted = 0;
   for (uint base = 0; active && base < frontier; base += threads) {
     uint slot = base + tid;
-    bool expand = false;
+    bool expand = false, evaluate = false;
     if (slot < frontier) {
       device const Split* best_slot = candidates + ulong(slot) * p.split.cols + chosen_feat[slot];
       float gain = best_slot->gain;
-      expand = best_slot->feature >= 0 && gain > 1.0e-6f &&
+      expand = best_slot->feature >= 0 && gain > 0.0f &&
                fp32_greater_equal(gain, p.min_gain) && depth < p.max_depth;
+      evaluate = expand && depth + 1 < p.max_depth &&
+                 max(best_slot->left_h, best_slot->right_h) >= 2.0f * p.split.min_child_weight;
     }
-    uint rank = simd_prefix_exclusive_sum(uint(expand));
-    uint sum = simd_sum(uint(expand));
+    uint increment = uint(expand) + (uint(evaluate) << 16);
+    uint rank = simd_prefix_exclusive_sum(increment);
+    uint sum = simd_sum(increment);
     if (!lane) totals[group] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint chunk = 0;
@@ -268,8 +275,8 @@ kernel void tree_driver_select_apply_prepare_parallel(device TreeDriverState* st
       chunk += total;
     }
     if (slot < frontier) {
-      ranks[slot] = rank | (expand ? 0x80000000u : 0u);
-      uint id = ids[slot], position = created + 2 * rank, error = 0xffffffffu;
+      ranks[slot] = rank | (uint(expand) << 31) | (uint(evaluate) << 30);
+      uint id = ids[slot], position = created + 2 * (rank & 0xffffu), error = 0xffffffffu;
       if (id >= position || id >= p.node_capacity) error = 2 * slot;
       else if (expand && (position > p.node_capacity || p.node_capacity - position < 2)) error = 2 * slot + 1;
       if (error != 0xffffffffu) atomic_fetch_min_explicit(&first_error, error, memory_order_relaxed);
@@ -278,7 +285,6 @@ kernel void tree_driver_select_apply_prepare_parallel(device TreeDriverState* st
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   uint error = atomic_load_explicit(&first_error, memory_order_relaxed);
-  bool terminal = depth + 1 >= p.max_depth;
   for (uint slot = tid; active && slot < frontier && slot <= error / 2; slot += threads) {
     uint id = ids[slot];
     Split best_val = candidates[ulong(slot) * p.split.cols + chosen_feat[slot]];
@@ -289,7 +295,7 @@ kernel void tree_driver_select_apply_prepare_parallel(device TreeDriverState* st
       }
       break;
     }
-    uint packed = ranks[slot], rank = packed & 0x7fffffffu;
+    uint packed = ranks[slot], rank = packed & 0xffffu;
     bool expand = packed >> 31;
     history[id] = best_val;
     flags[id] = expand ? kTreeDriverEvaluated | kTreeDriverExpanded : kTreeDriverEvaluated;
@@ -297,7 +303,8 @@ kernel void tree_driver_select_apply_prepare_parallel(device TreeDriverState* st
     uint left = created + 2 * rank;
     flags[left] = 0;
     flags[left + 1] = 0;
-    if (terminal) continue;
+    if (!(packed & (1u << 30))) continue;
+    rank = (packed >> 16) & 0x3fffu;
     uint child = 2 * rank;
     next_ids[child] = left;
     next_ids[child + 1] = left + 1;
@@ -317,8 +324,8 @@ kernel void tree_driver_select_apply_prepare_parallel(device TreeDriverState* st
   else if (active && error != 0xffffffffu)
     local_state.error = error & 1 ? kTreeDriverCapacityError : kTreeDriverNodeError;
   else if (active) {
-    local_state.node_count = created + 2 * accepted;
-    local_state.frontier_count = terminal ? 0 : 2 * accepted;
+    local_state.node_count = created + 2 * (accepted & 0xffffu);
+    local_state.frontier_count = 2 * (accepted >> 16);
   }
   tree_driver_fused_prepare(local_state, split, histogram, partition, parent_count, plan_histogram_args, histogram_args, plan_partition_args, partition_args, partition_scan_args, evaluate_args, select_args, subtract_args, zero_bytes, zero_args, p);
   state[0] = local_state;

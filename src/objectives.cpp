@@ -24,8 +24,13 @@ std::vector<float> Learner::score_margins(std::vector<float> const& scores) cons
       value = std::clamp(value, 1.0e-6f, 1 - 1.0e-6f);
       value = -std::log(1.0f / value - 1.0f);
     }
+    if (obj == kSquaredLog1p) {
+      require(value > -1, "base_score must be greater than -1 for reg:squaredlog1perror.");
+      value = std::log1p(value);
+    }
     if (obj == 5 || obj == 7 || obj == 8 || obj == 15 || obj == 16) {
-      require(obj == 7 ? value > 0 : value >= 0, "Invalid base_score for log-link loss.");
+      if (obj == 5 || obj == 8 || obj == 16) value = std::max(value, 1.0e-6f);
+      else require(obj == 7 ? value > 0 : value >= 0, "Invalid base_score for log-link loss.");
       value = std::log(value);
     }
   }

@@ -12,7 +12,7 @@ std::string json_string(Json const& value) { return value.is_string() ? value.ge
 Json objective_config(Learner const& learner) {
   Json out{{"name", learner.str("objective", "reg:squarederror")}};
   auto objective = learner.objective();
-  if (objective >= 17) return learner.ranking_config();
+  if (Learner::is_ranking(objective)) return learner.ranking_config();
   if (objective == 1 || objective == 2) out["reg_loss_param"] = {{"scale_pos_weight", learner.str("scale_pos_weight", "1")}};
   if (objective == 3 || objective == 4) out["softmax_multiclass_param"] = {{"num_class", std::to_string(learner.num_class)}};
   if (objective == 8) out["tweedie_regression_param"] = {{"tweedie_variance_power", learner.str("tweedie_variance_power", "1.5")}};
@@ -71,7 +71,7 @@ Json Learner::model() {
     {"learner_model_param", {{"base_score", Json(base_score).dump()}, {"boost_from_average", str("boost_from_average", params.contains("base_score") ? "0" : "1")},
           {"num_class", std::to_string(num_class)}, {"num_feature", std::to_string(num_feature)}, {"num_target", std::to_string(num_target)}}},
     {"objective", objective_config(*this)}, {"gradient_booster", {{"name", is_linear() ? "gblinear" : "gbtree"}, {"model", booster_model}}}};
-  return {{"version", {3, 5, 0}}, {"learner", learner}};
+  return {{"version", {3, 6, 0}}, {"learner", learner}};
 }
 void Learner::load_model(Json const& input) {
   drain();
@@ -246,7 +246,7 @@ Json Learner::config() {
   drain();
   configure();
   Json train;
-  for (auto const& [key, value] : std::map<std::string, std::string>{{"learning_rate", "0.300000012"}, {"reg_lambda", "1"}, {"reg_alpha", "0"}, {"min_child_weight", "1"}, {"min_split_loss", "0"}, {"max_depth", "6"}, {"max_leaves", "0"}, {"max_bin", "256"}, {"subsample", "1"}, {"colsample_bytree", "1"}, {"colsample_bylevel", "1"}, {"colsample_bynode", "1"}, {"max_delta_step", "0"}, {"grow_policy", "depthwise"}, {"sampling_method", "uniform"}, {"monotone_constraints", "()"}, {"interaction_constraints", ""}, {"max_cat_to_onehot", "4"}, {"max_cat_threshold", "64"}, {"refresh_leaf", "1"}, {"sparse_threshold", "0.2"}}) train[key] = str(key, value);
+  for (auto const& [key, value] : std::map<std::string, std::string>{{"learning_rate", "0.300000012"}, {"reg_lambda", "1"}, {"reg_alpha", "0"}, {"min_child_weight", "1"}, {"min_split_loss", "0"}, {"multi_projection_ratio", "1"}, {"max_depth", "6"}, {"max_leaves", "0"}, {"max_bin", "256"}, {"subsample", "1"}, {"colsample_bytree", "1"}, {"colsample_bylevel", "1"}, {"colsample_bynode", "1"}, {"max_delta_step", "0"}, {"grow_policy", "depthwise"}, {"sampling_method", "uniform"}, {"monotone_constraints", "()"}, {"interaction_constraints", ""}, {"max_cat_to_onehot", "4294967295"}, {"max_cat_threshold", "64"}, {"refresh_leaf", "1"}, {"sparse_threshold", "0.2"}}) train[key] = str(key, value);
   train["eta"] = train["learning_rate"]; train["lambda"] = train["reg_lambda"]; train["alpha"] = train["reg_alpha"]; train["gamma"] = train["min_split_loss"];
   Json metric = Json::array();
   for (auto const& m : metrics) {
@@ -277,7 +277,7 @@ Json Learner::config() {
     {"gbtree_train_param", {{"process_type", "default"}, {"tree_method", str("tree_method", "hist")}, {"updater", updater_sequence}, {"updater_seq", updater_sequence}}},
     {"tree_train_param", train}, {"dart_train_param", dropout_config()},
     {"specified_updater", params.contains("updater")}, {"updater", updater_configs}};
-  return {{"version", {3, 5, 0}}, {"learner", {
+  return {{"version", {3, 6, 0}}, {"learner", {
     {"generic_param", {{"device", "metal:0"}, {"nthread", str("nthread", "0")}, {"n_jobs", str("nthread", "0")}, {"seed", str("seed", "0")}, {"random_state", str("seed", "0")}, {"seed_per_iteration", boolean("seed_per_iteration", false) ? "1" : "0"}, {"validate_parameters", "1"}, {"rng_state", rng_state.str()}}},
     {"learner_model_param", model_params},
     {"learner_train_param", {{"booster", is_linear() ? "gblinear" : "gbtree"}, {"objective", str("objective", "reg:squarederror")}, {"multi_strategy", str("multi_strategy", "one_output_per_tree")}, {"disable_default_eval_metric", str("disable_default_eval_metric", "0")}, {"base_score", str("base_score", "[]")}, {"boost_from_average", str("boost_from_average", params.contains("base_score") ? "0" : "1")}, {"num_class", std::to_string(num_class)}, {"num_target", std::to_string(num_target)}}},
@@ -396,7 +396,7 @@ std::vector<std::string> Learner::dump(std::string_view format, bool stats) {
         if (stats) out["cover"] = n.cover;
         return out;
       };
-      result.push_back(dump_json(node(0, 0), true, 2));
+      result.push_back(dump_json(node(0, 0), 2));
     } else {
       std::ostringstream out; out << std::setprecision(9);
       if (format == "dot") out << "digraph {\n    graph [ rankdir=TB ]\n";

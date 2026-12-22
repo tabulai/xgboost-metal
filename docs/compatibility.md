@@ -1,9 +1,29 @@
 # Compatibility
 
 This package implements the XGBoost Python API on Apple Metal. The API baseline
-is XGBoost 3.5.0-dev at commit
-`6d2dbe19a099aa046178be8cfc303bfec1a623a6`. Reporting that version does not
+is XGBoost 3.6.0-dev at commit
+`7b151b52ba9429e66d43a96ad6a9c40c39ed1ed2`. Reporting that version does not
 imply compatibility with every upstream feature.
+
+## Changes for 3.6
+
+This source tree targets a development snapshot. The published 0.1.2 wheel
+targets 3.5.0-dev. Build from source to use the changes below.
+
+- `reg:squaredlog1perror` fits in log1p space and returns predictions on the
+  original scale. The older `reg:squaredlogerror` remains available.
+- With `multi_strategy="multi_output_tree"`, `multi_projection_ratio` selects
+  a random subspace for split search. The leaves retain all outputs. The ratio
+  defaults to 1 and must retain at least one output after rounding down.
+  Custom objectives should return full gradients and Hessians. Metal also
+  retains the older `TreeObjective.split_grad` hook as a separate extension.
+- Histogram training uses the 3.6 split scoring and stores unscaled base
+  weights. Categorical splits default to one-hot search. String categories use
+  unsigned UTF-8 bytes, and recoding preserves missing values.
+- Explicit ranking metrics without a cutoff evaluate the entire query.
+  A learning-rate callback sets the rate for the current round.
+- `pred_interactions=True` with `approx_contribs=True` raises an error.
+  Use exact interactions or request approximate contributions alone.
 
 ## Version reporting
 
@@ -14,8 +34,8 @@ reported `0.1.0` from `xgboost.__version__`.)
 
 | Query | Result |
 | --- | --- |
-| `xgboost.__version__` | `3.5.0-dev` |
-| `importlib.metadata.version("xgboost")` | `3.5.0.dev0` |
+| `xgboost.__version__` | `3.6.0-dev` |
+| `importlib.metadata.version("xgboost")` | `3.6.0.dev0` |
 | `importlib.metadata.version("xgboost-metal")` | The xgboost-metal release |
 
 The wheel installs a startup hook, `xgboost_metal.pth`, that answers
@@ -72,8 +92,8 @@ Query-weighted ranking with `gblinear` is not supported. The deterministic
 Survival, ranking, expectile, and normal objectives take one label column.
 Multioutput tree training supports categorical data, sampling, and exact
 contributions and interactions. Reduced-gradient tree objectives do not support
-monotonic constraints or the linear booster. Approximate contributions and
-interactions have additional restrictions for multioutput trees.
+monotonic constraints or the linear booster. Approximate contributions have
+additional restrictions for multioutput trees.
 
 Tree dropout accepts the standard dropout parameters and legacy DART models.
 For leaf or contribution predictions starting after round zero, slice the model

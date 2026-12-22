@@ -41,7 +41,7 @@ inline void tree_driver_fused_apply(thread TreeDriverState& state,
     flags[id] = kTreeDriverEvaluated;
     // Match Driver::Pop, including gain equality at min_split_loss. Dense
     // frontiers retain increasing tree IDs, so compaction preserves CPU order.
-    bool expand = split.feature >= 0 && split.gain > 1.0e-6f &&
+    bool expand = split.feature >= 0 && split.gain > 0.0f &&
                   fp32_greater_equal(split.gain, p.min_gain) && depth < p.max_depth;
     if (!expand) continue;
     if (created > p.node_capacity || p.node_capacity - created < 2) {
@@ -53,7 +53,8 @@ inline void tree_driver_fused_apply(thread TreeDriverState& state,
     flags[id] |= kTreeDriverExpanded;
     // Terminal children are created but never evaluated. Their inherited
     // covers, leaves and base weights must survive the host replay untouched.
-    if (depth + 1 >= p.max_depth) continue;
+    if (depth + 1 >= p.max_depth ||
+        max(split.left_h, split.right_h) < 2.0f * p.split.min_child_weight) continue;
     uint child = 2 * selected;
     next_ids[child] = left;
     next_ids[child + 1] = left + 1;

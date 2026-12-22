@@ -107,7 +107,7 @@ def test_aft_empty_data():
     model = xgb.train(dict(objective="survival:aft"), data, 2, evals=[(data, "empty")],
                       evals_result=history, verbose_eval=False)
     assert model.num_boosted_rounds() == 2
-    assert model.predict(data).shape == (0, 0)
+    assert model.predict(data).shape == (0,)
     assert history["empty"]["aft-nloglik"] == [0, 0]
 
 

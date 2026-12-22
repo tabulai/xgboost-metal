@@ -257,7 +257,7 @@ def ltr_metric_decorator(func: Callable, n_jobs: Optional[int]) -> Metric:
             )
         scores = np.empty(group_ptr.size - 1)
         futures = []
-        weight = dmatrix.get_group()
+        weight = dmatrix.get_weight()
         no_weight = weight.size == 0
 
         def task(i: int) -> float:
@@ -1102,8 +1102,11 @@ class XGBModel(XGBModelBase):
                 self.kwargs[key] = value
 
         if self.__sklearn_is_fitted__():
-            parameters = self.get_xgb_params()
-            self.get_booster().set_param(parameters)
+            from .core import _configure_metrics
+
+            _, _, parameters = self._configure_fit(None, self.get_xgb_params())
+            booster = self.get_booster()
+            booster.set_param(booster._configure_constraints(_configure_metrics(parameters)))
 
         return self
 
@@ -1252,7 +1255,9 @@ class XGBModel(XGBModelBase):
         # - configure callable evaluation metric
         metric: Optional[Metric] = None
 
-        def custom_metric(m: Callable) -> Metric:
+        def custom_metric(
+            m: Callable,
+        ) -> Callable[[np.ndarray, DMatrix], Tuple[str, float]]:
             if self._get_type() == "ranker":
                 wrapped = ltr_metric_decorator(m, self.n_jobs)
             else:
@@ -1274,19 +1279,32 @@ class XGBModel(XGBModelBase):
                     invalid_type(self.eval_metric)
                 # Could be a list of strings or callables
                 builtin_metrics: List[str] = []
+                custom_metrics: List[
+                    Callable[[np.ndarray, DMatrix], Tuple[str, float]]
+                ] = []
                 for m in self.eval_metric:
                     if callable(m):
-                        if metric is not None:
-                            raise NotImplementedError(
-                                "Using multiple custom metrics is not yet supported."
-                            )
-                        metric = custom_metric(m)
+                        custom_metrics.append(custom_metric(m))
                     elif isinstance(m, str):
                         builtin_metrics.append(m)
                     else:
                         invalid_type(m)
+                callable_names = [m.__name__ for m in self.eval_metric if callable(m)]
+                if len(callable_names) != len(set(callable_names)) or set(
+                    callable_names
+                ).intersection(builtin_metrics):
+                    raise ValueError("Metric names must be distinct.")
+                params.pop("eval_metric", None)
                 if builtin_metrics:
                     params.update({"eval_metric": builtin_metrics})
+                if custom_metrics:
+
+                    def composite_metric(
+                        y_score: np.ndarray, dmatrix: DMatrix
+                    ) -> List[Tuple[str, float]]:
+                        return [m(y_score, dmatrix) for m in custom_metrics]
+
+                    metric = composite_metric
 
         return model, metric, params
 
@@ -1302,8 +1320,13 @@ class XGBModel(XGBModelBase):
         return DMatrix(**kwargs, nthread=self.n_jobs)
 
     def _set_evaluation_result(self, evals_result: EvalsLog) -> None:
-        if evals_result:
-            self.evals_result_ = cast(Dict[str, Dict[str, List[float]]], evals_result)
+        # A refit starts from scratch, so a fit without an eval set must not keep the
+        # history of the previous one.
+        self.evals_result_ = (
+            cast(Dict[str, Dict[str, List[float]]], evals_result)
+            if evals_result
+            else None
+        )
 
     @_deprecate_positional_args
     def fit(
@@ -1420,11 +1443,12 @@ class XGBModel(XGBModelBase):
         self, iteration_range: Optional[IterationRange]
     ) -> IterationRange:
         if iteration_range is None or iteration_range[1] == 0:
-            # Use best_iteration if defined.
+            # Use best_iteration if defined, keeping the requested first iteration.
+            begin = 0 if iteration_range is None else iteration_range[0]
             try:
-                iteration_range = (0, self.best_iteration + 1)
+                iteration_range = (begin, self.best_iteration + 1)
             except AttributeError:
-                iteration_range = (0, 0)
+                iteration_range = (begin, 0)
         if self.booster == "gblinear":
             iteration_range = (0, 0)
         return iteration_range
@@ -2413,11 +2437,13 @@ class XGBRanker(XGBRankerMixIn, XGBModel):
             nthread=self.n_jobs,
             feature_types=self.feature_types,
         )
-        if callable(self.eval_metric):
-            metric = ltr_metric_decorator(self.eval_metric, self.n_jobs)
-            result_str = self.get_booster().eval_set([(Xyq, "eval")], feval=metric)
-        else:
-            result_str = self.get_booster().eval(Xyq)
+        booster = self.get_booster()
+        _, end = self._get_iteration_range(None)
+        if 0 < end < booster.num_boosted_rounds():
+            # Use the best iteration from early stopping, consistent with `predict`.
+            booster = booster[:end]
+        _, metric, _ = self._configure_fit(None, {})
+        result_str = booster.eval_set([(Xyq, "eval")], feval=metric)
 
         metric_score = _parse_eval_str(result_str)
         return metric_score[-1][1]

@@ -22,11 +22,12 @@ def test_shap_against_reference(reference, multiclass, missing):
         ("contributions", {"pred_contribs": True}),
         ("interactions", {"pred_interactions": True}),
         ("approximate", {"pred_contribs": True, "approx_contribs": True}),
-        ("approximate_interactions", {"pred_interactions": True, "approx_contribs": True}),
     ]
     for field, options in kwargs:
         actual = model.predict(data, **options)
         np.testing.assert_allclose(actual, expected[field], atol=3e-5, rtol=3e-5)
+    with pytest.raises(xgb.core.XGBoostError, match="Approximate feature interactions"):
+        model.predict(data, pred_interactions=True, approx_contribs=True)
     contributions = model.predict(data, pred_contribs=True)
     interactions = model.predict(data, pred_interactions=True)
     np.testing.assert_allclose(contributions.sum(axis=-1), model.predict(data, output_margin=True), atol=3e-5)
@@ -50,6 +51,6 @@ def test_prediction_shapes_and_ranges():
     np.testing.assert_allclose(model[1:3].predict(data, pred_contribs=True).sum(axis=-1),
                                model[1:3].predict(data, output_margin=True), atol=3e-5)
     for options in [dict(pred_leaf=True), dict(pred_contribs=True), dict(pred_interactions=True),
-                    dict(pred_contribs=True, approx_contribs=True), dict(pred_interactions=True, approx_contribs=True)]:
+                    dict(pred_contribs=True, approx_contribs=True)]:
         with pytest.raises(xgb.core.XGBoostError, match="iteration end"):
             model.predict(data, iteration_range=(1, 3), **options)

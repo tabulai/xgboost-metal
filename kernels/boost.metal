@@ -52,6 +52,11 @@ inline float log1p_stable(float x) {
   float y = 1 + x;
   return y == 1 ? x : log(y) * x / (y - 1);
 }
+inline float expm1_stable(float x) {
+  // Avoid subtracting nearly equal values around zero.
+  if (fabs(x) < 0.01f) return x * (1.0f + x * (0.5f + x * (1.0f / 6 + x / 24)));
+  return exp(x) - 1.0f;
+}
 inline float huber_curvature(float slope, float residual) {
   float scale = max(fabs(slope), fabs(residual));
   float a = slope / scale, b = residual / scale;
@@ -320,14 +325,7 @@ kernel void recode_categories(device const float* input [[buffer(0)]],
   ulong index = ulong(id.x) * p.cols + id.y;
   float value = input[p.column_major ? ulong(id.y) * p.rows + id.x : index];
   uint2 segment = offsets[id.y];
-  if (p.construction && segment.x != 0xffffffffu) {
-    // The pinned Apple CPU CatAccessor casts NaN to code zero. It maps before
-    // the matrix's missing-value filter, even for identical category names.
-    if (segment.y && (isnan(value) || (value > -1.0f && value < float(segment.y)))) {
-      uint code = isnan(value) ? 0u : uint(max(value, 0.0f));
-      value = float(mapping[segment.x + code]);
-    }
-  } else if (!isnan(value) && segment.x != 0xffffffffu) {
+  if (!isnan(value) && segment.x != 0xffffffffu) {
     if (fp32_less(value, 0) || value >= float(segment.y) || !fp32_equal(floor(value), value)) {
       atomic_store_explicit(invalid, 1, memory_order_relaxed);
       value = NAN;
@@ -367,7 +365,7 @@ kernel void base_partial(device const float* labels [[buffer(0)]],
     float w = p.has_weight ? weights[row] : 1;
     if (p.objective == 1 || p.objective == 2) w *= y == 1 ? p.scale_pos_weight : 1;
     if (p.objective == 3 || p.objective == 4) y = float(uint(y) == block.y);
-    if (p.objective == 6) y = log1p_stable(y);
+    if (p.objective == 6 || p.objective == kSquaredLog1p) y = log1p_stable(y);
     if (p.objective == 9) {
       float h = huber_curvature(p.parameter, y);
       pair = SurvivalSum{sr(y * h * w), sr(h * w)};
@@ -399,7 +397,7 @@ kernel void base_reduce(device const SurvivalSum* partial [[buffer(0)]],
   for (uint i = 0; i < blocks; ++i) sum = sum + partial[ulong(group) * blocks + i];
   float value = survival_less(sr(0), sum.weight) ? extended_result(sum.value / sum.weight) :
                 (p.objective == 0 && p.rows == 0 ? 0.0f : 0.5f);
-  if (p.objective == 6) value = exp(value) - 1;
+  if (p.objective == 6 || p.objective == kSquaredLog1p) value = min(expm1_stable(value), FLT_MAX);
   values[group] = value;
 }
 kernel void base_finalize(device const float* values [[buffer(0)]],
@@ -567,7 +565,7 @@ inline Pair compute_gradient_pair(device const float* predictions,
       g = prob - label; h = max(prob * (1.0f - prob), 1.0e-16f); break;
     }
     case 3: case 4: {
-      float max_value = 0x1p-126f;
+      float max_value = -INFINITY;
       float2 denom = 0;
       for (uint k = 0; k < p.groups; ++k) max_value = max(max_value, predictions[ulong(row) * p.groups + k]);
       for (uint k = 0; k < p.groups; ++k)
@@ -577,6 +575,7 @@ inline Pair compute_gradient_pair(device const float* predictions,
       return Pair{g * weight, max(fabs(g) * weight, 1.0e-16f)};
     }
     case 5: { float mu = exp(pred); g = mu - label; h = (2 * mu + label) / 3; break; }
+    case kSquaredLog1p: g = pred - log1p_stable(label); h = 1; break;
     case 6: {
       pred = max(pred, -1.0f + 1.0e-6f);
       float diff = log1p_stable(pred) - log1p_stable(label);
@@ -615,7 +614,7 @@ kernel void gradients_softmax(device const float* predictions [[buffer(0)]],
                               uint row [[thread_position_in_grid]]) {
   if (row >= p.rows) return;
   ulong base = ulong(row) * p.groups;
-  float max_value = 0x1p-126f;
+  float max_value = -INFINITY;
   for (uint k = 0; k < p.groups; ++k) max_value = max(max_value, predictions[base + k]);
   float exps[32];
   float2 denom = 0;
@@ -1079,9 +1078,8 @@ kernel void category_sort_blocks(device const uint* histogram [[buffer(0)]],
   float weight = INFINITY;
   if (categorical[feature] && bin < counts[feature]) {
     auto sum = scalar_histogram_sum(load_hist_int(histogram, (ulong(block.y) * (p.bins + 1) + bin) * 4), scales[p.group]);
-    // The pinned reference applies min_child_weight to candidate children, not
-    // to individual bins when ordering categories.
-    weight = scalar_weight(sum, p, float2(-INFINITY, INFINITY));
+    // Regularization applies to whole children. Sort individual bins by -G/H.
+    weight = scalar_valid_hessian(sum.y, 0) ? cox_float_result(cox_divide_bits(sum.x ^ kCoxSign, sum.y)) : 0;
   }
   values[tid] = float2(weight, float(bin));
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1115,7 +1113,7 @@ inline void consider_split(thread Split& best, long2 left_int, long2 right_int, 
       !scalar_valid_hessian(right.y, p.min_child_weight)) return;
   float lw = scalar_weight(left, p, bounds), rw = scalar_weight(right, p, bounds);
   if ((monotone > 0 && !fp32_less_equal(lw, rw)) || (monotone < 0 && !fp32_greater_equal(lw, rw))) return;
-  float gain = scalar_float_add(scalar_float_add(scalar_gain(left, lw, p), scalar_gain(right, rw, p)), -parent_gain);
+  float gain = hist_loss_change(left, right, left_int + right_int, scale, lw, rw, bounds, p);
   if (gain > best.gain) {
     best.gain = gain; best.threshold = threshold; best.feature = feature;
     best.default_left = default_left;
@@ -2193,6 +2191,7 @@ inline void transform_values(device float* output, constant PredictParams& p, ui
     float x = output[idx];
     if (p.objective == 1) x = sigmoid(x);
     if (p.objective == 5 || p.objective == 7 || p.objective == 8 || p.objective == 15) x = exp(x);
+    if (p.objective == kSquaredLog1p) x = clamp(expm1_stable(x), -0x1.fffffep-1f, FLT_MAX);
     if (p.objective == 16) x = cox_platform_expf(x);
     if (p.objective == 10) x = float(x > 0);
     output[idx] = x;
@@ -2494,10 +2493,7 @@ kernel void approximate_contributions(device const float* data [[buffer(0)]],
                                       constant PredictParams& p [[buffer(9)]],
                                       uint2 id [[thread_position_in_grid]]) {
   if (id.x >= p.rows || id.y >= p.groups) return;
-  // The reference's approximate interaction mode puts Saabas values on the diagonal.
-  bool interactions = p.type == 5;
-  ulong columns = ulong(p.cols) + 1;
-  ulong elements = interactions ? columns * columns : columns;
+  ulong elements = ulong(p.cols) + 1;
   ulong offset = (ulong(id.x) * p.groups + id.y) * elements;
   for (ulong i = 0; i < elements; ++i) output[offset + i] = 0;
   float bias = p.has_margin ? margin[ulong(id.x) * p.groups + id.y] : base[id.y];
@@ -2513,8 +2509,7 @@ kernel void approximate_contributions(device const float* data [[buffer(0)]],
       bool left = split_left(value, node.threshold, node.default_left, node.split_type,
                              node.category_begin, node.category_count, categories);
       uint next = uint(left ? node.left : node.right);
-      ulong dst = interactions ? ulong(node.feature) * columns + uint(node.feature) : uint(node.feature);
-      output[offset + dst] += (means[tree.begin + next] - means[tree.begin + index]) * weight;
+      output[offset + uint(node.feature)] += (means[tree.begin + next] - means[tree.begin + index]) * weight;
       index = next;
     }
   }
@@ -2569,12 +2564,16 @@ kernel void metric_partial(device const float* predictions [[buffer(0)]],
       case 6: loss = pred > p.parameter ? 1 - label : label; break;
       case 7: loss = fabs((pred - label) / label); break;
       case 8: {
-        float z = (pred - label) / p.parameter;
-        loss = p.parameter * p.parameter * (sqrt(1 + z * z) - 1); break;
+        float a = fabs(pred - label), delta = p.parameter;
+        float scale = max(a, delta), x = a / scale, y = delta / scale;
+        loss = a * (delta * (x / (sqrt(x * x + y * y) + y))); break;
       }
       case 9: loss = log_gamma_positive(label + 1) + pred - label * log(max(pred, 1.0e-16f)); break;
       case 10: loss = 2 * (-log(label / pred) + label / pred - 1); break;
-      case 11: loss = -label * pow(pred, 1 - p.parameter) / (1 - p.parameter) + pow(pred, 2 - p.parameter) / (2 - p.parameter); break;
+      case 11:
+        if (p.parameter == 1) loss = label == 0 || isinf(pred) ? pred : pred - label * log(pred);
+        else loss = -label * pow(pred, 1 - p.parameter) / (1 - p.parameter) + pow(pred, 2 - p.parameter) / (2 - p.parameter);
+        break;
       case 12: loss = label / pred + log(pred); break;
     }
     value = float2(weight * loss, weight);

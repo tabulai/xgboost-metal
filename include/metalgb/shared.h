@@ -15,6 +15,8 @@ using u64 = std::uint64_t;
 using i64 = std::int64_t;
 #endif
 
+enum : u32 { kSquaredLog1p = 20 };
+
 struct Pair { float g, h; };
 struct IntPair { i64 g, h; };
 struct LinearParams {
@@ -36,7 +38,7 @@ struct ShapPath {
 };
 struct ShapLeaf { u32 begin, count, group, round; float value, expectation; u32 tree, padding; };
 struct MatrixParams { u32 rows, cols, stride, bins, numeric_bins; };
-struct CategoryRecodeParams { u32 rows, cols, construction, column_major; };
+struct CategoryRecodeParams { u32 rows, cols, column_major; };
 struct QuantileValueParams { u32 rows, cols, bins, representative, numeric_only; };
 struct PackBinsParams { u32 rows, cols, bins, chunk, mask; };
 struct NormalizeParams { u32 rows, cols; float missing; u32 block_stride; };
@@ -142,6 +144,7 @@ struct Split {
 };
 struct ScalarTileParams { SplitParams split; u32 bin_tile, bin_tiles, padding0, padding1; };
 struct ScalarTileChoice { Split split; u32 order, padding0, padding1, padding2; };
+struct ProjectionParams { u32 rows, targets, components; };
 struct VectorSplitParams { SplitParams split; u32 targets, has_monotone, bin_tile, bin_tiles; };
 struct VectorSplitChoice { float gain; u32 bin, reverse, valid; };
 struct VectorWeight { float parent, left, right, hessian; IntPair left_sum{}, right_sum{}; };

@@ -66,7 +66,7 @@ bool has_nonfinite_json(Json const& value) {
     for (auto const& child : value) if (has_nonfinite_json(child)) return true;
   return false;
 }
-void write_json_ieee(Json const& value, std::string& output, bool lower_case, int indent, std::size_t depth) {
+void write_json_ieee(Json const& value, std::string& output, int indent, std::size_t depth) {
   auto newline = [&](std::size_t level) {
     if (indent >= 0) { output += '\n'; output.append(level * static_cast<std::size_t>(indent), ' '); }
   };
@@ -77,24 +77,24 @@ void write_json_ieee(Json const& value, std::string& output, bool lower_case, in
       if (!first) output += ',';
       first = false; newline(depth + 1);
       if (object) { output += Json(item.key()).dump(); output += indent >= 0 ? ": " : ":"; }
-      write_json_ieee(item.value(), output, lower_case, indent, depth + 1);
+      write_json_ieee(item.value(), output, indent, depth + 1);
     }
     if (!value.empty()) newline(depth);
     output += object ? '}' : ']';
   } else if (value.is_number_float() && !std::isfinite(value.get<double>())) {
     double number = value.get<double>();
-    if (std::isnan(number)) output += lower_case ? "nan" : "NaN";
+    if (std::isnan(number)) output += "NaN";
     else {
       if (std::signbit(number)) output += '-';
-      output += lower_case ? "inf" : "Infinity";
+      output += "Infinity";
     }
   } else output += value.dump();
 }
 }
-std::string dump_json(Json const& value, bool tree_dump, int indent) {
+std::string dump_json(Json const& value, int indent) {
   if (!has_nonfinite_json(value)) return value.dump(indent);
   std::string output;
-  write_json_ieee(value, output, tree_dump, indent, 0);
+  write_json_ieee(value, output, indent, 0);
   return output;
 }
 float missing_value(Json const& config) {

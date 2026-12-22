@@ -1,6 +1,5 @@
 """Public histogram cuts compared with the pinned CPU sketch and its adapters."""
 import json
-import re
 import numpy as np
 import pytest
 import xgboost as xgb
@@ -256,8 +255,7 @@ def test_missing_only_split_uses_infinite_lower_boundary(reference, tmp_path, fo
     assert np.isneginf(actual["split_conditions"][0])
     dumped = model.get_dump(dump_format="json", with_stats=True)[0]
     reference_dump = json.loads((out / "dump.json").read_text())[0]
-    pattern = r'"split_condition"\s*:\s*(-?inf)'
-    assert re.search(pattern, dumped).group(1) == re.search(pattern, reference_dump).group(1)
+    assert json.loads(dumped)["split_condition"] == json.loads(reference_dump)["split_condition"] == -np.inf
     serialized = model.save_raw(raw_format=format)
     restored = xgb.Booster(model_file=serialized)
     assert restored.attributes() == attributes

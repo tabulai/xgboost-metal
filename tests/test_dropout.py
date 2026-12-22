@@ -50,7 +50,6 @@ def test_dropout_training(reference, sample, normalize, dropout):
     for name, options in [
         ("contributions", {"pred_contribs": True}), ("interactions", {"pred_interactions": True}),
         ("approximate", {"pred_contribs": True, "approx_contribs": True}),
-        ("approximate_interactions", {"pred_interactions": True, "approx_contribs": True}),
     ]:
         np.testing.assert_allclose(model.predict(data, **options), expected[name], rtol=4e-5, atol=4e-5)
 

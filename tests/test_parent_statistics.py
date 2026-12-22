@@ -1,4 +1,4 @@
-"""Scalar split application preserves the reference's rounded child statistics."""
+"""Scalar split application preserves the parent statistics across expansion."""
 import json
 
 import numpy as np
@@ -25,10 +25,10 @@ def compare(model, prediction_data, training_data, expected, files):
 @pytest.mark.parametrize('quantile', [False, True])
 @pytest.mark.parametrize('categorical', [False, True])
 @pytest.mark.parametrize('split', [False, True])
-def test_applied_scalar_parent_rounds_children(reference, quantile, categorical, split):
+def test_applied_scalar_parent_preserves_weight(reference, quantile, categorical, split):
     # Summing these three bins in order retains the small final term exactly.
     # Converting the selected large children to binary64 before adding rounds
-    # it differently. Only applying a split changes the stored parent weight.
+    # it differently. Expansion must retain the original parent weight.
     X = np.arange(3, dtype=np.float32).reshape(-1, 1)
     y = np.zeros(3, np.float32)
     gradient = np.asarray([2**40, -2**40, 3 * 2**-14], np.float32)

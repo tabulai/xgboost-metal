@@ -3,7 +3,12 @@
 The Python compatibility adapter in `python-package/xgboost` and the public C API
 header in `include/xgboost/c_api.h` originate from XGBoost, commit
 `6d2dbe19a099aa046178be8cfc303bfec1a623a6`, under the Apache License 2.0 (see
-`LICENSE`). The native XGBoost engine is not included in this library.
+`LICENSE`). The adapter and header incorporate updates from commit
+`7b151b52ba9429e66d43a96ad6a9c40c39ed1ed2`. The projection basis in
+`src/learner.cpp` and gradient projection in `kernels/vector_tree.metal.h`
+adapt `src/gbm/random_projection.cc` and `random_projection.h` from the same
+commit (Copyright 2026, XGBoost Contributors, Apache-2.0).
+The native XGBoost engine is not included in this library.
 
 The Metal implementation also draws algorithmic guidance from XGBoost's CUDA
 implementation under the same Apache-2.0 license: deterministic fixed-point

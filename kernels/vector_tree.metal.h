@@ -24,6 +24,26 @@ kernel void vector_node_sums(device const uint* histogram [[buffer(0)]],
     totals[ulong(block.y) * p.targets + block.x] = sum + load_hist_int(histogram, offset + p.split.bins * 4);
 }
 
+// Dense root statistics in 3.6 accumulate the first feature in bin order,
+// rounding each addition in binary64. The integer totals still drive scans.
+kernel void vector_dense_root_weights(device const uint* histogram [[buffer(0)]],
+                                      device const float2* scales [[buffer(1)]],
+                                      device const uint* counts [[buffer(2)]],
+                                      device const float2* bounds [[buffer(3)]],
+                                      device VectorWeight* weights [[buffer(4)]],
+                                      constant VectorSplitParams& p [[buffer(5)]],
+                                      uint target [[thread_position_in_grid]]) {
+  if (target >= p.targets) return;
+  auto offset = vector_histogram_offset(0, target, 0, p);
+  ulong2 sum = 0;
+  for (uint bin = 0; bin < counts[0]; ++bin) {
+    auto value = scalar_histogram_sum(load_hist_int(histogram, offset + bin * 4), scales[target]);
+    sum = ulong2(cox_add_bits(sum.x, value.x), cox_add_bits(sum.y, value.y));
+  }
+  weights[target].parent = scalar_weight(sum, p.split, bounds[target]);
+  weights[target].hessian = cox_float_result(sum.y);
+}
+
 inline SurvivalReal vector_gain_given_weight(SurvivalSum value, float weight, constant SplitParams& p) {
   // The parent and constrained child weights are f32, including their square;
   // the reference evaluates and sums their quadratic gains in double precision.
@@ -96,9 +116,9 @@ kernel void vector_category_sort(device const uint* histogram [[buffer(0)]],
       auto scale = scales[target];
       auto parent = histogram_sum(totals[ulong(node) * p.targets + target], scale);
       auto child = histogram_sum(load_hist_int(histogram, vector_histogram_offset(node, target, feature, p) + bin * 4), scale);
-      float pw = vector_weight(parent, p.split, float2(-INFINITY, INFINITY));
-      float cw = vector_weight(child, p.split, float2(-INFINITY, INFINITY));
-      score = score + sr(pw * cw);
+      float pw = survival_less(sr(0), parent.weight) ? extended_result(-parent.value / parent.weight) : 0;
+      float cw = survival_less(sr(0), child.weight) ? extended_result(-child.value / child.weight) : 0;
+      score = score + sr(p.targets == 1 ? cw : pw * cw);
     }
   }
   values[tid] = VectorCategory{score.significand.x, score.significand.y, score.exponent, bin};
@@ -216,7 +236,8 @@ kernel void evaluate_vector_splits(device const uint* histogram [[buffer(0)]],
     auto index = ulong(node) * p.targets + target;
     auto parent = histogram_sum(totals[index], scales[target]);
     float weight = vector_weight(parent, p.split, bounds[index]);
-    parent_gain = parent_gain + vector_gain_given_weight(parent, weight, p.split);
+    parent_gain = parent_gain + (p.has_monotone ? vector_gain_given_weight(parent, weight, p.split)
+                                                 : vector_optimal_gain(parent, p.split));
     if (!cat) {
       auto present = count ? scans[vector_scan_offset(node, feature, 0, count - 1, p) + target] : long2(0);
       auto absent = totals[index] - present;
@@ -249,6 +270,7 @@ kernel void evaluate_vector_splits(device const uint* histogram [[buffer(0)]],
           survival_less(left_h / targets, sr(p.split.min_child_weight)) ||
           survival_less(right_h / targets, sr(p.split.min_child_weight))) continue;
       float score = extended_result(gain - parent_gain);
+      if (score <= fabs(extended_result(parent_gain)) * p.targets * 0x1p-52f) continue;
       uint position = onehot ? step * 2 + reverse : reverse * count + step;
       if (isfinite(score) && (score > best.gain || (score == best.gain && position < order))) {
         best = VectorSplitChoice{score, step, reverse, 1}; order = position;
@@ -362,6 +384,24 @@ kernel void select_vector_splits(device const VectorSplitChoice* candidates [[bu
   result.total_h = extended_result(total_h);
   result.left_h = extended_result(left_h); result.right_h = extended_result(right_h);
   output[node] = result;
+}
+
+// Match ProjectGradientKernel in XGBoost 3.6. Only the diagonal of
+// Q^T H Q is retained. Accumulate in binary64 before storing the f32 pair.
+kernel void project_gradients(device const Pair* input [[buffer(0)]],
+                              device const ulong* basis [[buffer(1)]],
+                              device Pair* output [[buffer(2)]],
+                              constant ProjectionParams& p [[buffer(3)]],
+                              uint2 id [[thread_position_in_grid]]) {
+  if (id.x >= p.rows) return;
+  ulong g = 0, h = 0;
+  for (uint t = 0; t < p.targets; ++t) {
+    auto pair = input[ulong(id.x) * p.targets + t];
+    ulong q = basis[ulong(t) * p.components + id.y];
+    g = cox_fma_bits(q, cox_float_bits(pair.g), g);
+    h = cox_fma_bits(cox_multiply_bits(q, q), cox_float_bits(pair.h), h);
+  }
+  output[ulong(id.x) * p.components + id.y] = Pair{cox_float_result(g), cox_float_result(h)};
 }
 
 // A projected split gradient controls the shared structure; the original

@@ -48,7 +48,6 @@ def test_categorical_shap_and_model_exchange(reference, tmp_path, multiclass):
         ("contributions", dict(pred_contribs=True)),
         ("interactions", dict(pred_interactions=True)),
         ("approximate", dict(pred_contribs=True, approx_contribs=True)),
-        ("approximate_interactions", dict(pred_interactions=True, approx_contribs=True)),
     ]:
         np.testing.assert_allclose(model.predict(data, **options), expected[field], atol=5e-5, rtol=5e-5)
     np.testing.assert_allclose(model.predict(data, pred_contribs=True).sum(axis=-1), model.predict(data, output_margin=True), atol=5e-5)
@@ -215,3 +214,20 @@ def test_concurrent_predictions_share_recoding_input_safely():
         np.testing.assert_array_equal(models[i % len(models)].predict(data), expected[i % len(models)])
     with ThreadPoolExecutor(max_workers=6) as pool:
         list(pool.map(predict, range(48)))
+
+
+def test_legacy_signed_category_bytes():
+    frame = pd.DataFrame({"kind": pd.Categorical(["tea", "茶", None, "tea", "茶", None])})
+    data = xgb.DMatrix(frame, label=[1, 2, 3, 1, 2, 3], enable_categorical=True)
+    model = xgb.train({"max_depth": 2}, data, 2)
+    payload = json.loads(model.save_raw(raw_format="json"))
+    encoded = payload["learner"]["gradient_booster"]["model"]["cats"]["enc"][0]
+    raw = encoded.pop("utf8_bytes")
+    assert max(raw) > 127
+    # Pre-3.6 models used signed UTF-8 bytes under the key "values".
+    encoded["values"] = np.array(raw, np.uint8).view(np.int8).tolist()
+    payload["version"] = [3, 5, 0]
+    legacy = xgb.Booster(model_file=bytearray(json.dumps(payload), "utf-8"))
+    np.testing.assert_array_equal(legacy.predict(data), model.predict(data))
+    restored = json.loads(legacy.save_raw(raw_format="json"))
+    assert restored["learner"]["gradient_booster"]["model"]["cats"]["enc"][0]["utf8_bytes"] == raw

@@ -2,6 +2,7 @@
 from pathlib import Path
 import argparse
 import json
+import sys
 import numpy as np
 import xgboost as xgb
 
@@ -12,10 +13,12 @@ parser.add_argument("--output", type=Path, required=True)
 parser.add_argument("--model", type=Path)
 args = parser.parse_args()
 
-reference = Path(__file__).resolve().parents[1] / "ref/xgboost"
-assert Path(xgb.__file__).resolve().is_relative_to(reference), xgb.__file__
-assert xgb.__version__ == "3.5.0-dev"
+root = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(root / "tests"))
+from reference_identity import check_reference
+
 data = np.load(args.data)
+check_reference(root, xgb)
 config = json.loads(args.config.read_text())
 def dataframe(values, schema):
     if schema is None:
@@ -64,17 +67,7 @@ history = {}
 custom = (lambda prediction, d: (prediction - d.get_label(), np.ones_like(prediction))) if config.get("custom_square") else None
 if "grad" in data:
     custom = lambda prediction, d: (data["grad"], data["hess"])
-if "projection" in data:
-    from xgboost.objective import TreeObjective
-    base_custom = custom or (lambda prediction, d: (
-        prediction - d.get_label().reshape(prediction.shape), np.ones_like(prediction)))
-    class ReducedObjective(TreeObjective):
-        def __call__(self, iteration, prediction, matrix):
-            gradient, hessian = base_custom(prediction, matrix)
-            return gradient.reshape(matrix.num_row(), -1), hessian.reshape(matrix.num_row(), -1)
-        def split_grad(self, iteration, gradient, hessian):
-            return gradient @ data["projection"], hessian @ np.square(data["projection"])
-    custom = ReducedObjective()
+
 class ParameterUpdates(xgb.callback.TrainingCallback):
     def before_iteration(self, model, epoch, evals_log):
         update = (config.get("param_updates") or {}).get(str(epoch))
@@ -145,7 +138,8 @@ for name, request in {
     except xgb.core.XGBoostError as error:
         unsupported_vector = ((vector and name in ("approximate", "approximate_interactions")) or
                               (vector_strategy and name == "approximate_interactions")) and "multi-target" in str(error)
-        if not linear and not unsupported_vector:
+        deprecated = name == "approximate_interactions" and "Approximate feature interactions" in str(error)
+        if not linear and not unsupported_vector and not deprecated:
             raise
         prediction_errors[name] = str(error)
 (args.output / "prediction_errors.json").write_text(json.dumps(prediction_errors))

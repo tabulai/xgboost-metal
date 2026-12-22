@@ -12,13 +12,15 @@ from ranking_metadata_trace import CASES, case_name, run_case
 from ranking_lifecycle_trace import (DEFAULT_CASES, METRIC_CONFIG_CASES, UNBIASED_CASES, OWNERSHIP_CASES,
                                      default_trace, metric_config_trace, unbiased_trace, ownership_trace)
 
+from reference_identity import reference_path
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture(scope='module')
 def ranking_metadata_reference(tmp_path_factory):
     output = tmp_path_factory.mktemp('ranking-metadata-reference') / 'trace.json'
-    environment = {**os.environ, 'PYTHONPATH': str(ROOT / 'ref/xgboost/python-package')}
+    environment = {**os.environ, 'PYTHONPATH': str(reference_path(ROOT) / 'python-package')}
     completed = subprocess.run([sys.executable, str(ROOT / 'tests/ranking_metadata_trace.py'),
                                 '--cpu-only', '--output', str(output)],
                                env=environment, capture_output=True, text=True, timeout=90)
@@ -29,7 +31,7 @@ def ranking_metadata_reference(tmp_path_factory):
 @pytest.fixture(scope='module')
 def ranking_lifecycle_reference(tmp_path_factory):
     output = tmp_path_factory.mktemp('ranking-lifecycle-reference') / 'trace.json'
-    environment = {**os.environ, 'PYTHONPATH': str(ROOT / 'ref/xgboost/python-package')}
+    environment = {**os.environ, 'PYTHONPATH': str(reference_path(ROOT) / 'python-package')}
     completed = subprocess.run([sys.executable, str(ROOT / 'tests/ranking_lifecycle_trace.py'),
                                 '--cpu-only', '--output', str(output)],
                                env=environment, capture_output=True, text=True, timeout=90)

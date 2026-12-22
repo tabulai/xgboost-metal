@@ -7,11 +7,12 @@ import xgboost as xgb
 @pytest.mark.parametrize("objective,metrics", [
     ("reg:squarederror", ["rmse", "mae", "mape"]),
     ("reg:squaredlogerror", ["rmsle"]),
+    ("reg:squaredlog1perror", ["rmsle"]),
     ("binary:logistic", ["logloss", "error", "error@0.3", "auc", "aucpr"]),
     ("multi:softprob", ["mlogloss", "merror", "auc", "aucpr"]),
     ("count:poisson", ["poisson-nloglik"]),
     ("reg:gamma", ["gamma-deviance"]),
-    ("reg:tweedie", ["tweedie-nloglik@1.5"]),
+    ("reg:tweedie", ["tweedie-nloglik@1", "tweedie-nloglik@1.5"]),
     ("reg:pseudohubererror", ["mphe"]),
 ])
 def test_metrics_against_reference(reference, objective, metrics):

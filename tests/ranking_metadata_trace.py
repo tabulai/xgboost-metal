@@ -112,7 +112,8 @@ def main():
     build = xgb.build_info()
     if args.cpu_only:
         root = Path(__file__).resolve().parents[1]
-        assert Path(xgb.__file__).resolve().is_relative_to(root / 'ref/xgboost')
+        from reference_identity import check_reference
+        check_reference(root, xgb)
         assert not build.get('USE_METAL') and not build.get('USE_CUDA')
     cases, predictions = {}, {}
     for case in CASES:

@@ -1,6 +1,7 @@
 #include "metalgb/engine.hpp"
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <iomanip>
 #include <random>
@@ -11,9 +12,35 @@ namespace metalgb {
 namespace {
 template<class T> Buffer upload(std::vector<T> const& v) { return Buffer(v.data(), v.size() * sizeof(T)); }
 
+// Adapted from XGBoost's gbm::MakeRandomProjection (XGBoost Contributors,
+// Apache-2.0). Draw columns in the same order and orthogonalize them twice.
+// All parallel trees in a boosting round share this small basis.
+Buffer projection_basis(u32 seed, u32 targets, u32 components) {
+  std::mt19937 generator(seed);
+  std::normal_distribution<double> normal;
+  Buffer basis(checked_product(checked_product(targets, components), sizeof(double)));
+  auto q = [&](std::size_t t, u32 j) -> double& { return basis.as<double>()[t * components + j]; };
+  for (u32 j = 0; j < components; ++j) {
+    for (u32 t = 0; t < targets; ++t) q(t, j) = normal(generator);
+    for (int pass = 0; pass < 2; ++pass) {
+      for (u32 prev = 0; prev < j; ++prev) {
+        double dot = 0;
+        for (u32 t = 0; t < targets; ++t) dot += q(t, prev) * q(t, j);
+        for (u32 t = 0; t < targets; ++t) q(t, j) -= dot * q(t, prev);
+      }
+    }
+    double norm = 0;
+    for (u32 t = 0; t < targets; ++t) norm += q(t, j) * q(t, j);
+    norm = std::sqrt(norm);
+    require(norm > 0, "Cannot normalize projection basis.");
+    for (u32 t = 0; t < targets; ++t) q(t, j) /= norm;
+  }
+  return basis;
+}
+
 bool needs_prediction_transform(u32 objective, u32 groups, bool evaluation) {
   switch (objective) {
-    case 1: case 3: case 4: case 5: case 7: case 8: case 10: case 16: return true;
+    case 1: case 3: case 4: case 5: case 7: case 8: case 10: case 16: case kSquaredLog1p: return true;
     case 12: case 13: return groups > 1;
     case 15: return !evaluation;
     default: return false;
@@ -206,7 +233,7 @@ u32 Learner::objective() const {
   static std::map<std::string, u32, std::less<>> const objectives{
     {"reg:squarederror", 0}, {"reg:linear", 0}, {"binary:logistic", 1}, {"reg:logistic", 1},
     {"binary:logitraw", 2}, {"multi:softprob", 3}, {"multi:softmax", 4}, {"count:poisson", 5},
-    {"reg:squaredlogerror", 6}, {"reg:gamma", 7}, {"reg:tweedie", 8}, {"reg:pseudohubererror", 9},
+    {"reg:squaredlogerror", 6}, {"reg:squaredlog1perror", kSquaredLog1p}, {"reg:gamma", 7}, {"reg:tweedie", 8}, {"reg:pseudohubererror", 9},
     {"binary:hinge", 10}, {"reg:absoluteerror", 11}, {"reg:quantileerror", 12},
     {"reg:expectileerror", 13}, {"reg:normal", 14}, {"survival:aft", 15}, {"survival:cox", 16},
     {"rank:ndcg", 17}, {"rank:map", 18}, {"rank:pairwise", 19}};
@@ -218,14 +245,14 @@ u32 Learner::objective() const {
 void Learner::initialize(Matrix const& data, bool custom) {
   configure();
   auto obj = objective();
-  if (obj >= 17) (void)ranking_parameters(data.rows);
+  if (is_ranking(obj)) (void)ranking_parameters(data.rows);
   auto levels = obj == 12 || obj == 13 ? loss_alphas(obj == 12 ? "quantile" : "expectile") : std::vector<float>{};
   if (obj == 12) require(data.label_cols == 1, "Multi-target is not yet supported by the quantile loss.");
   if (obj == 13) require(data.label_cols == 1, "Multi-target is not yet supported by the expectile loss.");
   if (obj == 14) require(data.label_cols == 1, "Normal regression requires a single response column.");
   if (obj == 15 || obj == 16)
     require(data.label_cols == 1 && integer("num_class", 0) == 0, "Multioutput survival regression is not supported.");
-  if (obj >= 17)
+  if (is_ranking(obj))
     require(data.label_cols == 1 && integer("num_class", 0) == 0, "Multioutput ranking is not supported.");
   if (obj == 15) {
     (void)aft_parameters(data.rows);
@@ -234,11 +261,11 @@ void Learner::initialize(Matrix const& data, bool custom) {
             "AFT requires one label_lower_bound and label_upper_bound per row.");
   }
   require(data.cols > 0, "Data must contain at least one feature.");
-  require(data.rows > 0 || is_tree_update() || obj == 0 || obj == 15 || obj >= 17, "Training data must contain at least one row.");
+  require(data.rows > 0 || is_tree_update() || obj == 0 || obj == 15 || is_ranking(obj), "Training data must contain at least one row.");
   require(custom || obj == 15 || data.get_info("label").size() == static_cast<std::size_t>(data.rows) * data.label_cols, "Labels must be provided for training.");
-  auto expected_weights = obj >= 17 ? (data.group_ptr.empty() ? 1 : data.group_ptr.size() - 1) : data.rows;
+  auto expected_weights = is_ranking(obj) ? (data.group_ptr.empty() ? 1 : data.group_ptr.size() - 1) : data.rows;
   require(data.get_info("weight").empty() || data.get_info("weight").size() == expected_weights,
-          obj >= 17 ? "Ranking weights must have one entry per query group." : "Number of weights must equal the number of rows.");
+          is_ranking(obj) ? "Ranking weights must have one entry per query group." : "Number of weights must equal the number of rows.");
   // These checks depend only on parameters. While the parameters equal the
   // last fully validated set (metal_parameter_snapshot), skip re-parsing them.
   bool snapshot = integer("metal_parameter_snapshot", 1) != 0;
@@ -249,7 +276,7 @@ void Learner::initialize(Matrix const& data, bool custom) {
     require(!data.is_quantile, "gblinear does not support QuantileDMatrix.");
     require(std::none_of(data.feature_types.begin(), data.feature_types.end(), [](auto const& type) { return type == "c"; }),
             "Categorical features are not supported by gblinear.");
-    require(obj < 17 || data.get_info("weight").empty() || data.get_info("weight").size() == data.rows,
+    require(!is_ranking(obj) || data.get_info("weight").empty() || data.get_info("weight").size() == data.rows,
             "gblinear cannot normalize query weights as per-row instance weights.");
   } else if (validate) {
   if (!params.contains("updater"))
@@ -260,7 +287,7 @@ void Learner::initialize(Matrix const& data, bool custom) {
           "multi_strategy must be one_output_per_tree or multi_output_tree.");
   require(str("sampling_method", "uniform") == "uniform" || str("sampling_method") == "gradient_based",
           "sampling_method must be uniform or gradient_based.");
-  require(integer("max_cat_to_onehot", 4) >= 1 && integer("max_cat_threshold", 64) >= 1,
+  require(integer("max_cat_to_onehot", UINT32_MAX) >= 1 && integer("max_cat_threshold", 64) >= 1,
           "Categorical split thresholds must be positive.");
   for (auto key : {"reg_lambda", "reg_alpha", "min_child_weight", "min_split_loss", "max_delta_step", "learning_rate", "scale_pos_weight"}) require(number(key, 0) >= 0, "Parameter must be nonnegative: " + std::string(key));
   for (auto key : {"subsample", "colsample_bytree", "colsample_bylevel", "colsample_bynode"}) {
@@ -283,7 +310,7 @@ void Learner::initialize(Matrix const& data, bool custom) {
       require(std::all_of(labels.begin(), labels.end(), [](float y) { return y >= 0; }), "Labels must be nonnegative for Poisson and Tweedie losses.");
     if (obj == 7)
       require(std::all_of(labels.begin(), labels.end(), [](float y) { return y > 0; }), "label must be positive for gamma regression.");
-    if (obj == 6)
+    if (obj == 6 || obj == kSquaredLog1p)
       require(std::all_of(labels.begin(), labels.end(), [](float y) { return y > -1; }), "label must be greater than -1 for squared log error.");
     validated_matrix_ = data.weak_from_this(); validated_generation_ = data.generation;
     validated_objective_ = obj; validated_classes_ = classes;
@@ -322,7 +349,7 @@ void Learner::initialize(Matrix const& data, bool custom) {
     base_score = estimate_distribution(data);
   } else if (boost_average && !custom && (obj == 15 || obj == 16)) {
     base_score.assign(groups, obj == 16 ? 1.0f : 0.5f);
-  } else if (boost_average && !custom && obj >= 17) {
+  } else if (boost_average && !custom && is_ranking(obj)) {
     base_score.assign(groups, 0);
   } else if (boost_average && !custom) {
     GradientParams p{data.rows, groups, data.label_cols, obj, static_cast<u32>(!data.get_info("weight").empty()), 0, 0, 0,
@@ -474,6 +501,7 @@ Prediction Learner::predict(Matrix const& data, Json const& config) {
   configure();
   if (config.value("training", false)) initialize(data, true);
   require(initialized, "Model is not yet initialized (not fitted).");
+  require(config.value("type", 0u) != 5, "Approximate feature interactions are deprecated and no longer supported.");
   if (is_linear()) return predict_linear(data, config);
   require(num_feature == 0 || data.cols == num_feature, "Feature count does not match the model.");
   if (!num_feature) num_feature = data.cols;
@@ -487,11 +515,9 @@ Prediction Learner::predict(Matrix const& data, Json const& config) {
   bool strict = config.value("strict_shape", false);
   bool vector_leaves = type == 6 && std::any_of(trees.begin(), trees.end(), [](auto const& tree) { return tree.outputs > 1; });
   require(!vector_leaves || type != 6 || !strict, "strict_shape with predict leaf is not supported when vector leaf trees are used.");
-  bool selected_vector = (type == 3 || type == 5) &&
+  bool selected_vector = type == 3 &&
       std::any_of(trees.begin(), trees.end(), [end](auto const& tree) { return tree.outputs > 1 && tree.round < end; });
-  require(!selected_vector || (type != 3 && type != 5), "Approximate predict contribution support for multi-target trees is not implemented by the reference.");
-  require(type != 5 || str("multi_strategy", "one_output_per_tree") != "multi_output_tree",
-          "Approximate interaction contribution support for multi-target trees is not implemented by the reference.");
+  require(!selected_vector, "Approximate predict contribution support for multi-target trees is not implemented by the reference.");
   auto const& margins = data.get_info("base_margin");
   require(margins.empty() || margins.size() == static_cast<std::size_t>(data.rows) * groups, "base_margin shape must match rows and output groups.");
   upload_model();
@@ -506,17 +532,17 @@ Prediction Learner::predict(Matrix const& data, Json const& config) {
   auto cache_bytes = checked_product(checked_product(prediction_threads, data.cols | 1u), sizeof(float));
   bool shared_prediction = integer("metal_predict_shared", 0) && data.cols && cache_bytes <= 32 * 1024;
   Prediction result;
-  if (type >= 2 && type <= 5) {
+  if (type >= 2 && type <= 4) {
     auto input = data.data_for_categories(categories);
     bool use_csr = data.is_sparse() && !input;
     Command command("predict");
     upload_shap();
     auto columns = static_cast<std::size_t>(data.cols) + 1;
-    auto interactions = type == 4 || type == 5;
+    auto interactions = type == 4;
     auto elements = checked_product(checked_product(data.rows, groups), columns);
     if (interactions) elements = checked_product(elements, columns);
     result.values = Buffer(checked_product(elements, sizeof(float)));
-    if (type == 3 || type == 5) {
+    if (type == 3) {
       if (use_csr)
         command.dispatch("approximate_contributions_csr",
                          {data.sparse_->csr_row_ptr, data.sparse_->csr_col_idx, data.sparse_->csr_val,
@@ -636,11 +662,6 @@ Prediction Learner::predict(Matrix const& data, Json const& config) {
     } else result.shape = (strict || groups > 1 || proba) ? std::vector<std::uint64_t>{data.rows, groups} : std::vector<std::uint64_t>{data.rows};
   }
   if (type < 2 || type == 6) {
-    if (!data.rows) {
-      if (type == 6 && strict) result.shape = {0, end - begin, groups, 1};
-      else if (type == 0 && config.value("metal_proba", false)) result.shape = {0, groups == 1 ? 2u : groups};
-      else result.shape = {0, 0};
-    }
     active_tuning["prediction_shared"] = shared_prediction;
     active_tuning["prediction_threads"] = shared_prediction ? prediction_threads : 256;
   }
@@ -651,6 +672,19 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
   initialize(data, custom_gradient != nullptr);
   bool vector = !is_linear() && groups > 1 && str("multi_strategy", "one_output_per_tree") == "multi_output_tree";
   auto gradient_groups = groups;
+  float ratio = number("multi_projection_ratio", 1);
+  require(ratio >= 0 && ratio <= 1, "multi_projection_ratio must be in [0, 1].");
+  u32 components = groups;
+  if (ratio < 1) {
+    require(vector, "multi_projection_ratio requires multi_strategy=multi_output_tree.");
+    require(!is_tree_update() && !has_refresh(), "multi_projection_ratio requires the hist tree method.");
+    require(!custom_value_gradient, "Cannot combine multi_projection_ratio with a custom split gradient.");
+    if (custom_gradient)
+      require(custom_gradient->size() == checked_product(data.rows, groups),
+              "The number of columns in gradient must match the number of targets before projection.");
+    components = static_cast<u32>(ratio * groups);
+    require(components > 0, "multi_projection_ratio must retain at least one target.");
+  }
   if (custom_value_gradient) {
     require(!is_linear(), "Multi-target with reduced gradient is not implemented for the current booster.");
     require(str("multi_strategy", "one_output_per_tree") == "multi_output_tree",
@@ -668,6 +702,8 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
     auto value_columns = custom_value_gradient->shape.size() == 1 ? 1 : custom_value_gradient->shape[1];
     require(value_columns == groups, "Value gradient should have the same number of targets as the overall model.");
     gradient_groups = columns;
+  }
+  if (custom_value_gradient || components < groups) {
     auto constraint_text = str("monotone_constraints", "()");
     if (!constraint_text.empty() && constraint_text != "()") {
       std::replace(constraint_text.begin(), constraint_text.end(), '(', '[');
@@ -812,7 +848,7 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
     if (objective() == 11 || objective() == 12) smooth_gradients(command, data, prediction, gradient, p);
     else if (objective() == 13 || objective() == 14) distribution_gradients(command, data, prediction, gradient, p);
     else if (objective() == 15 || objective() == 16) survival_gradients(command, data, prediction, gradient, p);
-    else if (objective() >= 17) ranking_gradients(command, data, prediction, gradient, p, iteration);
+    else if (is_ranking(objective())) ranking_gradients(command, data, prediction, gradient, p, iteration);
     else if ((objective() == 3 || objective() == 4) && groups > 1 && groups <= 32)
       command.dispatch("gradients_softmax", {prediction, data.labels, data.weights, gradient}, p, {div_up(data.rows, 256), 1, 1});
     else command.dispatch("gradients", {prediction, data.labels, data.weights, gradient}, p, {div_up(data.rows, 256), groups, 1});
@@ -822,6 +858,14 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
     update_linear(data, gradient);
     ++rounds;
     return;
+  }
+  if (components < groups) {
+    auto basis = projection_basis(rng_(), groups, components);
+    value_gradient = std::move(gradient);
+    gradient_groups = components;
+    gradient = Buffer(checked_product(checked_product(data.rows, components), sizeof(Pair)));
+    command.dispatch("project_gradients", {value_gradient, basis, gradient},
+                     ProjectionParams{data.rows, groups, components}, {div_up(data.rows, 256), components, 1});
   }
   Buffer scales, quantized, value_scales, quantized_values;
   if (!is_tree_update() && !sampling) {
@@ -1194,7 +1238,7 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
       }
     }
   }
-  if (objective() >= 17) {
+  if (is_ranking(objective())) {
     active_tuning["ranking_cache"] = integer("metal_ranking_cache", 1);
     active_tuning["ranking_aggregation"] = integer("metal_ranking_aggregation", 1);
   }
@@ -1233,12 +1277,12 @@ void Learner::reset(bool clear_dropout) {
 }
 std::string Learner::default_metric() const {
   auto obj = objective();
-  if (obj >= 17) {
+  if (is_ranking(obj)) {
     auto p = ranking_parameters(0);
     return std::string(obj == 18 ? "map" : "ndcg") + (p.mean ? "" : "@" + std::to_string(p.num_pairs));
   }
   return (obj == 1 && str("objective") != "reg:logistic") || obj == 2 ? "logloss" :
-         obj == 3 || obj == 4 ? "mlogloss" : obj == 6 ? "rmsle" : obj == 9 ? "mphe" :
+         obj == 3 || obj == 4 ? "mlogloss" : (obj == 6 || obj == kSquaredLog1p) ? "rmsle" : obj == 9 ? "mphe" :
          obj == 5 ? "poisson-nloglik" : obj == 7 ? "gamma-deviance" : obj == 10 ? "error" :
          obj == 8 ? "tweedie-nloglik@" + str("tweedie_variance_power", "1.5") :
          obj == 11 ? "mae" : obj == 12 ? "quantile" : obj == 13 ? "expectile" :
@@ -1252,7 +1296,7 @@ std::string Learner::evaluate(int iteration, std::span<std::shared_ptr<Matrix> c
   require(initialized, "Model is not yet initialized (not fitted).");
   if (metrics.empty() && !integer("disable_default_eval_metric", 0)) {
     auto name = default_metric();
-    if (objective() >= 17) ranking_metric_configs_[name] = ranking_metric_config(name)["lambdarank_param"];
+    if (is_ranking(objective())) ranking_metric_configs_[name] = ranking_metric_config(name)["lambdarank_param"];
     metrics.push_back(std::move(name));
   }
   std::ostringstream output; output << '[' << iteration << ']' << std::setprecision(10);

@@ -103,13 +103,28 @@ if TYPE_CHECKING:
 XGBoostError = _XGBoostError
 
 
+def _metric_str_to_float(value: str) -> float:
+    """Convert a metric value from the native library's eval string into a float.
+
+    MSVC builds print an indeterminate NaN as ``-nan(ind)``, which ``float()``
+    rejects.
+
+    """
+    try:
+        return float(value)
+    except ValueError:
+        if "nan" in value.lower():
+            return float("nan")
+        raise
+
+
 def _parse_eval_str(result: str) -> List[Tuple[str, float]]:
     """Parse an eval result string from the booster."""
     splited = result.split()[1:]
     # split up `test-error:0.1234`
-    metric_score_str = [tuple(s.split(":")) for s in splited]
+    metric_score_str = [tuple(s.rsplit(":", 1)) for s in splited]
     # convert to float
-    metric_score = [(n, float(s)) for n, s in metric_score_str]
+    metric_score = [(n, _metric_str_to_float(s)) for n, s in metric_score_str]
     return metric_score
 
 
@@ -187,10 +202,28 @@ def _validate_feature_info(
     if len(feature_info) != n_features and n_features != 0:
         msg = (
             f"{name} must have the same length as the number of data columns, "
-            f"expected {n_features}, got {len(feature_info)}",
+            f"expected {n_features}, got {len(feature_info)}"
         )
         raise ValueError(msg)
     return feature_info
+
+
+def _validate_feature_names(feature_names: List[str]) -> None:
+    if len(feature_names) != len(set(feature_names)):
+        counts = collections.Counter(feature_names)
+        duplicates = sorted(name for name, cnt in counts.items() if cnt > 1)
+        raise ValueError(
+            f"feature_names must be unique. Duplicates found: {duplicates}"
+        )
+
+    # prohibit the use symbols that may affect parsing. e.g. []<
+    if not all(
+        isinstance(f, str) and not any(x in f for x in ["[", "]", "<"])
+        for f in feature_names
+    ):
+        raise ValueError(
+            "feature_names must be string, and may not contain [, ] or <"
+        )
 
 
 def build_info() -> dict:
@@ -643,6 +676,14 @@ def _get_categories(
     return results
 
 
+def _check_data_iter_meta(*meta: object) -> None:
+    if any(info is not None for info in meta):
+        raise ValueError(
+            "If data iterator is used as input, data like label should be "
+            "specified as batch argument."
+        )
+
+
 def _is_iter(data: DataType) -> TypeGuard[DataIter]:
     return isinstance(data, DataIter)
 
@@ -828,6 +869,10 @@ class DMatrix:  # pylint: disable=too-many-instance-attributes,too-many-public-m
         from .data import dispatch_data_backend
 
         if _is_iter(data):
+            _check_data_iter_meta(
+                label, weight, base_margin, feature_names, feature_types, group, qid,
+                label_lower_bound, label_upper_bound, feature_weights,
+            )
             self._init_from_iter(data, enable_categorical)
             assert self.handle is not None
             return
@@ -1333,21 +1378,7 @@ class DMatrix:  # pylint: disable=too-many-instance-attributes,too-many-public-m
             self.num_col(),
             "feature names",
         )
-        if len(feature_names) != len(set(feature_names)):
-            counts = collections.Counter(feature_names)
-            duplicates = sorted(name for name, cnt in counts.items() if cnt > 1)
-            raise ValueError(
-                f"feature_names must be unique. Duplicates found: {duplicates}"
-            )
-
-        # prohibit the use symbols that may affect parsing. e.g. []<
-        if not all(
-            isinstance(f, str) and not any(x in f for x in ["[", "]", "<"])
-            for f in feature_names
-        ):
-            raise ValueError(
-                "feature_names must be string, and may not contain [, ] or <"
-            )
+        _validate_feature_names(feature_names)
 
         feature_names_bytes = [bytes(f, encoding="utf-8") for f in feature_names]
         c_feature_names = (ctypes.c_char_p * len(feature_names_bytes))(
@@ -1574,26 +1605,6 @@ class QuantileDMatrix(DMatrix, _RefMixIn):
                 "Only one of the eval_qid or eval_group for each evaluation "
                 "dataset should be provided."
             )
-        if isinstance(data, DataIter):
-            if any(
-                info is not None
-                for info in (
-                    label,
-                    weight,
-                    base_margin,
-                    feature_names,
-                    feature_types,
-                    group,
-                    qid,
-                    label_lower_bound,
-                    label_upper_bound,
-                    feature_weights,
-                )
-            ):
-                raise ValueError(
-                    "If data iterator is used as input, data like label should be "
-                    "specified as batch argument."
-                )
 
         self._init(
             data,
@@ -1627,6 +1638,7 @@ class QuantileDMatrix(DMatrix, _RefMixIn):
             # it can't be transformed twice.
             data = _transform_dlpack(data)
         if _is_iter(data):
+            _check_data_iter_meta(*meta.values())
             it = data
         else:
             it = SingleBatchInternalIter(data=data, **meta)
@@ -2167,7 +2179,11 @@ class Booster:
 
     def _set_feature_info(self, features: Optional[FeatureInfo], field: str) -> None:
         if features is not None:
-            assert isinstance(features, list)
+            # The number of features is not checked, the names might be assigned
+            # before the booster sees any data.
+            features = _validate_feature_info(features, 0, field)
+            if field == "feature_name":
+                _validate_feature_names(features)
             feature_info_bytes = [bytes(f, encoding="utf-8") for f in features]
             c_feature_info = (ctypes.c_char_p * len(feature_info_bytes))(
                 *feature_info_bytes
@@ -2450,19 +2466,27 @@ class Booster:
         assert msg.value is not None
         res = msg.value.decode()  # pylint: disable=no-member
         if feval is not None:
+            metric_names = {name for name, _ in _parse_eval_str(res)}
             for dmat, evname in evals:
                 feval_ret = feval(
                     self.predict(dmat, training=False, output_margin=output_margin),
                     dmat,
                 )
-                if isinstance(feval_ret, list):
-                    for name, val in feval_ret:
-                        # pylint: disable=consider-using-f-string
-                        res += "\t%s-%s:%f" % (evname, name, val)
-                else:
-                    name, val = feval_ret
-                    # pylint: disable=consider-using-f-string
-                    res += "\t%s-%s:%f" % (evname, name, val)
+                if not isinstance(feval_ret, list):
+                    feval_ret = [feval_ret]
+                for name, val in feval_ret:
+                    if any(c.isspace() for c in name):
+                        raise ValueError(
+                            f"Metric name should not contain whitespace: {name!r}"
+                        )
+                    metric_name = f"{evname}-{name}"
+                    if metric_name in metric_names:
+                        raise ValueError(
+                            f"Metric names must be distinct. Duplicate metric: {name}"
+                        )
+                    metric_names.add(metric_name)
+                    # repr keeps every digit, as the native metrics do.
+                    res += f"\t{metric_name}:{float(val)!r}"
         return res
 
     def eval(self, data: DMatrix, name: str = "eval", iteration: int = 0) -> str:
@@ -2536,9 +2560,8 @@ class Booster:
             prediction. Note the final column is the bias term.
 
         approx_contribs :
-            Approximate the contributions of each feature.  Used when ``pred_contribs``
-            or ``pred_interactions`` is set to True.  Changing the default of this
-            parameter (False) is not recommended.
+            Approximate feature contributions when ``pred_contribs`` is True.
+            Combining this option with ``pred_interactions`` raises an error.
 
         pred_interactions :
             When this is True the output will be a matrix of size (nsample,

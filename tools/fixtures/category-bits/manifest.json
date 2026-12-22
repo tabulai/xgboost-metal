@@ -1,8 +1,8 @@
 {
-  "reference_commit": "6d2dbe19a099aa046178be8cfc303bfec1a623a6",
-  "reference_version": "3.5.0-dev",
-  "reference_library_sha256": "061d0e5e88a7e7282d2eab9d0b4c53a12f73f2c83a999785b20c61e82c30bfc7",
-  "generator_sha256": "655a22da4cf264c5ac23e8bbe8beed6cb25e710a325a22c52bc6b37cb3582136",
+  "reference_commit": "7b151b52ba9429e66d43a96ad6a9c40c39ed1ed2",
+  "reference_version": "3.6.0-dev",
+  "reference_library_sha256": "562c8bb68729ac07e3b2415f37296d3c44140267c3574e3d4927ef4e65f623f1",
+  "generator_sha256": "829c98d44577cfee16f2e9560b0937fabe9efd3881bda72c62f6e3b69687df06",
   "cases": {
     "uint16-1": {
       "dtype": "uint16",
@@ -50,10 +50,10 @@
     }
   },
   "files": {
-    "expected.npz": "e0c6669ac19fa75fbe2d66f59f22cc677479f5f6924631f010d6d6bec80c8221",
-    "uint16-1.ubj": "5624f06bb3d71b8d94527351f8b6576c6bb63fffa4a6e1eb823f8b995d2be7e5",
-    "uint16-3.ubj": "f7f95bce9823cf05d5e71dbd9718dc8591766c431552a84fa0e3ba1d27aec2f4",
-    "uint32-1.ubj": "a8661fa61541ee7fc1c11d544fdcab1dd048d3ef1ed7fbfcf81ffe4ae0931b9a",
-    "uint32-3.ubj": "364cb0be0f2f6e613f93ade42efdd56730714ec24e33f5677f379ce5ae7dcee8"
+    "expected.npz": "8c0ff7dfe7cf7db89af3306ef071a3ed175930c004dd76cdf1ad6b28bcc19fdb",
+    "uint16-1.ubj": "535d3c9bad37cf7eca99392938924abcf63a9c4be323c41f03fea8ca0afde852",
+    "uint16-3.ubj": "3f6439407d178c5193c5bb8b1d83bbbe05754687347a29d9d2f46c7bc3486a6f",
+    "uint32-1.ubj": "0f5d3de45a21c5beb837e35ac0dd9531089c3c0534d28c266b51c288435777b5",
+    "uint32-3.ubj": "221099adbb65f126f494778076db3ebf16202e174014b73c6baf5143ff4a1989"
   }
 }

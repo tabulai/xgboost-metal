@@ -273,12 +273,9 @@ def test_sparse_predict_leaf_shap_and_interactions_parity() -> None:
         rtol=1e-6,
         atol=1e-6,
     )
-    np.testing.assert_allclose(
-        booster.predict(dm_d, pred_interactions=True, approx_contribs=True),
-        booster.predict(dm_s, pred_interactions=True, approx_contribs=True),
-        rtol=1e-6,
-        atol=1e-6,
-    )
+    for data in [dm_d, dm_s]:
+        with pytest.raises(xgb.core.XGBoostError, match="Approximate feature interactions"):
+            booster.predict(data, pred_interactions=True, approx_contribs=True)
 
 
 @pytest.mark.parametrize(

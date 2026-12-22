@@ -1,4 +1,4 @@
-// SimpleDMatrix wire format at XGBoost 6d2dbe19a099aa046178be8cfc303bfec1a623a6.
+// SimpleDMatrix wire format at XGBoost 7b151b52ba9429e66d43a96ad6a9c40c39ed1ed2.
 // Lengths are bounded by remaining file bytes before allocation or access.
 #pragma once
 #include "metalgb/sparse.hpp"
@@ -37,7 +37,7 @@ struct Tensor {
   std::vector<float> values;
 };
 struct Document {
-  std::array<std::int32_t, 3> version{3, 5, 0};
+  std::array<std::int32_t, 3> version{3, 6, 0};
   U64 declared_fields{13}, rows{}, columns{}, nonzero{};
   Tensor labels, margins;
   std::vector<U32> groups;

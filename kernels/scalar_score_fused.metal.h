@@ -63,7 +63,7 @@ inline void consider_split_score_fused(thread Split& best, long2 left_int, long2
   float lw = left_score.x, rw = right_score.x;
   if ((monotone > 0 && !fp32_less_equal(lw, rw)) ||
       (monotone < 0 && !fp32_greater_equal(lw, rw))) return;
-  float gain = scalar_float_add(scalar_float_add(left_score.y, right_score.y), -parent_gain);
+  float gain = hist_loss_change(left, right, left_int + right_int, scale, lw, rw, bounds, p);
   if (gain > best.gain) {
     best.gain = gain; best.threshold = threshold; best.feature = feature;
     best.default_left = default_left;

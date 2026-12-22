@@ -22,22 +22,24 @@ adds the package path automatically.
 ## Compatibility tests
 
 Tests compare results with a separate XGBoost CPU installation at commit
-`6d2dbe19a099aa046178be8cfc303bfec1a623a6`. Prepare it at the expected location:
+`7b151b52ba9429e66d43a96ad6a9c40c39ed1ed2`. Prepare it at the expected location.
 
 ```sh
-git clone https://github.com/dmlc/xgboost.git ref/xgboost
-git -C ref/xgboost checkout 6d2dbe19a099aa046178be8cfc303bfec1a623a6
-git -C ref/xgboost submodule update --init --recursive
-cmake -S ref/xgboost -B build-reference -G Ninja \
-  -DUSE_CUDA=OFF -DUSE_OPENMP=OFF -DCMAKE_BUILD_TYPE=Release
-cmake --build build-reference
+git clone https://github.com/dmlc/xgboost.git ref/xgboost-3.6
+git -C ref/xgboost-3.6 checkout 7b151b52ba9429e66d43a96ad6a9c40c39ed1ed2
+git -C ref/xgboost-3.6 submodule update --init --recursive
+cmake -S ref/xgboost-3.6 -B build-reference/3.6 -G Ninja \
+  -DUSE_CUDA=OFF -DUSE_OPENMP=OFF -DUSE_THREADPOOL=OFF -DCMAKE_BUILD_TYPE=Release
+cmake --build build-reference/3.6
 python -m pytest -q
-python tools/audit_api.py
+python tools/audit_api.py --reference-header ref/xgboost-3.6/include/xgboost/c_api.h
 ```
 
-This CPU build is used only by the tests. Disabling OpenMP makes the local
-compatibility setup independent of an additional OpenMP installation; it is not
-a multicore performance baseline.
+The test reference uses a single CPU thread for reproducible comparisons.
+Use a separate build with parallelism enabled for performance measurements.
+When cloning from a local XGBoost checkout, use its path in the clone command
+and still build the native library at the pinned commit. The tests check both
+the Python package and library paths to avoid mixing builds.
 
 To check GPU resource bindings and memory accesses, run:
 

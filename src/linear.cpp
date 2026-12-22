@@ -219,10 +219,6 @@ Prediction Learner::predict_linear(Matrix const& data, Json const& config) {
   require(type != 6, "gblinear does not support prediction of leaf index.");
   require(config.value("iteration_begin", 0u) == 0, "Linear booster does not support prediction range.");
   require(type >= 4 || !data.is_quantile, "gblinear does not support QuantileDMatrix.");
-  // The reference's interaction implementation omits the bias dimension, and
-  // its public shape check rejects nonempty output. Keep that API behavior.
-  require(type < 2 || !data.rows || (type < 4 ? data.cols == num_feature : data.cols + 1 == num_feature),
-          "gblinear contribution prediction shape is inconsistent with the feature and bias dimensions.");
   auto const& margins = data.get_info("base_margin");
   require(margins.empty() || margins.size() == checked_product(data.rows, groups), "base_margin shape must match rows and output groups.");
   upload_linear();
@@ -232,7 +228,7 @@ Prediction Learner::predict_linear(Matrix const& data, Json const& config) {
   bool proba = type == 0 && config.value("metal_proba", false);
   bool binary_proba = proba && groups == 1;
   bool logitraw_multilabel_proba = proba && p.objective == 2 && groups > 1;
-  std::size_t columns = static_cast<std::size_t>(data.cols) + 1;
+  std::size_t columns = static_cast<std::size_t>(num_feature) + 1;
   auto elements = checked_product(data.rows, groups);
   if (type >= 2) elements = checked_product(elements, columns);
   if (type >= 4) elements = checked_product(elements, columns);
@@ -265,7 +261,6 @@ Prediction Learner::predict_linear(Matrix const& data, Json const& config) {
   }
   if (type >= 2) result.shape.push_back(columns);
   if (type >= 4) result.shape.push_back(columns);
-  if (!data.rows && type < 2 && !proba) result.shape = {0, 0};
   record(type >= 2 ? "shap" : "predict", command.wait());
   return result;
 }

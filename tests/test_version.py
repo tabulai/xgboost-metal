@@ -9,6 +9,7 @@ from packaging.version import Version
 import _xgboost_metal_dist
 import xgboost as xgb
 from xgboost import _c_api
+from reference_identity import PINNED_COMMIT
 
 PACKAGE_DIR = Path(__file__).resolve().parents[1] / 'python-package'
 
@@ -16,13 +17,14 @@ PACKAGE_DIR = Path(__file__).resolve().parents[1] / 'python-package'
 def test_version_matches_upstream_baseline():
     # Upstream python-package/xgboost/VERSION at the baseline commit in
     # docs/compatibility.md. The import check requires the native library to agree.
-    assert xgb.__version__ == '3.5.0-dev'
-    assert _c_api._lib_version(_c_api._LIB) == (3, 5, 0)
+    assert xgb.__version__ == '3.6.0-dev'
+    assert _c_api._lib_version(_c_api._LIB) == (3, 6, 0)
+    assert xgb.build_info()["XGBOOST_REFERENCE"] == PINNED_COMMIT
 
 
 def test_metadata_reports_upstream_version():
     expected = str(Version(xgb.__version__))  # The form upstream builds record.
-    assert expected == '3.5.0.dev0'
+    assert expected == '3.6.0.dev0'
     assert importlib.metadata.version('xgboost') == expected
     assert importlib.metadata.version('XGBoost') == expected
     distribution = importlib.metadata.distribution('xgboost')
@@ -51,7 +53,7 @@ def test_metadata_follows_search_path(tmp_path):
     # Another xgboost package answers with its own metadata.
     assert versions(other) == ['9.9.9']
     # The adapter answers first when it is the package that would be imported.
-    assert versions(PACKAGE_DIR, other)[0] == '3.5.0.dev0'
+    assert versions(PACKAGE_DIR, other)[0] == '3.6.0.dev0'
     assert versions(tmp_path) == []
 
 
@@ -60,4 +62,4 @@ def test_pth_file_answers_before_import():
             'print(importlib.metadata.version("xgboost"), "xgboost" in sys.modules)')
     result = subprocess.run([sys.executable, '-I', '-S', '-c', code, str(PACKAGE_DIR)],
                             capture_output=True, text=True, check=True)
-    assert result.stdout.split() == ['3.5.0.dev0', 'False']
+    assert result.stdout.split() == ['3.6.0.dev0', 'False']

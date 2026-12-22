@@ -148,6 +148,8 @@ Json Learner::ranking_metric_config(std::string const& name) const {
     }
     p["lambdarank_num_pair_per_sample"] = std::to_string(count);
   }
+  if (loaded == ranking_metric_configs_.end() && separator == std::string::npos)
+    p["lambdarank_pair_method"] = "mean";  // No cutoff means evaluate the full list.
   // NDCG and pairwise objectives pass their entire configuration to their
   // automatic metric. Explicit metrics, and MAP's default, use their own cutoff.
   if (loaded == ranking_metric_configs_.end() && metrics.empty() &&

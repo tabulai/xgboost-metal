@@ -11,13 +11,15 @@ import pytest
 from large_bin_lifecycle_trace import CASES, REFERENCE_CASES, case_name, reference_case, run_case
 from test_large_bins import check_model
 
+from reference_identity import reference_path
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture(scope='module')
 def lifecycle_reference(tmp_path_factory):
     output = tmp_path_factory.mktemp('large-bin-lifecycle') / 'trace.json'
-    environment = {**os.environ, 'PYTHONPATH': str(ROOT / 'ref/xgboost/python-package')}
+    environment = {**os.environ, 'PYTHONPATH': str(reference_path(ROOT) / 'python-package')}
     completed = subprocess.run([sys.executable, str(ROOT / 'tests/large_bin_lifecycle_trace.py'),
                                 '--cpu-only', '--output', str(output)], env=environment,
                                capture_output=True, text=True, timeout=90)

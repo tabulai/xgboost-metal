@@ -208,7 +208,8 @@ def main():
     args = parser.parse_args()
     if args.cpu_only:
         root = Path(__file__).resolve().parents[1]
-        assert Path(xgb.__file__).resolve().is_relative_to(root / 'ref/xgboost')
+        from reference_identity import check_reference
+        check_reference(root, xgb)
         assert not xgb.build_info().get('USE_METAL')
     cases = {}
     for prefix, choices, function in [('default', DEFAULT_CASES, default_trace),

@@ -6,7 +6,6 @@ import pytest
 import xgboost as xgb
 
 from test_vector_training import compare_vector_models, training_data
-from test_vector_reduced import ProjectedSquare
 
 
 @pytest.mark.parametrize("objective", ["binary:logistic", "binary:hinge", "multi:softprob",
@@ -41,14 +40,13 @@ def test_vector_objectives(reference, objective):
 @pytest.mark.parametrize("normalize", ["tree", "forest"])
 def test_vector_dropout(reference, reduced, normalize):
     X, y, _, types = training_data(3, True)
-    projection = np.asarray([[1, 0.5], [-0.5, 1], [0.5, -0.5]], np.float32)
     params = dict(multi_strategy="multi_output_tree", max_depth=3, max_bin=16, max_cat_to_onehot=2,
                   seed=79, rate_drop=0.45, one_drop=True, num_parallel_tree=2, sample_type="weighted",
                   normalize_type=normalize, subsample=0.7, sampling_method="gradient_based")
-    meta = {"projection": projection} if reduced else {}
-    expected, files = reference(X, y, params, rounds=6, feature_types=types, **meta)
+    params["multi_projection_ratio"] = 2 / 3 if reduced else 1.0
+    expected, files = reference(X, y, params, rounds=6, feature_types=types)
     data = xgb.DMatrix(X, label=y, feature_types=types, enable_categorical=True)
-    model = xgb.train(params, data, 6, obj=ProjectedSquare(projection) if reduced else None)
+    model = xgb.train(params, data, 6)
     np.testing.assert_array_equal(model.predict(data), expected["prediction"])
     compare_vector_models(model, files / "model.json")
     own = json.loads(model.save_raw(raw_format="json"))["learner"]["gradient_booster"]["model"]["weight_drop"]
@@ -114,7 +112,7 @@ def test_multi_strategy_with_one_output(reference):
     compare_vector_models(model, files / "model.json")
     np.testing.assert_allclose(model.predict(data, pred_contribs=True, approx_contribs=True), expected["approximate"], rtol=1e-6, atol=1e-6)
     assert set(json.loads((files / "prediction_errors.json").read_text())) == {"approximate_interactions"}
-    with pytest.raises(xgb.core.XGBoostError, match="Approximate interaction"):
+    with pytest.raises(xgb.core.XGBoostError, match="Approximate feature interactions"):
         model.predict(data, pred_interactions=True, approx_contribs=True)
 
 

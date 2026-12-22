@@ -1,7 +1,5 @@
-// Scalar CPU scoring converts histogram statistics to binary64, stores each
-// weight and its square in float32, then rounds each child gain before adding.
-// Keep those observable rounding points on the GPU. The pinned Apple CPU build
-// contracts the linear and L1 terms into binary64 multiply-adds.
+// Histogram sums use binary64. Leaf weights and stored gains use float32.
+// The Apple CPU build contracts linear and L1 terms into multiply-adds.
 inline ulong2 scalar_histogram_sum(long2 value, float2 scale) {
   return ulong2(split_stat_value_bits(value.x, scale.x), split_stat_value_bits(value.y, scale.y));
 }
@@ -100,4 +98,45 @@ inline float scalar_gain(ulong2 value, float weight, constant SplitParams& p) {
   auto alpha = cox_float_bits(p.reg_alpha);
   sum = cox_fma_bits(cox_add_bits(alpha, alpha), w & ~kCoxSign, sum);
   return cox_float_result(sum ^ kCoxSign);
+}
+
+// XGBoost 3.6 accumulates the two child scores and subtracts the parent in
+// binary64. With no monotone constraints it scores the optimal weight before
+// rounding the stored leaf to float. Use the same arithmetic for all searches.
+inline ulong hist_gain_bits(ulong2 sum, float leaf, bool constrained, constant SplitParams& p) {
+  if (!scalar_valid_hessian(sum.y, 0)) return 0;
+  ulong alpha = cox_float_bits(p.reg_alpha) & ~kCoxSign;
+  ulong curvature = cox_add_bits(sum.y, cox_float_bits(p.reg_lambda));
+  ulong w, square;
+  if (constrained) {
+    w = cox_float_bits(leaf);
+    square = cox_float_bits(cox_float_result(cox_multiply_bits(w, w)));
+  } else {
+    ulong g = sum.x & ~kCoxSign;
+    if (g <= alpha) return 0;
+    if (alpha) g = cox_add_bits(g, alpha ^ kCoxSign);
+    if (p.max_delta_step == 0)
+      return cox_divide_bits(cox_multiply_bits(g, g), curvature);
+    w = min(cox_divide_bits(g, curvature), cox_float_bits(p.max_delta_step));
+    w |= (sum.x ^ kCoxSign) & kCoxSign;
+    square = cox_multiply_bits(w, w);
+  }
+  ulong cost = cox_fma_bits(cox_add_bits(sum.x, sum.x), w, cox_multiply_bits(curvature, square));
+  return cox_fma_bits(cox_add_bits(alpha, alpha), w & ~kCoxSign, cost) ^ kCoxSign;
+}
+
+inline float hist_loss_change(ulong2 left, ulong2 right, long2 total, float2 scale,
+                              float lw, float rw, float2 bounds, constant SplitParams& p) {
+  bool constrained = isfinite(bounds.x) || isfinite(bounds.y);
+  if (constrained && lw == rw) return -INFINITY;
+  auto parent = scalar_histogram_sum(total, scale);
+  float pw = constrained ? scalar_weight(parent, p, bounds) : 0;
+  ulong before = hist_gain_bits(parent, pw, constrained, p);
+  ulong after = cox_add_bits(hist_gain_bits(left, lw, constrained, p),
+                            hist_gain_bits(right, rw, constrained, p));
+  float gain = cox_float_result(cox_add_bits(after, before ^ kCoxSign));
+  // SplitEntry rejects overflow when the binary64 change is stored in f32.
+  if (!isfinite(gain)) return -INFINITY;
+  // A gain at or below one binary64 epsilon of the parent is rounding noise.
+  return gain > 0 && cox_float_bits(gain) <= cox_scale_bits(before & ~kCoxSign, -52) ? 0 : gain;
 }

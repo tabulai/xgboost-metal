@@ -66,7 +66,7 @@ Json serialize_categories(Json const& categories) {
     segments.push_back(0);
     for (auto const& column : categories) {
       if (column.is_null()) {
-        encoded.push_back({{"offsets", Json::array()}, {"values", Json::array()}});
+        encoded.push_back({{"offsets", Json::array()}, {"utf8_bytes", Json::array()}});
         segments.push_back(total);
         continue;
       }
@@ -74,10 +74,10 @@ Json serialize_categories(Json const& categories) {
       if (column.at("type") == 0) {
         Json offsets = Json::array({0}), bytes = Json::array();
         for (auto const& name : names) {
-          for (unsigned char ch : name.get_ref<std::string const&>()) bytes.push_back(static_cast<std::int8_t>(ch));
+          for (unsigned char ch : name.get_ref<std::string const&>()) bytes.push_back(ch);
           offsets.push_back(bytes.size());
         }
-        encoded.push_back({{"offsets", offsets}, {"values", bytes}});
+        encoded.push_back({{"offsets", offsets}, {"utf8_bytes", bytes}});
       } else {
         if (column.at("type") == 16) for (auto const& name : names)
           require(name.get<std::uint64_t>() <= INT64_MAX, "Category index values must not exceed the signed 64-bit range.");
@@ -86,13 +86,7 @@ Json serialize_categories(Json const& categories) {
       std::vector<u32> order(names.size());
       std::iota(order.begin(), order.end(), 0);
       std::stable_sort(order.begin(), order.end(), [&](u32 a, u32 b) {
-        if (column.at("type") != 0) return names[a] < names[b];
-        // XGBoost's category StringView compares signed UTF-8 bytes. Its saved
-        // search index must use that order even though std::string uses unsigned.
-        auto const& left = names[a].get_ref<std::string const&>();
-        auto const& right = names[b].get_ref<std::string const&>();
-        return std::lexicographical_compare(left.begin(), left.end(), right.begin(), right.end(),
-                                            [](char x, char y) { return static_cast<std::int8_t>(x) < static_cast<std::int8_t>(y); });
+        return names[a] < names[b];
       });
       for (auto i : order) sorted.push_back(i);
       total += names.size(); segments.push_back(total);
@@ -119,7 +113,8 @@ Json deserialize_categories(Json const& encoded) {
     }
     auto const& offsets = column.at("offsets");
     if (offsets.empty()) { categories.push_back(nullptr); continue; }
-    auto const& values = column.at("values");
+    // Before 3.6, UTF-8 bytes were stored as signed integers under "values".
+    auto const& values = column.at(column.contains("utf8_bytes") ? "utf8_bytes" : "values");
     Json names = Json::array();
     for (std::size_t i = 0; i + 1 < offsets.size(); ++i) {
       auto begin = offsets[i].get<std::size_t>(), end = offsets[i + 1].get<std::size_t>();
@@ -142,7 +137,7 @@ Json CategoryStorage::array_interfaces() {
     switch (column.at("type").get<int>()) {
       case 0: {
         std::vector<std::int32_t> offsets{0};
-        std::vector<std::int8_t> values;
+        std::vector<std::uint8_t> values;
         for (auto const& name : names) {
           auto const& text = name.get_ref<std::string const&>();
           values.insert(values.end(), text.begin(), text.end());
@@ -152,7 +147,7 @@ Json CategoryStorage::array_interfaces() {
         buffers.emplace_back(offsets.data(), offsets.size() * sizeof(std::int32_t));
         auto offset_interface = array_interface(buffers.back().data(), {offsets.size()}, "<i4");
         buffers.emplace_back(values.data(), values.size());
-        result.push_back({{"offsets", offset_interface}, {"values", array_interface(buffers.back().data(), {values.size()}, "|i1")}});
+        result.push_back({{"offsets", offset_interface}, {"values", array_interface(buffers.back().data(), {values.size()}, "|u1")}});
         break;
       }
       case 9: result.push_back(export_names<std::int8_t>(names, buffers, "|i1")); break;
@@ -195,7 +190,7 @@ Buffer recode_values(Buffer const& data, u32 rows, u32 cols, Json const& categor
   Buffer offset_buffer(offsets.data(), offsets.size() * sizeof(offsets[0]));
   Buffer mapping_buffer(mapping.data(), mapping.size() * sizeof(u32));
   Buffer output(data.size()), invalid(sizeof(u32)); invalid.zero();
-  CategoryRecodeParams p{rows, cols, static_cast<u32>(construction), static_cast<u32>(column_major)};
+  CategoryRecodeParams p{rows, cols, static_cast<u32>(column_major)};
   Command command("recode categorical values");
   command.dispatch("recode_categories", {data, offset_buffer, mapping_buffer, output, invalid},
                    p, {div_up(rows, 256), cols, 1});

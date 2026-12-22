@@ -430,8 +430,7 @@ kernel void ranking_metric_queries(device const float* labels [[buffer(0)]], dev
   auto value = sr(0), hits = sr(0), weight = sr(weights[query]);
   if (p.mode == 0) {
     if (idcg[query].significand.x <= 0) {
-      // The pinned CPU and CUDA NDCG paths both leave this fallback unweighted.
-      output[query] = SurvivalSum{sr(p.minus ? 0 : 1), weight};
+      output[query] = SurvivalSum{p.minus ? sr(0) : weight, weight};
       return;
     }
     for (uint i = 0; i < n; ++i)

@@ -1,13 +1,13 @@
 """Regenerate synthetic model-exchange fixtures in the pinned CPU environment.
 
-Run with PYTHONPATH=ref/xgboost/python-package .venv/bin/python
+Run with PYTHONPATH=ref/xgboost-3.6/python-package .venv/bin/python
 tools/generate_category_fixtures.py. The installed-wheel smoke only reads the
 resulting files and does not import or invoke this reference implementation.
 """
 from pathlib import Path
 import hashlib
 import json
-import subprocess
+import sys
 import numpy as np
 import pandas as pd
 import xgboost as xgb
@@ -15,11 +15,11 @@ import xgboost as xgb
 
 def main():
     root = Path(__file__).resolve().parents[1]
-    reference = root / 'ref/xgboost'
-    assert Path(xgb.__file__).resolve().is_relative_to(reference)
-    assert xgb.__version__ == '3.5.0-dev' and not xgb.build_info().get('USE_CUDA')
-    commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=reference, text=True).strip()
-    assert commit == '6d2dbe19a099aa046178be8cfc303bfec1a623a6'
+    sys.path.insert(0, str(root / 'tests'))
+    from reference_identity import check_reference, PINNED_COMMIT
+
+    check_reference(root, xgb)
+    assert not xgb.build_info().get('USE_CUDA')
     destination = root / 'tools/fixtures/category-bits'
     destination.mkdir(parents=True, exist_ok=True)
     codes = (np.arange(259) % 4).astype(np.float32)
@@ -70,7 +70,7 @@ def main():
             cases[key] = dict(dtype=dtype, outputs=outputs, params=params)
     np.savez(destination / 'expected.npz', **payload)
     files = [destination / 'expected.npz', *sorted(destination.glob('*.ubj'))]
-    manifest = dict(reference_commit=commit, reference_version=xgb.__version__,
+    manifest = dict(reference_commit=PINNED_COMMIT, reference_version=xgb.__version__,
                     reference_library_sha256=hashlib.sha256(Path(xgb.build_info()['libxgboost']).read_bytes()).hexdigest(),
                     generator_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                     cases=cases,

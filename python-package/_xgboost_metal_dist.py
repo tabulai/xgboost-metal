@@ -5,7 +5,7 @@ name ``xgboost-metal``, so ``importlib.metadata.version("xgboost")`` would
 otherwise raise ``PackageNotFoundError``. The finder registered by
 :func:`install` answers lookups of that name with the upstream XGBoost version
 the package implements. It reads ``xgboost/VERSION`` and reports it the way an
-upstream build records it: ``3.5.0-dev`` becomes ``3.5.0.dev0``.
+upstream build records it: ``3.6.0-dev`` becomes ``3.6.0.dev0``.
 
 Only lookups by name are answered. Installers list packages by enumerating
 distributions, so pip still sees xgboost-metal alone and ``pip freeze`` stays

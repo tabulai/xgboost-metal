@@ -13,7 +13,7 @@ inline void consider_split_fast(thread Split& best, long2 left_int, long2 right_
       !scalar_valid_hessian(right.y, p.min_child_weight)) return;
   float lw = scalar_weight_fast(left, p, bounds), rw = scalar_weight_fast(right, p, bounds);
   if ((monotone > 0 && !fp32_less_equal(lw, rw)) || (monotone < 0 && !fp32_greater_equal(lw, rw))) return;
-  float gain = scalar_float_add(scalar_float_add(scalar_gain(left, lw, p), scalar_gain(right, rw, p)), -parent_gain);
+  float gain = hist_loss_change(left, right, left_int + right_int, scale, lw, rw, bounds, p);
   if (gain > best.gain) {
     best.gain = gain; best.threshold = threshold; best.feature = feature;
     best.default_left = default_left;
@@ -35,7 +35,7 @@ inline void consider_split_gain(thread Split& best, long2 left_int, long2 right_
   float lw = FastWeight ? scalar_weight_fast(left, p, bounds) : scalar_weight(left, p, bounds);
   float rw = FastWeight ? scalar_weight_fast(right, p, bounds) : scalar_weight(right, p, bounds);
   if ((monotone > 0 && !fp32_less_equal(lw, rw)) || (monotone < 0 && !fp32_greater_equal(lw, rw))) return;
-  float gain = scalar_float_add(scalar_float_add(scalar_gain_fast(left, lw, p), scalar_gain_fast(right, rw, p)), -parent_gain);
+  float gain = hist_loss_change(left, right, left_int + right_int, scale, lw, rw, bounds, p);
   if (gain > best.gain) {
     best.gain = gain; best.threshold = threshold; best.feature = feature;
     best.default_left = default_left;

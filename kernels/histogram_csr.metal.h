@@ -473,9 +473,7 @@ kernel void approximate_contributions_csr(device const uint* csr_row_ptr [[buffe
                                           constant PredictParams& p [[buffer(11)]],
                                           uint2 id [[thread_position_in_grid]]) {
   if (id.x >= p.rows || id.y >= p.groups) return;
-  bool interactions = p.type == 5;
-  ulong columns = ulong(p.cols) + 1;
-  ulong elements = interactions ? columns * columns : columns;
+  ulong elements = ulong(p.cols) + 1;
   ulong offset = (ulong(id.x) * p.groups + id.y) * elements;
   for (ulong i = 0; i < elements; ++i) output[offset + i] = 0;
   float bias = p.has_margin ? margin[ulong(id.x) * p.groups + id.y] : base[id.y];
@@ -492,8 +490,7 @@ kernel void approximate_contributions_csr(device const uint* csr_row_ptr [[buffe
       bool left = split_left(value, node.threshold, node.default_left, node.split_type,
                              node.category_begin, node.category_count, categories);
       uint next = uint(left ? node.left : node.right);
-      ulong dst = interactions ? ulong(node.feature) * columns + uint(node.feature) : uint(node.feature);
-      output[offset + dst] += (means[tree.begin + next] - means[tree.begin + index]) * weight;
+      output[offset + uint(node.feature)] += (means[tree.begin + next] - means[tree.begin + index]) * weight;
       index = next;
     }
   }

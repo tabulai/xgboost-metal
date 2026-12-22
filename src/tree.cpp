@@ -137,7 +137,7 @@ class TreeBuilder {
       : learner_(learner), data_(data), gradient_(gradient), scales_(scales), rng_(rng),
         tree_{{Node{}}, group, learner.rounds, {}, {0}, 1, 1, {}}, eta_(eta), targets_(targets),
         max_depth_(learner.integer("max_depth", 6)), max_leaves_(learner.integer("max_leaves", 0)),
-        min_gain_(learner.number("min_split_loss", 0)),
+        min_gain_(learner.number("min_split_loss", 0) * (static_cast<float>(targets) / outputs)),
         colsample_bylevel_(learner.number("colsample_bylevel", 1)),
         colsample_bynode_(learner.number("colsample_bynode", 1)),
         vector_(outputs > 1), compact_(compact),
@@ -202,7 +202,7 @@ class TreeBuilder {
                                 [](auto type) { return type != 0; });
     sp_ = {1, data.cols, data.histogram_bins, compact ? 0u : group, learner.number("reg_lambda", 1),
            learner.number("reg_alpha", 0), learner.number("min_child_weight", 1),
-           learner.number("max_delta_step", 0), learner.integer("max_cat_to_onehot", 4),
+           learner.number("max_delta_step", 0), learner.integer("max_cat_to_onehot", UINT32_MAX),
            learner.integer("max_cat_threshold", 64),
            static_cast<u32>(div_up(data.histogram_bins, 256) * 256), static_cast<u32>(has_categories_),
            0u, compact || vector_ ? targets_ : learner.groups, 0u, 0u};
@@ -327,11 +327,10 @@ class TreeBuilder {
     if (vector_) initial.vector_bounds.assign(targets_, initial.bounds);
     auto root = evaluate({initial}, {}, root_command_).front();
     if (vector_) {
-      // The vector reference stores an eta-scaled root, and accumulates its
-      // initial cover in f32. Expanded nodes use the wider split statistics.
+      // Accumulate initial cover in f32. Only prediction leaves are scaled by eta.
       tree_.nodes[0].cover = 0;
       for (u32 target = 0; target < targets_; ++target) {
-        tree_.base_weights[target] = root.weights[target].parent * eta_;
+        tree_.base_weights[target] = root.weights[target].parent;
         tree_.nodes[0].cover += root.weights[target].hessian;
       }
     } else {
@@ -353,14 +352,17 @@ class TreeBuilder {
       for (auto& leaf : selected) {
         auto next = apply(leaf);
         // Driver::Pop has already counted every split in this batch.
-        if ((!max_depth_ || leaf.node.depth + 1 < max_depth_) && (!max_leaves_ || leaves_ < max_leaves_)) {
+        // Skip both siblings when neither can produce two valid grandchildren.
+        auto min_hessian = 2.0 * sp_.min_child_weight * targets_;
+        if ((!max_depth_ || leaf.node.depth + 1 < max_depth_) && (!max_leaves_ || leaves_ < max_leaves_) &&
+            std::max(leaf.split.left_h, leaf.split.right_h) >= min_hessian) {
           parents.push_back(std::move(leaf));
           children.push_back(std::move(next[0]));
           children.push_back(std::move(next[1]));
         }
       }
       if (!children.empty()) for (auto& leaf : evaluate(children, parents))
-        if (leaf.split.gain > 1.0e-6f) queue_.push(std::move(leaf));
+        if (leaf.split.gain > 0.0f) queue_.push(std::move(leaf));
     }
     learner_.active_tuning["tree_buffer_requests"] = workspace_.requests;
     learner_.active_tuning["tree_buffer_allocations"] = workspace_.allocations;
@@ -368,7 +370,7 @@ class TreeBuilder {
       tree_.nodes[id].right = tree_.leaf_weights.size() / tree_.outputs;
       if (targets_ == tree_.outputs) {
         auto begin = tree_.base_weights.begin() + id * targets_;
-        tree_.leaf_weights.insert(tree_.leaf_weights.end(), begin, begin + targets_);
+        for (u32 k = 0; k < targets_; ++k) tree_.leaf_weights.push_back(begin[k] * eta_);
       } else tree_.leaf_weights.resize(tree_.leaf_weights.size() + tree_.outputs);
     }
     return std::move(tree_);
@@ -1303,7 +1305,6 @@ class TreeBuilder {
   std::vector<Leaf> pop() {
     std::vector<Leaf> result;
     if (queue_.empty()) return result;
-    auto depth = queue_.top().node.depth;
     // Match the reference CPU driver's batch size, including column-sampling
     // order when a level exceeds 256 nodes. CUDA uses the same driver with 1024.
     std::size_t batch_limit = (!lossguide_ && !max_leaves_ && cache_limit_ >= 4096 &&
@@ -1311,14 +1312,17 @@ class TreeBuilder {
                                colsample_bylevel_ == 1.0f &&
                                colsample_bynode_ == 1.0f) ? 2048 : 256;
     do {
-      Leaf leaf = queue_.top(); queue_.pop();
-      if (leaf.split.feature >= 0 && leaf.split.gain > 1.0e-6f && leaf.split.gain >= min_gain_ &&
-          (!max_depth_ || leaf.node.depth < max_depth_) && (!max_leaves_ || leaves_ < max_leaves_)) {
-        ++leaves_;
-        result.push_back(std::move(leaf));
-      }
-      if (lossguide_) break;
-    } while (!queue_.empty() && queue_.top().node.depth == depth && result.size() < batch_limit);
+      auto depth = queue_.top().node.depth;
+      do {
+        Leaf leaf = queue_.top(); queue_.pop();
+        if (leaf.split.feature >= 0 && leaf.split.gain > 0.0f && leaf.split.gain >= min_gain_ &&
+            (!max_depth_ || leaf.node.depth < max_depth_) && (!max_leaves_ || leaves_ < max_leaves_)) {
+          ++leaves_;
+          result.push_back(std::move(leaf));
+        }
+        if (lossguide_) break;
+      } while (!queue_.empty() && queue_.top().node.depth == depth && result.size() < batch_limit);
+    } while (!lossguide_ && result.empty() && !queue_.empty());
     return result;
   }
 
@@ -1332,7 +1336,7 @@ class TreeBuilder {
     node.threshold = split.threshold; node.default_left = split.default_left; node.gain = split.gain;
     node.split_type = split.split_type;
     if (!vector_) {
-      tree_.base_weights[id] = split.applied_parent_weight;
+      tree_.base_weights[id] = split.parent_weight;
       node.cover = split.applied_parent_hessian;
     }
     else {
@@ -1350,10 +1354,10 @@ class TreeBuilder {
     r.leaf = split.right_weight * eta_; r.cover = split.right_h;
     if (vector_) l.threshold = r.threshold = std::numeric_limits<float>::denorm_min();
     tree_.nodes.push_back(l); tree_.nodes.push_back(r);
-    if (!vector_) { tree_.base_weights.push_back(l.leaf); tree_.base_weights.push_back(r.leaf); }
+    if (!vector_) { tree_.base_weights.push_back(split.left_weight); tree_.base_weights.push_back(split.right_weight); }
     else {
-      for (auto const& weight : leaf.weights) tree_.base_weights.push_back(weight.left * eta_);
-      for (auto const& weight : leaf.weights) tree_.base_weights.push_back(weight.right * eta_);
+      for (auto const& weight : leaf.weights) tree_.base_weights.push_back(weight.left);
+      for (auto const& weight : leaf.weights) tree_.base_weights.push_back(weight.right);
     }
     if (!interactions_.empty()) {
       auto path = paths_[id]; path.insert(split.feature); paths_.push_back(path); paths_.push_back(path);
@@ -2043,6 +2047,9 @@ class TreeBuilder {
     command.dispatch("select_vector_splits", {candidates, scales_, data_.cut_counts, data_.categorical, monotone_buffer_,
                                              bounds, totals, scans, data_.cuts, data_.cut_minima, ranks, best, weights, values},
                      p, {div_up(n, 64), 1, 1}, {64, 1, 1});
+    if (!sp_.use_parent_sums && data_.quantized_dense)
+      command.dispatch("vector_dense_root_weights", {hist, scales_, data_.cut_counts, bounds, weights},
+                       p, {div_up(targets_, 32), 1, 1}, {32, 1, 1});
     return weights;
   }
 
@@ -2154,7 +2161,7 @@ Tree replay_gpu_tree(GpuTreeRound const& round, u32& evaluated_levels) {
     node.left = left; node.right = right; node.feature = split.feature;
     node.threshold = split.threshold; node.default_left = split.default_left; node.gain = split.gain;
     node.split_type = split.split_type;
-    tree.base_weights[id] = split.applied_parent_weight;
+    tree.base_weights[id] = split.parent_weight;
     node.cover = split.applied_parent_hessian;
     if (split.split_type) {
       node.threshold = std::numeric_limits<float>::denorm_min();
@@ -2164,7 +2171,7 @@ Tree replay_gpu_tree(GpuTreeRound const& round, u32& evaluated_levels) {
     l.leaf = split.left_weight * round.eta; l.cover = split.left_h;
     r.leaf = split.right_weight * round.eta; r.cover = split.right_h;
     tree.nodes.push_back(l); tree.nodes.push_back(r);
-    tree.base_weights.push_back(l.leaf); tree.base_weights.push_back(r.leaf);
+    tree.base_weights.push_back(split.left_weight); tree.base_weights.push_back(split.right_weight);
     if (round.record_paths) {
       auto path = paths[id]; path.insert(split.feature); paths.push_back(path); paths.push_back(path);
     }

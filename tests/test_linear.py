@@ -50,7 +50,7 @@ def test_linear_coordinate_selectors(reference, updater, selector):
 
 
 @pytest.mark.parametrize("objective", ["reg:squarederror", "binary:logistic", "binary:logitraw", "binary:hinge",
-    "multi:softprob", "multi:softmax", "count:poisson", "reg:squaredlogerror", "reg:gamma", "reg:tweedie",
+    "multi:softprob", "multi:softmax", "count:poisson", "reg:squaredlogerror", "reg:squaredlog1perror", "reg:gamma", "reg:tweedie",
     "reg:pseudohubererror", "reg:absoluteerror", "reg:quantileerror", "reg:expectileerror", "reg:normal",
     "survival:aft", "survival:cox", "rank:pairwise", "rank:ndcg", "rank:map"])
 def test_linear_objectives(reference, objective):
@@ -180,8 +180,9 @@ def test_linear_prediction_errors_and_ranges(reference):
     model = xgb.train({"booster": "gblinear"}, d, 2)
     expected, out = reference(X, y, {"booster": "gblinear"}, rounds=2)
     compare(model, d, expected, out)
-    assert set(json.loads((out / "prediction_errors.json").read_text())) == {"leaf", "interactions", "approximate_interactions"}
-    for options in [dict(pred_leaf=True), dict(pred_interactions=True), dict(pred_interactions=True, approx_contribs=True), dict(iteration_range=(1, 2))]:
+    assert set(json.loads((out / "prediction_errors.json").read_text())) == {"leaf", "approximate_interactions"}
+    np.testing.assert_array_equal(model.predict(d, pred_interactions=True), expected["interactions"])
+    for options in [dict(pred_leaf=True), dict(pred_interactions=True, approx_contribs=True), dict(iteration_range=(1, 2))]:
         with pytest.raises(xgb.core.XGBoostError): model.predict(d, **options)
     np.testing.assert_array_equal(model.predict(d, iteration_range=(0, 100)), model.predict(d))
     with pytest.raises(xgb.core.XGBoostError, match="Inplace"): model.inplace_predict(X)
@@ -190,9 +191,10 @@ def test_linear_prediction_errors_and_ranges(reference):
     with pytest.raises(xgb.core.XGBoostError, match="Dump format"): model.get_dump(dump_format="dot")
     padded = X.copy(); padded[:, -1] = np.nan
     np.testing.assert_array_equal(model.predict(xgb.DMatrix(X[:, :2])), model.predict(xgb.DMatrix(padded)))
-    with pytest.raises(xgb.core.XGBoostError, match="shape"):
-        model.predict(xgb.DMatrix(X[:, :2]), pred_contribs=True)
-    np.testing.assert_array_equal(model.predict(xgb.DMatrix(X[:, :2]), pred_interactions=True), np.zeros((len(X), 3, 3)))
+    partial = xgb.DMatrix(X[:, :2])
+    np.testing.assert_array_equal(model.predict(partial, pred_contribs=True),
+                                  model.predict(xgb.DMatrix(padded), pred_contribs=True))
+    np.testing.assert_array_equal(model.predict(partial, pred_interactions=True), np.zeros((len(X), 4, 4)))
     assert model.predict(xgb.DMatrix(X[:0]), pred_interactions=True).shape == (0, 4, 4)
     with pytest.raises(xgb.core.XGBoostError, match="QuantileDMatrix"):
         xgb.train({"booster": "gblinear"}, xgb.QuantileDMatrix(X, label=y), 1)

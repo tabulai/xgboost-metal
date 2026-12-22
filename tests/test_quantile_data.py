@@ -12,7 +12,6 @@ PREDICTIONS = [
     ("leaf", {"pred_leaf": True}), ("contributions", {"pred_contribs": True}),
     ("approximate", {"pred_contribs": True, "approx_contribs": True}),
     ("interactions", {"pred_interactions": True}),
-    ("approximate_interactions", {"pred_interactions": True, "approx_contribs": True}),
 ]
 
 

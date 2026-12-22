@@ -220,7 +220,7 @@ def test_ranking_empty_and_single_query(reference, objective):
     data = xgb.DMatrix(X, label=[])
     history = {}
     model = xgb.train(dict(objective=objective), data, 2, evals=[(data, "train")], evals_result=history, verbose_eval=False)
-    assert model.predict(data).shape == (0, 0)
+    assert model.predict(data).shape == (0,)
     assert next(iter(history["train"].values())) == [1, 1]
     X = np.arange(66, dtype=np.float32).reshape(33, 2) % 7
     y = (X[:, 0] > 3).astype(np.float32)

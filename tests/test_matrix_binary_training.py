@@ -10,6 +10,8 @@ import xgboost as xgb
 from matrix_binary_training_trace import CASES, run_case
 from test_large_bins import check_model
 
+from reference_identity import reference_path
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -19,7 +21,7 @@ def reference_trace(destination, case=None, source=None):
         command += ['--case', case]
     if source:
         command += ['--input', str(source)]
-    completed = subprocess.run(command, env={**os.environ, 'PYTHONPATH': str(ROOT / 'ref/xgboost/python-package')},
+    completed = subprocess.run(command, env={**os.environ, 'PYTHONPATH': str(reference_path(ROOT) / 'python-package')},
                                capture_output=True, text=True, timeout=90)
     destination.parent.joinpath(destination.name + '.stdout').write_text(completed.stdout)
     destination.parent.joinpath(destination.name + '.stderr').write_text(completed.stderr)

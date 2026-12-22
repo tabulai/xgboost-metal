@@ -143,7 +143,7 @@ std::string Runtime::info() const {
       {"METAL_MAX_BUFFER_LENGTH", [impl_->device maxBufferLength]},
       {"METAL_MAX_THREADGROUP_MEMORY", [impl_->device maxThreadgroupMemoryLength]},
       {"METAL_RECOMMENDED_WORKING_SET", [impl_->device recommendedMaxWorkingSetSize]},
-      {"BACKEND", "metal"}, {"XGBOOST_REFERENCE", "6d2dbe19a099aa046178be8cfc303bfec1a623a6"}};
+      {"BACKEND", "metal"}, {"XGBOOST_REFERENCE", "7b151b52ba9429e66d43a96ad6a9c40c39ed1ed2"}};
     return info.dump();
   }
 }

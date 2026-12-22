@@ -57,6 +57,6 @@ def test_weighted_output_root_gradient_precision(reference, quantile, strategy):
     model = xgb.train(params, data, 1)
     trees = json.loads((files / 'model.json').read_text())['learner']['gradient_booster']['model']['trees']
     value = trees[0]['base_weights'][1] if strategy == 'multi_output_tree' else trees[1]['base_weights'][0]
-    wanted = 793275639 if strategy == 'multi_output_tree' else 793275633
+    wanted = 793275638  # Both strategies sum the first feature's bins in 3.6.
     assert int(np.asarray(value, np.float32).view(np.uint32)) == wanted
     compare(model, xgb.DMatrix(X), data, expected, files)

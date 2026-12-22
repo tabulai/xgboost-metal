@@ -6,6 +6,8 @@ import sys
 import numpy as np
 import pytest
 
+from reference_identity import reference_path
+
 ROOT = Path(__file__).resolve().parents[1]
 
 @pytest.fixture
@@ -43,7 +45,8 @@ def reference(tmp_path):
         np.savez(destination / "data.npz", **data)
         (destination / "params.json").write_text(json.dumps({"params": params, "rounds": rounds, "custom_square": custom_square,
                                                            "feature_types": feature_types, "train_frame": train_frame, "test_frame": test_frame, "post_params": post_params, "evaluation": evaluation, "continue_rounds": continue_rounds, "prediction_requests": prediction_requests, "param_updates": param_updates, "matrix_updates": matrix_updates, "quantile": quantile, "cuts": cuts, "test_matrix": test_matrix, "matrix_data": matrix_data, "prediction_steps": prediction_steps, "category_reference": category_reference, "missing": missing}))
-        env = {**os.environ, "PYTHONPATH": str(ROOT / "ref/xgboost/python-package")}
+        cpu = reference_path(ROOT)
+        env = {**os.environ, "PYTHONPATH": str(cpu / "python-package")}
         cmd = [sys.executable, str(ROOT / "tools/reference_runner.py"),
                "--data", str(destination / "data.npz"), "--config", str(destination / "params.json"),
                "--output", str(destination / "result")]

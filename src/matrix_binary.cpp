@@ -28,7 +28,7 @@ std::vector<char> category_bytes(Json const& categories, std::vector<std::int32_
     out.push_back('{');
     if (column.contains("offsets")) {
       key("offsets"); typed(column.at("offsets"), 'l', 4);
-      key("values"); typed(column.at("values"), 'i', 1);
+      key("utf8_bytes"); typed(column.at("utf8_bytes"), 'U', 1);
     } else {
       auto type = column.at("type").get<unsigned>();
       require(type >= 9 && type <= 16, "Invalid binary category dtype.");

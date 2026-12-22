@@ -22,7 +22,7 @@ namespace metalgb {
 using Json = nlohmann::json;
 inline constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
 Json parse_json(std::string_view value, bool ieee_numbers = false);
-std::string dump_json(Json const& value, bool tree_dump = false, int indent = -1);
+std::string dump_json(Json const& value, int indent = -1);
 float missing_value(Json const& config);
 void require(bool condition, std::string const& message);
 void warning(std::string_view message);
@@ -247,6 +247,7 @@ class Learner {
   [[nodiscard]] bool is_linear() const { return str("booster", "gbtree") == "gblinear"; }
   [[nodiscard]] bool is_tree_update() const { return !is_linear() && str("process_type", "default") == "update"; }
   [[nodiscard]] u32 objective() const;
+  static bool is_ranking(u32 obj) { return obj >= 17 && obj <= 19; }
   [[nodiscard]] Json ranking_config() const;
   [[nodiscard]] std::vector<float> loss_alphas(std::string_view loss) const;
   void initialize(Matrix const& data, bool custom = false);

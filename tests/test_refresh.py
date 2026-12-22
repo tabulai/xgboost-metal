@@ -51,8 +51,7 @@ def compare(model, data, expected, files, *, interpretation=True, inherited_gain
     if interpretation:
         requests.update(contributions={"pred_contribs": True},
                         approximate={"pred_contribs": True, "approx_contribs": True},
-                        interactions={"pred_interactions": True},
-                        approximate_interactions={"pred_interactions": True, "approx_contribs": True})
+                        interactions={"pred_interactions": True})
     for name, options in requests.items():
         if name == "leaf":
             np.testing.assert_array_equal(model.predict(data, **options), expected[name])

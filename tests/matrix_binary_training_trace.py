@@ -92,7 +92,6 @@ def main():
     parser.add_argument('--input', type=Path)
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
-    assert Path(xgb.__file__).resolve().is_relative_to(root / 'ref/xgboost')
     from reference_identity import check_reference
     check_reference(root, xgb)
     assert not args.output.exists()

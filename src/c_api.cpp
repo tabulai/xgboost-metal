@@ -172,19 +172,21 @@ void metalgb::warning(std::string_view message) {
   if (log_callback) log_callback(text.c_str());
   else std::fprintf(stderr, "%s\n", text.c_str());
 }
-void XGBoostVersion(int* major, int* minor, int* patch) { if (major) *major = 3; if (minor) *minor = 5; if (patch) *patch = 0; }
+void XGBoostVersion(int* major, int* minor, int* patch) { if (major) *major = 3; if (minor) *minor = 6; if (patch) *patch = 0; }
 char const* XGBGetLastError() { return last_error.c_str(); }
 int XGBRegisterLogCallback(void (*callback)(char const*)) { log_callback = callback; return 0; }
 int XGBuildInfo(char const** out) { return api([&] { result.text = Runtime::get().info(); *out = result.text.c_str(); }); }
 int XGBSetGlobalConfig(char const* text) {
   return api([&] {
     auto config = parse_json(text);
+    auto updated = global_config;
     for (auto const& [key, value] : config.items()) {
       require(key == "verbosity" || key == "use_rmm" || key == "nthread", "Unknown global parameter: " + key);
       if (key == "use_rmm") require(!value.get<bool>(), "RMM is a CUDA allocator; it is unavailable on Metal.");
       if (key == "verbosity") require(value.get<int>() >= 0 && value.get<int>() <= 3, "verbosity must be in [0, 3].");
-      global_config[key] = value;
+      updated[key] = value;
     }
+    global_config = std::move(updated);
   });
 }
 int XGBGetGlobalConfig(char const** out) { return api([&] { result.text = global_config.dump(); *out = result.text.c_str(); }); }

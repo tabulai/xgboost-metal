@@ -194,6 +194,15 @@ finally:
         os.environ.pop('METALGB_FORCE_PARALLEL_SUMMARY', None)
     else:
         os.environ['METALGB_FORCE_PARALLEL_SUMMARY'] = saved_force_summary_control
+projected = xgb.train({'multi_strategy': 'multi_output_tree', 'multi_projection_ratio': 0.5,
+                       'max_depth': 2, 'max_bin': 32}, linear_data, 2)
+assert projected.predict(linear_data).shape == (len(X), 2)
+projected_tree = json.loads(projected.save_raw(raw_format='json'))['learner']['gradient_booster']['model']['trees'][0]
+assert len(projected_tree['base_weights']) == len(projected_tree['left_children'])
+linked = xgb.train({'objective': 'reg:squaredlog1perror', 'max_depth': 2}, d, 2)
+np.testing.assert_allclose(linked.predict(d), np.expm1(linked.predict(d, output_margin=True)), atol=1e-6)
+
+
 class ReducedSquare(TreeObjective):
     def __call__(self, iteration, prediction, matrix):
         return prediction - matrix.get_label().reshape(prediction.shape), np.ones_like(prediction)
@@ -230,7 +239,7 @@ for updater in ['refresh', 'prune', 'refresh,prune', 'prune,refresh']:
         saved = json.loads(updated.save_raw(raw_format='json'))['learner']['gradient_booster']['model']['trees']
         assert all(int(tree['tree_param']['num_deleted']) > 0 for tree in saved)
         assert updated.get_score() == {}
-    assert updated.predict(xgb.DMatrix(categorical_X[:0])).shape == (0, 0)
+    assert updated.predict(xgb.DMatrix(categorical_X[:0])).shape == (0,)
 dropout = xgb.train({'max_depth': 3, 'rate_drop': 0.35, 'one_drop': True,
                      'sample_type': 'weighted', 'normalize_type': 'forest'}, categorical, 5)
 dropout_weights = json.loads(dropout.save_raw(raw_format='json'))['learner']['gradient_booster']['model']['weight_drop']
@@ -354,7 +363,7 @@ for quantile in [False, True]:
     empty_model = xgb.train({'max_bin': 65536, 'multi_strategy': 'multi_output_tree'}, empty, 2)
     empty_params = json.loads(empty_model.save_config())['learner']['learner_model_param']
     assert empty_params['num_target'] == '2' and json.loads(empty_params['base_score']) == [0, 0]
-    assert empty_model.predict(empty).shape == (0, 0)
+    assert empty_model.predict(empty).shape == (0, 2)
 for objective in ['rank:ndcg', 'rank:map', 'rank:pairwise']:
     relevance = (categorical_y > 0).astype(np.float32) if objective == 'rank:map' else categorical_y - categorical_y.min()
     qid = np.arange(len(categorical_X), dtype=np.uint32) // 16
@@ -488,7 +497,9 @@ else:
     raise AssertionError('QuantileDMatrix accepted slicing')
 type_X = np.tile(np.arange(8, dtype=np.float32), 40).reshape(-1, 1)
 type_data = xgb.QuantileDMatrix(type_X, label=type_X[:, 0] % 3, max_bin=4, feature_types=['q'])
-type_model = xgb.Booster({'max_bin': 4, 'max_depth': 2, 'base_score': 0}, [type_data])
+# Force partition search for this inherited-statistics test. In 3.6 the
+# default one-hot search takes a different split.
+type_model = xgb.Booster({'max_bin': 4, 'max_depth': 2, 'base_score': 0, 'max_cat_to_onehot': 4}, [type_data])
 for iteration in range(3):
     if iteration == 2:
         type_data.feature_types = ['c']
@@ -518,7 +529,7 @@ print(json.dumps({'library': str(library), 'device': xgb.build_info()['METAL_DEV
                              'scalar and vector candidate tiles, exact models and unchanged command-buffer counts',
                              'linear booster, all five selectors and multiple outputs',
                              'vector leaves, shared row samples, contributions and continuation',
-                             'reduced split gradients and full-width leaf values',
+                             'projected and custom split gradients with full-width leaf values', 'squared log1p regression',
                              'refresh and prune, partial updates and deleted categorical nodes',
                              'empty prediction shapes',
                              'categorical trees', 'unsigned UBJSON names, stored category codes and explicit-reference refresh',
