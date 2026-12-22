@@ -7,8 +7,9 @@ imply compatibility with every upstream feature.
 
 ## Changes for 3.6
 
-The xgboost-metal 0.1.3 wheel targets the XGBoost 3.6.0-dev snapshot above.
-Version 0.1.2 used the 3.5.0-dev baseline.
+xgboost-metal 0.1.3 and 0.1.4 target the same XGBoost 3.6.0-dev snapshot.
+Version 0.1.4 speeds up histogram split scoring while preserving the 3.6
+rounding rules. Version 0.1.2 used the 3.5.0-dev baseline.
 
 - `reg:squaredlog1perror` fits in log1p space and returns predictions on the
   original scale. The older `reg:squaredlogerror` remains available.
