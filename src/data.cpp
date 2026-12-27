@@ -1,8 +1,10 @@
 #include "metalgb/engine.hpp"
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <charconv>
 #include <cstring>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
 #include <type_traits>
@@ -16,40 +18,47 @@ std::size_t checked_product(std::size_t a, std::size_t b) {
   return a * b;
 }
 Json parse_json(std::string_view text, bool ieee_numbers) {
+  // Ordinary JSON (including most saved models) can be parsed in place.
+  // Reserve the token-position callback for bare IEEE values and strings
+  // that could be confused with them.
+  if (text.empty()) return Json::object();
+  if (text.find("NaN") == std::string_view::npos && text.find("Infinity") == std::string_view::npos)
+    return Json::parse(text);
   // Python's json encoder emits these IEEE values for missing-data options.
   std::string clean;
-  clean.reserve(text.size());
-  std::vector<int> string_kinds;
-  bool quoted = false, escaped = false;
+  std::vector<std::uint8_t> string_kinds;
+  std::size_t start = 0;
   for (std::size_t i = 0; i < text.size(); ++i) {
     char c = text[i];
-    if (!quoted) {
-      if (text.substr(i, 3) == "NaN") {
-        clean += ieee_numbers ? "\"NaN\"" : "null";
-        if (ieee_numbers) string_kinds.push_back(1);
-        i += 2; continue;
+    if (c == '"') {
+      if (ieee_numbers) string_kinds.push_back(0);
+      while (++i < text.size()) {
+        if (text[i] == '"') break;
+        if (text[i] == '\\') ++i;
       }
-      if (text.substr(i, 9) == "-Infinity") {
-        clean += "\"-Infinity\"";
-        if (ieee_numbers) string_kinds.push_back(2);
-        i += 8; continue;
-      }
-      if (text.substr(i, 8) == "Infinity") {
-        clean += "\"Infinity\"";
-        if (ieee_numbers) string_kinds.push_back(3);
-        i += 7; continue;
-      }
-      if (ieee_numbers && c == '"') string_kinds.push_back(0);
+      continue;
     }
-    clean += c;
-    if (c == '"' && !escaped) quoted = !quoted;
-    escaped = c == '\\' && !escaped;
+    std::uint8_t kind;
+    if (c == 'N' && text.substr(i, 3) == "NaN") kind = 1;
+    else if (c == '-' && text.substr(i, 9) == "-Infinity") kind = 2;
+    else if (c == 'I' && text.substr(i, 8) == "Infinity") kind = 3;
+    else continue;
+    // Only copy text when an unquoted token actually needs replacing.
+    if (!start) clean.reserve(text.size());
+    clean.append(text.substr(start, i - start));
+    if (ieee_numbers) string_kinds.push_back(kind);
+    if (kind == 1) clean += ieee_numbers ? "\"NaN\"" : "null";
+    else clean += kind == 2 ? "\"-Infinity\"" : "\"Infinity\"";
+    i += kind == 1 ? 2 : kind == 2 ? 8 : 7;
+    start = i + 1;
   }
-  if (!ieee_numbers) return Json::parse(clean.empty() ? "{}" : clean);
+  if (!start) return Json::parse(text);
+  clean.append(text.substr(start));
+  if (!ieee_numbers) return Json::parse(clean);
   // Token positions distinguish bare IEEE numbers from ordinary string
   // attributes, including strings whose contents are themselves Infinity.
   std::size_t string_index = 0;
-  return Json::parse(clean.empty() ? "{}" : clean, [&](int, Json::parse_event_t event, Json& value) {
+  return Json::parse(clean, [&](int, Json::parse_event_t event, Json& value) {
     if (event == Json::parse_event_t::key || (event == Json::parse_event_t::value && value.is_string())) {
       auto kind = string_kinds.at(string_index++);
       if (kind == 1) value = std::numeric_limits<double>::quiet_NaN();
@@ -71,6 +80,12 @@ void write_json_ieee(Json const& value, std::string& output, int indent, std::si
     if (indent >= 0) { output += '\n'; output.append(level * static_cast<std::size_t>(indent), ' '); }
   };
   if (value.is_structured()) {
+    // A missing-only split can have an infinite threshold. Keep the
+    // ordinary serializer for the other trees and their numeric arrays.
+    if (indent < 0 && !has_nonfinite_json(value)) {
+      output += value.dump();
+      return;
+    }
     bool object = value.is_object(), first = true;
     output += object ? '{' : '[';
     for (auto item = value.cbegin(); item != value.cend(); ++item) {
@@ -158,10 +173,13 @@ std::string ingest_dtype_typestr(u32 code) {
     default: throw std::invalid_argument("Unsupported metadata buffer dtype code.");
   }
 }
-void encode_ingest_spec(Command& cmd, IngestColumnSpec const& spec, u32 dst_col_offset, u32 dst_cols,
-                        float missing, Buffer const& dst, Buffer const& invalid,
-                        std::vector<Buffer>& keepalive, bool* any_zero_copied) {
-  if (!spec.rows || !spec.cols) return;
+struct IngestSource {
+  Buffer data, mask;
+  IngestParams params;
+};
+
+IngestSource bind_ingest(IngestColumnSpec const& spec, u32 dst_col_offset, u32 dst_cols,
+                          float missing, bool* any_zero_copied, std::span<Buffer const> recent) {
   require(spec.data_ptr != 0, "Null data pointer for a nonempty array.");
   IngestParams p{};
   p.rows = spec.rows;
@@ -178,6 +196,22 @@ void encode_ingest_spec(Command& cmd, IngestColumnSpec const& spec, u32 dst_col_
 
   Buffer src_buf;
   bool zc = false;
+  auto view = [&](std::uintptr_t addr, std::size_t bytes, std::size_t& offset) {
+    // Mixed frames often retain many strided columns from one allocation.
+    // Reuse a page-rounded mapping only if it covers the full span. Bound
+    // the search even for frames with thousands of independent arrays.
+    if (any_zero_copied && *any_zero_copied) {
+      for (auto const& buf : recent.last(std::min<std::size_t>(8, recent.size()))) {
+        auto base = reinterpret_cast<std::uintptr_t>(buf.data());
+        if (addr >= base && bytes <= buf.size() && addr - base <= buf.size() - bytes) {
+          offset = addr - base;
+          return buf;
+        }
+      }
+    }
+    return Buffer::view_subrange_readonly(reinterpret_cast<void const*>(addr), bytes,
+                                          offset, &zc, spec.prefer_zero_copy);
+  };
   if (spec.dtype_code == kIngestBoolBits) {
     i64 first_bit = spec.data_bit_offset;
     i64 last_bit = first_bit + static_cast<i64>(spec.rows) - 1;
@@ -185,7 +219,7 @@ void encode_ingest_spec(Command& cmd, IngestColumnSpec const& spec, u32 dst_col_
     auto low_addr = spec.data_ptr + static_cast<std::size_t>(first_bit / 8);
     auto span_bytes = static_cast<std::size_t>((last_bit / 8) - (first_bit / 8) + 1);
     std::size_t sub_off = 0;
-    src_buf = Buffer::view_subrange_readonly(reinterpret_cast<void const*>(low_addr), span_bytes, sub_off, &zc, spec.prefer_zero_copy);
+    src_buf = view(low_addr, span_bytes, sub_off);
     p.data_offset = static_cast<i64>(sub_off) * 8 + (first_bit % 8);
   } else {
     auto elem_width = ingest_dtype_width(spec.dtype_code);
@@ -196,45 +230,10 @@ void encode_ingest_spec(Command& cmd, IngestColumnSpec const& spec, u32 dst_col_
     auto low_addr = static_cast<std::uintptr_t>(static_cast<std::intptr_t>(spec.data_ptr) + min_rel);
     auto span_bytes = static_cast<std::size_t>(max_rel - min_rel);
     std::size_t sub_off = 0;
-    src_buf = Buffer::view_subrange_readonly(reinterpret_cast<void const*>(low_addr), span_bytes, sub_off, &zc, spec.prefer_zero_copy);
+    src_buf = view(low_addr, span_bytes, sub_off);
     p.data_offset = static_cast<i64>(sub_off) - min_rel;
   }
   if (any_zero_copied && zc) *any_zero_copied = true;
-
-  auto total = checked_product(spec.rows, spec.cols);
-  if (spec.mask_mode == kIngestMaskNone && dst_col_offset == 0 && dst_cols == spec.cols && p.data_offset >= 0) {
-    bool is_c_contig_4 = (spec.rows == 1 ? (spec.cols == 1 || spec.stride_c == 4)
-                                         : ((spec.cols == 1 || spec.stride_c == 4) &&
-                                            spec.stride_r == static_cast<i64>(spec.cols) * 4));
-    if (spec.dtype_code == kIngestF32 && is_c_contig_4 && (p.data_offset & 3) == 0) {
-      auto vec_blocks = div_up(div_up(total, 4), 256);
-      p.block_stride = static_cast<u32>(std::min<std::size_t>(vec_blocks, 65535));
-      cmd.dispatch("ingest_contiguous_f32", {src_buf, dst, invalid}, p,
-                   {p.block_stride, div_up(vec_blocks, p.block_stride), 1});
-      keepalive.push_back(std::move(src_buf));
-      return;
-    }
-    bool is_c_contig_8 = (spec.rows == 1 ? (spec.cols == 1 || spec.stride_c == 8)
-                                         : ((spec.cols == 1 || spec.stride_c == 8) &&
-                                            spec.stride_r == static_cast<i64>(spec.cols) * 8));
-    if (spec.dtype_code == kIngestF64 && is_c_contig_8 && (p.data_offset & 7) == 0) {
-      auto vec_blocks = div_up(div_up(total, 2), 256);
-      p.block_stride = static_cast<u32>(std::min<std::size_t>(vec_blocks, 65535));
-      cmd.dispatch("ingest_contiguous_f64", {src_buf, dst, invalid}, p,
-                   {p.block_stride, div_up(vec_blocks, p.block_stride), 1});
-      keepalive.push_back(std::move(src_buf));
-      return;
-    }
-    if (spec.dtype_code == kIngestF32 && spec.rows > 1 && spec.cols > 1 &&
-        spec.stride_r == 4 && spec.stride_c == static_cast<i64>(spec.rows) * 4 && (p.data_offset & 3) == 0) {
-      auto tile_blocks = checked_product(div_up(spec.rows, 32), div_up(spec.cols, 32));
-      p.block_stride = static_cast<u32>(std::min<std::size_t>(tile_blocks, 65535));
-      cmd.dispatch("ingest_transpose_f32", {src_buf, dst, invalid}, p,
-                   {p.block_stride, div_up(tile_blocks, p.block_stride), 1}, {32, 8, 1});
-      keepalive.push_back(std::move(src_buf));
-      return;
-    }
-  }
 
   Buffer mask_buf = src_buf;
   if (spec.mask_mode != kIngestMaskNone) {
@@ -254,11 +253,44 @@ void encode_ingest_spec(Command& cmd, IngestColumnSpec const& spec, u32 dst_col_
       mask_buf = Buffer::view_subrange_readonly(reinterpret_cast<void const*>(m_low), spec.rows, m_off);
       p.mask_bit_offset = static_cast<i64>(m_off);
     }
-    keepalive.push_back(mask_buf);
   }
+  return {std::move(src_buf), std::move(mask_buf), p};
+}
+
+void encode_ingest_spec(Command& cmd, IngestColumnSpec const& spec, u32 dst_col_offset, u32 dst_cols,
+                        float missing, Buffer const& dst, Buffer const& invalid,
+                        std::vector<Buffer>& keepalive, bool* any_zero_copied) {
+  if (!spec.rows || !spec.cols) return;
+  auto [src_buf, mask_buf, p] = bind_ingest(spec, dst_col_offset, dst_cols, missing, any_zero_copied, keepalive);
+  keepalive.push_back(src_buf);
+  auto total = checked_product(spec.rows, spec.cols);
+  if (spec.mask_mode == kIngestMaskNone && dst_col_offset == 0 && dst_cols == spec.cols && p.data_offset >= 0) {
+    auto width = static_cast<i64>(ingest_dtype_width(spec.dtype_code));
+    bool contiguous = (spec.cols == 1 || spec.stride_c == width) &&
+                      (spec.rows == 1 || spec.stride_r == spec.cols * width);
+    if (width && contiguous && p.data_offset % width == 0) {
+      p.stride_c = width;  // A singleton column may have an arbitrary stride.
+      bool wide = spec.dtype_code == kIngestF64;
+      auto vec_blocks = div_up(div_up(total, wide ? 2 : 4), 256);
+      p.block_stride = static_cast<u32>(std::min<std::size_t>(vec_blocks, 65535));
+      cmd.dispatch(wide ? "ingest_contiguous_f64" : "ingest_contiguous", {src_buf, dst, invalid}, p,
+                   {p.block_stride, div_up(vec_blocks, p.block_stride), 1});
+      return;
+    }
+    if ((spec.dtype_code == kIngestF32 || spec.dtype_code == kIngestF64) && spec.rows > 1 && spec.cols > 1 &&
+        spec.stride_r == width && spec.stride_c == spec.rows * width && p.data_offset % width == 0) {
+      auto tile_blocks = checked_product(div_up(spec.rows, 32), div_up(spec.cols, 32));
+      p.block_stride = static_cast<u32>(std::min<std::size_t>(tile_blocks, 65535));
+      cmd.dispatch(width == 8 ? "ingest_transpose_f64" : "ingest_transpose_f32", {src_buf, dst, invalid}, p,
+                   {p.block_stride, div_up(tile_blocks, p.block_stride), 1}, {32, 8, 1});
+      return;
+    }
+  }
+
+  if (spec.mask_mode != kIngestMaskNone) keepalive.push_back(mask_buf);
+  auto blocks = div_up(div_up(total, 4), 256);
   cmd.dispatch("ingest_strided_typed", {src_buf, mask_buf, dst, invalid}, p,
                {p.block_stride, div_up(blocks, p.block_stride), 1});
-  keepalive.push_back(std::move(src_buf));
 }
 }
 Array::Array(IngestColumnSpec const& spec) {
@@ -411,7 +443,9 @@ Json array_interface(void const* pointer, std::vector<std::size_t> shape, std::s
   return {{"data", {reinterpret_cast<std::uintptr_t>(pointer), true}}, {"shape", shape},
           {"strides", nullptr}, {"typestr", type}, {"version", 3}};
 }
-Matrix::Matrix() : data(0), labels(0), weights(0), margins(0) {}
+// Empty metadata arguments only need a valid binding. Each populated field
+// gets independent storage before any values are written.
+Matrix::Matrix() : data(0), labels(data), weights(data), sketch_weights(data), margins(data) {}
 Matrix::Matrix(u32 nr, u32 nc, std::vector<float> values, float missing)
     : Matrix(nr, nc, Buffer(values.data(), values.size() * sizeof(float)), missing) {}
 Matrix::Matrix(u32 nr, u32 nc, Buffer values, float missing, bool column_major) : rows(nr), cols(nc), data(std::move(values)) {
@@ -434,61 +468,146 @@ Matrix::Matrix(u32 nr, u32 nc, Buffer values, float missing, bool column_major) 
   }
   refresh_metadata();
 }
-std::shared_ptr<Matrix> Matrix::from_ingest_2d(IngestColumnSpec const& spec, float missing) {
+double DenseIngest::wait() {
+  auto seconds = command.wait();
+  require(!invalid.as<u32>()[0], "Input data contains infinity or a value too large for float32.");
+  return seconds;
+}
+
+// For a small contiguous float matrix, copying directly between shared
+// buffers can finish before a separate GPU validation command returns.
+// Keep all input paths independent of later changes to the source.
+static Buffer copy_small_f32(IngestColumnSpec const& spec, std::size_t count, float missing,
+                             bool& zero_copied) {
+  require(spec.data_ptr, "Null data pointer for a nonempty array.");
+  std::size_t offset = 0;
+  auto bytes = count * sizeof(float);
+  auto src = Buffer::view_subrange_readonly(reinterpret_cast<void const*>(spec.data_ptr),
+                                            bytes, offset, &zero_copied, spec.prefer_zero_copy);
+  // A staged buffer already holds a private copy of exactly these bytes.
+  auto dst = zero_copied ? Buffer::for_overwrite(bytes) : src;
+  auto in = src.as<std::byte>() + offset;
+  auto out = dst.as<u32>();
+  u32 min_difference = UINT32_MAX;
+  auto validate = [&](auto normalize) {
+    for (std::size_t i = 0; i < count; ++i) {
+      // The NumPy buffer may begin at an unaligned byte offset.
+      u32 bits;
+      std::memcpy(&bits, in + i * sizeof(bits), sizeof(bits));
+      bits = normalize(bits);
+      // Discard the sign. Only infinities match, so a zero in the
+      // vector minimum flags either sign without a per-lane branch.
+      min_difference = std::min(min_difference, (bits << 1) ^ 0xff000000u);
+      out[i] = bits;
+    }
+  };
+  auto absent = std::bit_cast<u32>(missing);
+  constexpr auto nan = std::bit_cast<u32>(kNaN);
+  if (std::isnan(missing)) validate([](u32 bits) { return bits; });
+  else if (!(absent & 0x7fffffffu)) validate([](u32 bits) { return (bits & 0x7fffffffu) ? bits : nan; });
+  else validate([=](u32 bits) { return bits == absent ? nan : bits; });
+  require(min_difference != 0, "Input data contains infinity or a value too large for float32.");
+  return dst;
+}
+std::shared_ptr<Matrix> Matrix::from_ingest_2d(IngestColumnSpec const& spec, float missing,
+                                               DenseIngest* pending) {
   auto result = std::make_shared<Matrix>();
   result->rows = spec.rows;
   result->cols = spec.cols;
   auto total = checked_product(spec.rows, spec.cols);
-  result->data = Buffer(checked_product(total, sizeof(float)));
-  if (total) {
-    Buffer invalid(sizeof(u32));
-    invalid.zero();
-    std::vector<Buffer> keepalive;
-    Command ingest("ingest strided typed", true);
-    bool zc = false;
-    encode_ingest_spec(ingest, spec, 0, spec.cols, missing, result->data, invalid, keepalive, &zc);
-    ingest.wait();
-    require(!invalid.as<u32>()[0], "Input data contains infinity or a value too large for float32.");
-    result->was_zero_copied = zc;
+  // Explicit sentinels require a comparison and replacement per value.
+  // The GPU overtakes the host copy earlier in that case. A pending
+  // in-place prediction can already share the conversion's submission.
+  auto copy_limit = (std::isnan(missing) ? 18u : 8u) << 20;
+  if (!pending && total && total <= copy_limit / sizeof(float) && spec.dtype_code == kIngestF32 &&
+      spec.mask_mode == kIngestMaskNone && (spec.cols == 1 || spec.stride_c == sizeof(float)) &&
+      (spec.rows == 1 || spec.stride_r == static_cast<i64>(spec.cols * sizeof(float)))) {
+    result->data = copy_small_f32(spec, total, missing, result->was_zero_copied);
+    result->refresh_metadata();
+    return result;
   }
-  result->refresh_metadata();
+  result->data = Buffer::for_overwrite(checked_product(total, sizeof(float)));
+  if (total) {
+    std::optional<DenseIngest> owned;
+    auto& ingest = pending ? *pending : owned.emplace();
+    encode_ingest_spec(ingest.command, spec, 0, spec.cols, missing, result->data, ingest.invalid,
+                       ingest.keepalive, &result->was_zero_copied);
+    if (!pending) ingest.wait();
+  }
+  // A pending input is transient and only used for in-place prediction.
+  result->refresh_metadata(pending ? "base_margin" : "");
   return result;
 }
 std::shared_ptr<Matrix> Matrix::from_ingest_columns(std::span<IngestColumnSpec const> columns,
-                                                    u32 rows, float missing) {
+                                                    u32 rows, float missing, DenseIngest* pending) {
   require(!columns.empty(), "Expected at least one feature column.");
   require(columns.size() <= UINT32_MAX, "Columnar input exceeds dimension limits.");
   auto nc = static_cast<u32>(columns.size());
+  auto const& first = columns.front();
+  // Interleaved, unmasked columns can describe the same row-major array.
+  // Bind that span once instead of mapping it once per feature.
+  auto width = static_cast<i64>(ingest_dtype_width(first.dtype_code));
+  bool interleaved = width && first.data_ptr && first.stride_r == static_cast<i64>(nc) * width;
+  for (u32 c = 0; c < nc; ++c) {
+    auto const& col = columns[c];
+    require(col.rows == rows && col.cols == 1, "All feature columns must have the same length.");
+    interleaved = interleaved && col.dtype_code == first.dtype_code && col.mask_mode == kIngestMaskNone &&
+                  col.stride_r == first.stride_r && col.prefer_zero_copy == first.prefer_zero_copy &&
+                  col.data_ptr == first.data_ptr + std::size_t(c) * width;
+  }
+  if (interleaved || nc == 1) {
+    auto spec = first;
+    spec.cols = nc;
+    spec.stride_c = width;
+    return from_ingest_2d(spec, missing, pending);
+  }
+
   auto result = std::make_shared<Matrix>();
   result->rows = rows;
   result->cols = nc;
   auto total = checked_product(rows, nc);
-  result->data = Buffer(checked_product(total, sizeof(float)));
+  result->data = Buffer::for_overwrite(checked_product(total, sizeof(float)));
   if (total) {
-    Buffer invalid(sizeof(u32));
-    invalid.zero();
-    std::vector<Buffer> keepalive;
-    keepalive.reserve(nc * 2);
-    Command ingest("ingest columnar fused", true);
-    bool zc = false;
-    for (u32 c = 0; c < nc; ++c) {
-      require(columns[c].rows == rows && columns[c].cols == 1, "All feature columns must have the same length.");
-      encode_ingest_spec(ingest, columns[c], c, nc, missing, result->data, invalid, keepalive, &zc);
+    std::optional<DenseIngest> owned;
+    auto& ingest = pending ? *pending : owned.emplace();
+    ingest.keepalive.reserve(2 * columns.size());
+    // Pack four neighboring features per output store, independently
+    // decoding each column's dtype, offset, stride and validity mask.
+    u32 c = 0;
+    for (; nc - c >= 4; c += 4) {
+      std::array<IngestParams, 4> params;
+      std::array<Buffer, 4> values, masks;
+      for (u32 j = 0; j < 4; ++j) {
+        auto src = bind_ingest(columns[c + j], c + j, nc, missing, &result->was_zero_copied,
+                               ingest.keepalive);
+        params[j] = src.params;
+        values[j] = std::move(src.data);
+        masks[j] = std::move(src.mask);
+        ingest.keepalive.push_back(values[j]);
+        if (params[j].mask_mode != kIngestMaskNone) ingest.keepalive.push_back(masks[j]);
+      }
+      ingest.command.dispatch("ingest_columns4",
+                              {values[0], values[1], values[2], values[3],
+                               masks[0], masks[1], masks[2], masks[3], result->data, ingest.invalid},
+                              params, {div_up(rows, 256), 1, 1});
     }
-    ingest.wait();
-    require(!invalid.as<u32>()[0], "Input data contains infinity or a value too large for float32.");
-    result->was_zero_copied = zc;
+    for (; c < nc; ++c) {
+      encode_ingest_spec(ingest.command, columns[c], c, nc, missing, result->data, ingest.invalid,
+                         ingest.keepalive, &result->was_zero_copied);
+    }
+    if (!pending) ingest.wait();
   }
-  result->refresh_metadata();
+  // A pending input is transient and only used for in-place prediction.
+  result->refresh_metadata(pending ? "base_margin" : "");
   return result;
 }
-std::shared_ptr<Matrix> Matrix::dense(Json const& description, float missing) {
+std::shared_ptr<Matrix> Matrix::dense(Json const& description, float missing, DenseIngest* pending) {
   Array a(description);
   require(a.shape.size() == 2, "Feature data must be two dimensional.");
   require(a.shape[0] <= UINT32_MAX && a.shape[1] <= UINT32_MAX, "Matrix dimension exceeds the 32-bit row or feature index range.");
-  return from_ingest_2d(a.to_ingest_spec(), missing);
+  return from_ingest_2d(a.to_ingest_spec(), missing, pending);
 }
-std::shared_ptr<Matrix> Matrix::columnar(Json const& description, float missing) {
+std::shared_ptr<Matrix> Matrix::columnar(Json const& description, float missing, DenseIngest* pending) {
   Json const& columns = description.is_array() ? description : description.at("columns");
   require(columns.is_array() && !columns.empty(), "Expected at least one feature column.");
   auto const& first = columns[0].is_array() ? columns[0][1] : columns[0];
@@ -515,38 +634,26 @@ std::shared_ptr<Matrix> Matrix::columnar(Json const& description, float missing)
         ref_cat_ptr = &reference;
     }
   }
-  if (!ref_cat_ptr) {
-    std::vector<IngestColumnSpec> specs;
-    specs.reserve(nc);
-    for (u32 c = 0; c < nc; ++c) {
-      auto spec = arrays[c].to_ingest_spec();
-      spec.cols = 1;
-      specs.push_back(spec);
-    }
-    auto matrix = from_ingest_columns(specs, static_cast<u32>(nr), missing);
-    matrix->categories = std::move(categories);
-    for (auto const& column : matrix->categories) matrix->feature_types.push_back(column.is_null() ? "q" : "c");
-    return matrix;
+  std::vector<IngestColumnSpec> specs;
+  specs.reserve(nc);
+  for (auto const& array : arrays) {
+    auto spec = array.to_ingest_spec();
+    spec.cols = 1;
+    specs.push_back(spec);
   }
-  auto row_stride = checked_product(nc, arrays[0].width);
-  bool row_major = true;
-  for (u32 c = 0; c < nc; ++c) {
-    auto const& a = arrays[c];
-    row_major &= a.type == arrays[0].type && a.mask.is_null() &&
-                 a.strides[0] == static_cast<std::ptrdiff_t>(row_stride) &&
-                 a.pointer == arrays[0].pointer + c * arrays[0].width;
+  // With an explicit reference, codes must be translated before we
+  // compare to the missing sentinel. Stage raw values, including any
+  // infinities, then validate the translated output in the same command.
+  std::optional<DenseIngest> staging;
+  if (ref_cat_ptr) staging.emplace();
+  auto matrix = from_ingest_columns(specs, static_cast<u32>(nr), staging ? kNaN : missing,
+                                    staging ? &*staging : pending);
+  if (staging) {
+    matrix->data = recode_category_input(matrix->data, matrix->rows, nc, categories,
+                                         *ref_cat_ptr, missing, staging->command);
+    matrix->refresh_metadata();
+    categories = *ref_cat_ptr;
   }
-  Buffer values(checked_product(checked_product(nr, nc), sizeof(float)));
-  if (row_major) {
-    auto a = arrays[0];
-    a.shape = {nr, nc};
-    a.strides = {static_cast<std::ptrdiff_t>(row_stride), static_cast<std::ptrdiff_t>(a.width)};
-    a.copy_floats({values.as<float>(), checked_product(nr, nc)});
-  } else for (u32 c = 0; c < nc; ++c) arrays[c].copy_floats({values.as<float>() + c * nr, nr});
-  // The reference adapter recodes before filtering missing values.
-  values = recode_category_input(values, nr, nc, categories, *ref_cat_ptr, !row_major);
-  categories = *ref_cat_ptr;
-  auto matrix = std::make_shared<Matrix>(nr, nc, std::move(values), missing, false);
   matrix->categories = std::move(categories);
   for (auto const& column : matrix->categories) matrix->feature_types.push_back(column.is_null() ? "q" : "c");
   return matrix;
@@ -570,72 +677,118 @@ void prefix_sum_u32(Command& command, Buffer const& counts, Buffer const& offset
 }
 
 namespace {
-bool extract_u32_array(Array const& arr, Buffer& out, u32 upper_exclusive, bool check_endpoints, u32 expected_last) {
+// Temporary input to a synchronous conversion can be borrowed.
+// Compressed buffers that may be sorted in place or retained as
+// matrix storage always need private copies.
+bool borrow_sparse_input(Array const& a, Buffer& dst) {
+  if (a.width != 4 || a.pointer % 4 || a.size() < 16384) return false;
+  auto const bytes = checked_product(a.size(), a.width);
+  std::size_t offset;
+  auto input = Buffer::view_subrange_readonly(reinterpret_cast<void const*>(a.pointer), bytes, offset);
+  dst = input.subrange(offset, bytes);
+  return true;
+}
+
+bool extract_u32_array(Array const& arr, Buffer& out, u32 upper_exclusive,
+                       bool temporary, std::optional<u32> last = {}) {
   if (arr.shape.size() != 1 || !arr.mask.is_null() || arr.strides.empty() ||
       arr.strides[0] != static_cast<std::ptrdiff_t>(arr.width))
     return false;
   auto n = arr.size();
   auto const* base = reinterpret_cast<std::byte const*>(arr.pointer);
-  if (arr.type == "<i4" || arr.type == "<u4") {
-    if (check_endpoints && n > 0) {
-      if (arr.type == "<i4") {
-        auto const* ptr = reinterpret_cast<std::int32_t const*>(base);
-        if (ptr[0] != 0 || ptr[n - 1] != static_cast<std::int32_t>(expected_last)) return false;
-      } else {
-        auto const* ptr = reinterpret_cast<u32 const*>(base);
-        if (ptr[0] != 0u || ptr[n - 1] != expected_last) return false;
-      }
-    }
-    out = Buffer(base, n * sizeof(u32));
-    return true;
-  }
-  if (arr.type == "<i8" || arr.type == "<u8") {
-    out = Buffer(n * sizeof(u32));
+  if (arr.type != "<i4" && arr.type != "<u4" && arr.type != "<i8" && arr.type != "<u8")
+    return false;
+  auto read = [&](std::size_t i) {
+    u64 value = 0;
+    std::memcpy(&value, base + i * arr.width, arr.width);
+    return value;
+  };
+  if (last && n && (read(0) || read(n - 1) != *last)) return false;
+  if (temporary && borrow_sparse_input(arr, out)) return true;
+  out = Buffer::for_overwrite(n * sizeof(u32));
+  if (arr.width == 4) {
+    if (n) std::memcpy(out.data(), base, out.size());
+  } else {
     auto* dst = out.as<u32>();
-    if (arr.type == "<i8") {
-      auto const* src = reinterpret_cast<std::int64_t const*>(base);
-      if (check_endpoints && n > 0 && (src[0] != 0 || src[n - 1] != static_cast<std::int64_t>(expected_last)))
-        return false;
-      for (std::size_t i = 0; i < n; ++i) {
-        std::int64_t v = src[i];
-        dst[i] = (v < 0 || v >= static_cast<std::int64_t>(upper_exclusive)) ? 0xffffffffu : static_cast<u32>(v);
-      }
-    } else {
-      auto const* src = reinterpret_cast<std::uint64_t const*>(base);
-      if (check_endpoints && n > 0 && (src[0] != 0u || src[n - 1] != expected_last)) return false;
-      for (std::size_t i = 0; i < n; ++i) {
-        std::uint64_t v = src[i];
-        dst[i] = v >= upper_exclusive ? 0xffffffffu : static_cast<u32>(v);
-      }
+    for (std::size_t i = 0; i < n; ++i) {
+      // Negative signed values exceed the bound when read as unsigned.
+      u64 v;
+      std::memcpy(&v, base + i * sizeof(v), sizeof(v));
+      dst[i] = v >= upper_exclusive ? 0xffffffffu : static_cast<u32>(v);
     }
-    return true;
   }
-  return false;
+  return true;
 }
 
-bool extract_f32_array(Array const& arr, Buffer& out) {
+bool extract_f32_array(Array const& arr, Buffer& out, bool temporary) {
   if (arr.shape.size() != 1 || !arr.mask.is_null()) return false;
   auto n = arr.size();
-  if (arr.type == "<f4" && !arr.strides.empty() && arr.strides[0] == sizeof(float)) {
-    out = Buffer(reinterpret_cast<void const*>(arr.pointer), n * sizeof(float));
-    return true;
+  if ((arr.type != "<f4" && arr.type != "<f8") || arr.strides.empty() ||
+      arr.strides[0] != static_cast<std::ptrdiff_t>(arr.width))
+    return false;
+  if (!temporary || !borrow_sparse_input(arr, out)) {
+    out = Buffer::for_overwrite(n * sizeof(float));
+    arr.copy_floats({out.as<float>(), n});
   }
-  if (arr.type == "<f8" && !arr.strides.empty() && arr.strides[0] == sizeof(double)) {
-    out = Buffer(n * sizeof(float));
-    auto const* src = reinterpret_cast<double const*>(arr.pointer);
-    auto* dst = out.as<float>();
-    for (std::size_t i = 0; i < n; ++i) dst[i] = static_cast<float>(src[i]);
-    return true;
+  return true;
+}
+
+// One SIMD group counts or compacts long rows (long columns for CSC).
+// Keep a single thread per row for short lists.
+std::size_t sparse_row_groups(SparseParams& p) {
+  if (p.rows && p.nnz / p.rows >= 64) p.flags |= kSparseParallelRows;
+  return div_up(p.rows, p.flags & kSparseParallelRows ? 8 : 256);
+}
+
+// The density heuristic may select dense storage for sparse input.
+// Unique coordinates can scatter straight to that storage. Dense rows
+// then reproduce the sorted CSR export, including stored zeros. Leave
+// duplicates, invalid input and unsupported types to the general path.
+std::shared_ptr<Matrix> dense_from_sparse(Array const& rows_or_ptr, Array const& indices,
+                                         Array const& values, u32 rows, u32 cols,
+                                         u32 layout, float missing) {
+  auto total = std::uint64_t(rows) * cols;
+  if (!total || total > UINT32_MAX || values.size() < 8192 || values.size() > 0x7fffffffu)
+    return {};
+  auto major = layout == kSparseTranspose ? cols : rows;
+  auto minor = layout == kSparseTranspose ? rows : cols;
+  auto nnz = static_cast<u32>(values.size());
+  bool coo = layout == kSparseCoordinate;
+  Buffer ptr, idx, val;
+  if (!extract_u32_array(rows_or_ptr, ptr, coo ? rows : nnz + 1u, true,
+                         coo ? std::nullopt : std::optional<u32>{nnz}) ||
+      !extract_u32_array(indices, idx, minor, true) ||
+      !extract_f32_array(values, val, true))
+    return {};
+
+  auto dense = Buffer::for_overwrite(total * sizeof(float));
+  Buffer invalid(sizeof(u32));
+  invalid.zero();
+  SparseParams sp{major, minor, nnz, 0, missing, layout, 0, 1};
+  auto groups = div_up(coo ? nnz : major, 256);
+  if (!coo && nnz / major >= 64) {
+    sp.flags |= kSparseParallelRows;
+    groups = major;
   }
-  return false;
+  Command command("materialize sparse input");
+  command.dispatch("sparse_fill_nan", {dense}, total, {div_up(total, 256), 1, 1});
+  command.dispatch("sparse_materialize_checked", {ptr, idx, val, invalid, dense}, sp, {groups, 1, 1});
+  command.wait();
+  if (invalid.as<u32>()[0]) return {};
+  auto result = std::make_shared<Matrix>();
+  result->rows = rows;
+  result->cols = cols;
+  result->data = std::move(dense);
+  result->refresh_metadata();
+  return result;
 }
 
 void gpu_transpose_csr_to_csc(u32 rows, u32 cols, u32 nnz,
                               Buffer const& csr_row_ptr, Buffer const& csr_col_idx, Buffer const& csr_val,
                               Buffer& csc_col_ptr, Buffer& csc_row_idx, Buffer& csc_val) {
-  csc_col_ptr = Buffer((static_cast<std::size_t>(cols) + 1) * sizeof(u32));
-  csc_row_idx = Buffer(static_cast<std::size_t>(nnz) * sizeof(u32));
-  csc_val = Buffer(static_cast<std::size_t>(nnz) * sizeof(float));
+  csc_col_ptr = Buffer::for_overwrite((static_cast<std::size_t>(cols) + 1) * sizeof(u32));
+  csc_row_idx = Buffer::for_overwrite(static_cast<std::size_t>(nnz) * sizeof(u32));
+  csc_val = Buffer::for_overwrite(static_cast<std::size_t>(nnz) * sizeof(float));
   if (cols == 0) {
     csc_col_ptr.zero();
     return;
@@ -644,9 +797,9 @@ void gpu_transpose_csr_to_csc(u32 rows, u32 cols, u32 nnz,
     csc_col_ptr.zero();
     return;
   }
-  Buffer col_counts(static_cast<std::size_t>(cols) * sizeof(u32));
+  auto col_counts = Buffer::for_overwrite(static_cast<std::size_t>(cols) * sizeof(u32));
   col_counts.zero();
-  Buffer cursors(static_cast<std::size_t>(cols) * sizeof(u32));
+  auto cursors = Buffer::for_overwrite(static_cast<std::size_t>(cols) * sizeof(u32));
   Buffer max_col_len(sizeof(u32));
   max_col_len.zero();
   SparseParams sp{rows, cols, nnz, 0, kNaN, 0, 0, 1};
@@ -655,29 +808,47 @@ void gpu_transpose_csr_to_csc(u32 rows, u32 cols, u32 nnz,
   cmd.dispatch("csr_to_csc_counts", {csr_col_idx, col_counts}, sp, {div_up(nnz, 256), 1, 1});
   prefix_sum_u32(cmd, col_counts, csc_col_ptr, cols, keepalive);
   cmd.dispatch("csr_to_csc_init_cursors", {csc_col_ptr, cursors, max_col_len}, cols, {div_up(cols, 256), 1, 1});
-  if (rows > 0)
+  if (rows > 0) {
+    if (nnz / rows >= 64) sp.flags |= kSparseParallelRows;
     cmd.dispatch("csr_to_csc_scatter", {csr_row_ptr, csr_col_idx, csr_val, cursors, csc_row_idx, csc_val}, sp,
-                 {div_up(rows, 256), 1, 1});
-  cmd.dispatch("csc_sort_small_columns", {csc_col_ptr, csc_row_idx, csc_val}, cols, {cols, 1, 1});
+                 {sp.flags & kSparseParallelRows ? rows : div_up(rows, 256), 1, 1});
+  }
+  cmd.dispatch("csc_sort_small_columns", {csc_col_ptr, csc_row_idx, csc_val}, cols, {div_up(cols, 8), 1, 1});
   cmd.wait();
 
   u32 max_len = *max_col_len.as<u32>();
-  if (max_len > 1024) {
+  if (max_len > 32) {
     auto const* col_ptr = csc_col_ptr.as<u32>();
-    Buffer tmp_row(static_cast<std::size_t>(max_len) * sizeof(u32));
-    Buffer tmp_val(static_cast<std::size_t>(max_len) * sizeof(float));
-    Command large_cmd("CSC sort large columns");
+    // Each tile sorts 256 entries, then merges only within its own column.
+    // Batch independent columns so a wide CSR needs one dispatch per merge
+    // width. Bound the shared scratch by 64 MiB or one very long column.
+    u32 capacity = std::min(nnz, std::max(max_len, 8u << 20));
+    std::size_t scratch = max_len > 256 ? capacity : 0;
+    auto tmp_row = Buffer::for_overwrite(scratch * sizeof(u32));
+    auto tmp_val = Buffer::for_overwrite(scratch * sizeof(float));
+    Command large_cmd("CSC sort large columns", true);
+    std::vector<CscSortTile> tiles;
+    u32 used = 0, longest = 0;
+    auto submit = [&] {
+      if (tiles.empty()) return;
+      Buffer tasks(tiles.data(), tiles.size() * sizeof(CscSortTile));
+      auto buffers = {csc_row_idx, csc_val, tmp_row, tmp_val, tasks};
+      large_cmd.dispatch("csc_sort_blocks_256", buffers, nullptr, 0, {tiles.size(), 1, 1});
+      for (std::size_t width = 256; width < longest; width *= 2)
+        large_cmd.dispatch("csc_merge_pass", buffers, static_cast<u32>(width), {tiles.size(), 1, 1});
+      tiles.clear();
+      used = longest = 0;
+    };
     for (u32 c = 0; c < cols; ++c) {
       u32 begin = col_ptr[c], len = col_ptr[c + 1] - begin;
-      if (len <= 1024) continue;
-      struct MergeP { u32 begin, len, width, pad; } mp{begin, len, 256, 0};
-      large_cmd.dispatch("csc_sort_blocks_256", {csc_row_idx, csc_val}, mp, {div_up(len, 256), 1, 1});
-      for (u32 w = 256; w < len; w <<= 1) {
-        mp.width = w;
-        large_cmd.dispatch("csc_merge_pass", {csc_row_idx, csc_val, tmp_row, tmp_val}, mp, {div_up(len, 256), 1, 1});
-        large_cmd.dispatch("csc_copy_back", {tmp_row, tmp_val, csc_row_idx, csc_val}, mp, {div_up(len, 256), 1, 1});
-      }
+      if (len <= 32) continue;
+      if (len > capacity - used) submit();
+      for (std::size_t offset = 0; offset < len; offset += 256)
+        tiles.push_back({begin, len, used, static_cast<u32>(offset)});
+      used += len;
+      longest = std::max(longest, len);
     }
+    submit();
     large_cmd.wait();
   }
 }
@@ -735,20 +906,21 @@ std::shared_ptr<Matrix> Matrix::sparse(Json const& ip, Json const& ix, Json cons
     u32 minor = static_cast<u32>(csc ? nr : nc);
     u32 nnz32 = static_cast<u32>(raw_nnz);
     Buffer in_ptr, in_idx, in_val;
-    if (extract_u32_array(indptr, in_ptr, nnz32 + 1u, true, nnz32) &&
-        extract_u32_array(indices, in_idx, minor, false, 0) &&
-        extract_f32_array(values, in_val)) {
-      Buffer row_counts(static_cast<std::size_t>(major) * sizeof(u32));
-      Buffer row_dirty(static_cast<std::size_t>(major));
+    if (extract_u32_array(indptr, in_ptr, nnz32 + 1u, false, nnz32) &&
+        extract_u32_array(indices, in_idx, minor, false) &&
+        extract_f32_array(values, in_val, false)) {
+      auto row_counts = Buffer::for_overwrite(static_cast<std::size_t>(major) * sizeof(u32));
+      auto row_dirty = Buffer::for_overwrite(static_cast<std::size_t>(major));
       Buffer flags(2 * sizeof(u32));
       flags.zero();
-      Buffer out_ptr((static_cast<std::size_t>(major) + 1) * sizeof(u32));
+      auto out_ptr = Buffer::for_overwrite((static_cast<std::size_t>(major) + 1) * sizeof(u32));
       SparseParams sp{major, minor, nnz32, 0, missing, 0, 0, 1};
+      auto row_groups = sparse_row_groups(sp);
       std::vector<Buffer> keepalive;
       {
-        Command cmd("canonicalize sparse input counts");
+        Command cmd("canonicalize sparse input counts", true);
         cmd.dispatch("sparse_count_csr", {in_ptr, in_idx, in_val, row_counts, row_dirty, flags}, sp,
-                     {div_up(major, 256), 1, 1});
+                     {row_groups, 1, 1});
         prefix_sum_u32(cmd, row_counts, out_ptr, major, keepalive);
         cmd.wait();
       }
@@ -757,17 +929,28 @@ std::shared_ptr<Matrix> Matrix::sparse(Json const& ip, Json const& ix, Json cons
       require(!(err & 2u), "Sparse index is out of bounds.");
       require(!(err & 4u), "Input data contains infinity or a value too large.");
       u32 valid_nnz = out_ptr.as<u32>()[major];
-      Buffer out_idx(static_cast<std::size_t>(valid_nnz) * sizeof(u32));
-      Buffer out_val(static_cast<std::size_t>(valid_nnz) * sizeof(float));
+      Buffer out_idx, out_val;
       bool had_dups = false;
-      if (valid_nnz > 0) {
+      bool compact = valid_nnz != nnz32;
+      bool sort = flags.as<u32>()[1] != 0;
+      if (compact) {
+        out_idx = Buffer::for_overwrite(static_cast<std::size_t>(valid_nnz) * sizeof(u32));
+        out_val = Buffer::for_overwrite(static_cast<std::size_t>(valid_nnz) * sizeof(float));
+      } else {
+        // Extraction already made private copies. If no value was dropped,
+        // the prefix is unchanged and unsorted rows can be fixed in place.
+        out_idx = std::move(in_idx);
+        out_val = std::move(in_val);
+      }
+      if (valid_nnz && (compact || sort)) {
         Buffer has_dups(sizeof(u32));
         has_dups.zero();
         Buffer orig_pos, new_counts;
         Command cmd("compact sparse input");
-        cmd.dispatch("sparse_compact_csr", {in_ptr, in_idx, in_val, out_ptr, out_idx, out_val}, sp,
-                     {div_up(major, 256), 1, 1});
-        if (flags.as<u32>()[1] != 0) {
+        if (compact)
+          cmd.dispatch("sparse_compact_csr", {in_ptr, in_idx, in_val, out_ptr, out_idx, out_val}, sp,
+                       {row_groups, 1, 1});
+        if (sort) {
           orig_pos = Buffer(static_cast<std::size_t>(valid_nnz) * sizeof(u32));
           new_counts = Buffer(static_cast<std::size_t>(major) * sizeof(u32));
           cmd.dispatch("sparse_sort_dedup_rows",
@@ -775,7 +958,7 @@ std::shared_ptr<Matrix> Matrix::sparse(Json const& ip, Json const& ix, Json cons
                        {div_up(major, 256), 1, 1});
         }
         cmd.wait();
-        if (flags.as<u32>()[1] != 0 && *has_dups.as<u32>() != 0) {
+        if (sort && *has_dups.as<u32>() != 0) {
           had_dups = true;
           Buffer dedup_ptr((static_cast<std::size_t>(major) + 1) * sizeof(u32));
           std::vector<Buffer> keep2;
@@ -827,6 +1010,10 @@ std::shared_ptr<Matrix> Matrix::sparse(Json const& ip, Json const& ix, Json cons
     }
   }
 
+  if (!eligible_sparse) {
+    if (auto result = dense_from_sparse(indptr, indices, values, nr, nc, csc ? kSparseTranspose : 0u, missing))
+      return result;
+  }
   std::vector<float> dense(checked_product(nr, nc), kNaN);
   auto page = std::make_shared<SparsePage>();
   page->offsets.resize(nr + 1);
@@ -881,9 +1068,9 @@ std::shared_ptr<Matrix> Matrix::from_coo(Json const& row_desc, Json const& col_d
   if (eligible_sparse && nr > 0 && nc > 0 && raw_nnz <= 0x7fffffffu) {
     u32 rows32 = static_cast<u32>(nr), cols32 = static_cast<u32>(nc), nnz32 = static_cast<u32>(raw_nnz);
     Buffer coo_r, coo_c, coo_v;
-    if (extract_u32_array(row_arr, coo_r, rows32, false, 0) &&
-        extract_u32_array(col_arr, coo_c, cols32, false, 0) &&
-        extract_f32_array(val_arr, coo_v)) {
+    if (extract_u32_array(row_arr, coo_r, rows32, true) &&
+        extract_u32_array(col_arr, coo_c, cols32, true) &&
+        extract_f32_array(val_arr, coo_v, true)) {
       Buffer row_counts(static_cast<std::size_t>(rows32) * sizeof(u32));
       row_counts.zero();
       Buffer flags(sizeof(u32));
@@ -892,7 +1079,7 @@ std::shared_ptr<Matrix> Matrix::from_coo(Json const& row_desc, Json const& col_d
       SparseParams sp{rows32, cols32, nnz32, 0, missing, 0, 0, 1};
       std::vector<Buffer> keepalive;
       {
-        Command cmd("COO row counts");
+        Command cmd("COO row counts", true);
         if (nnz32 > 0)
           cmd.dispatch("sparse_coo_count_rows", {coo_r, coo_c, coo_v, row_counts, flags}, sp,
                        {div_up(nnz32, 256), 1, 1});
@@ -954,6 +1141,10 @@ std::shared_ptr<Matrix> Matrix::from_coo(Json const& row_desc, Json const& col_d
       return result;
     }
   }
+  if (!eligible_sparse) {
+    if (auto result = dense_from_sparse(row_arr, col_arr, val_arr, nr, nc, kSparseCoordinate, missing))
+      return result;
+  }
   // Dense fallback for small / high-density COO inputs (summing duplicate coordinates like COO->CSR).
   std::vector<float> dense(checked_product(nr, nc), kNaN);
   std::vector<std::uint8_t> present(checked_product(nr, nc), 0);
@@ -988,24 +1179,26 @@ std::shared_ptr<Matrix> Matrix::from_coo(Json const& row_desc, Json const& col_d
   return result;
 }
 
-Buffer Matrix::dense_data() const {
-  if (data) return data;
-  if (!is_sparse()) return data;
-  std::lock_guard lock(recode_mutex_);
-  if (!materialized_dense_) {
-    auto total = static_cast<std::uint64_t>(checked_product(rows, cols));
-    materialized_dense_ = Buffer(checked_product(total, sizeof(float)));
-    if (total > 0) {
-      SparseParams sp{rows, cols, sparse_->nnz, 0, kNaN, 0, 0, 1};
-      Command cmd("materialize sparse matrix");
-      cmd.dispatch("sparse_fill_nan", {materialized_dense_}, total, {div_up(total, 256), 1, 1});
-      if (rows > 0 && sparse_->nnz > 0)
-        cmd.dispatch("sparse_scatter_dense",
-                     {sparse_->csr_row_ptr, sparse_->csr_col_idx, sparse_->csr_val, materialized_dense_},
-                     sp, {div_up(rows, 256), 1, 1});
-      cmd.wait();
-    }
+static Buffer scatter_dense(SparseStorage const& csr, Buffer const& values, u32 rows, u32 cols) {
+  auto total = static_cast<std::uint64_t>(checked_product(rows, cols));
+  auto output = Buffer::for_overwrite(checked_product(total, sizeof(float)));
+  if (total) {
+    SparseParams sp{rows, cols, csr.nnz, 0, kNaN, 0, 0, 1};
+    Command cmd("materialize sparse matrix");
+    cmd.dispatch("sparse_fill_nan", {output}, total, {div_up(total, 256), 1, 1});
+    if (csr.nnz)
+      cmd.dispatch("sparse_scatter_dense", {csr.csr_row_ptr, csr.csr_col_idx, values, output},
+                   sp, {div_up(rows, 256), 1, 1});
+    cmd.wait();
   }
+  return output;
+}
+
+Buffer Matrix::dense_data() const {
+  if (data || !is_sparse()) return data;
+  std::lock_guard lock(recode_mutex_);
+  if (!materialized_dense_)
+    materialized_dense_ = scatter_dense(*sparse_, sparse_->csr_val, rows, cols);
   return materialized_dense_;
 }
 
@@ -1016,6 +1209,69 @@ void Matrix::ensure_csc() const {
   gpu_transpose_csr_to_csc(rows, cols, sparse_->nnz,
                            sparse_->csr_row_ptr, sparse_->csr_col_idx, sparse_->csr_val,
                            sparse_->csc_col_ptr, sparse_->csc_row_idx, sparse_->csc_val);
+}
+
+// The position of each entry in the root histogram is fixed until a
+// requantization. The row order within a bin is immaterial: gradients
+// are quantized and summed modulo 2^64. Limit the retained index to
+// the size of the CSR columns and values, and at most 64 MiB.
+CsrRootBins Matrix::csr_root_bins() const {
+  if (!sparse_ || !sparse_->csr_bins || rows < 8192 || sparse_->nnz < 32768 || !cols) return {};
+  auto size = std::uint64_t(cols) * (std::uint64_t(histogram_bins) + 1);
+  // Every additional chunk has a full preceding chunk in its bin.
+  auto max_chunks = sparse_->nnz / kCsrRootChunk;
+  auto extra = size + 1 + 2 * max_chunks;
+  if (extra > sparse_->nnz || extra + sparse_->nnz > (64u << 20) / sizeof(u32)) return {};
+  std::lock_guard lock(recode_mutex_);
+  auto& index = sparse_->root_bins;
+  if (index.offsets) return index;
+  // Avoid building an index for a single tree. A second request for
+  // the same quantization makes further reuse likely.
+  if (!index.seen) {
+    index.seen = true;
+    return {};
+  }
+
+  auto slots = static_cast<u32>(size);
+  auto counts = Buffer::for_overwrite(size * sizeof(u32));
+  auto offsets = Buffer::for_overwrite((size + 1) * sizeof(u32));
+  auto bin_rows = Buffer::for_overwrite(sparse_->nnz * sizeof(u32));
+  std::vector<Buffer> keepalive;
+  auto chunks = Buffer::for_overwrite(2 * max_chunks * sizeof(u32));
+  Buffer chunk_count(sizeof(u32));
+  chunk_count.zero();
+  Command build("CSR root bins");
+  build.zero(counts);
+  build.dispatch("csr_root_count", {sparse_->csr_col_idx, sparse_->csr_bins, counts},
+                 std::array<u32, 2>{sparse_->nnz, histogram_bins}, {div_up(sparse_->nnz, 256), 1, 1});
+  prefix_sum_u32(build, counts, offsets, slots, keepalive);
+  build.dispatch("csr_root_plan", {offsets, counts, chunks, chunk_count}, slots, {div_up(slots, 256), 1, 1});
+  build.dispatch("csr_root_scatter",
+                 {sparse_->csr_row_ptr, sparse_->csr_col_idx, sparse_->csr_bins, counts, bin_rows},
+                 std::array<u32, 2>{rows, histogram_bins}, {div_up(rows, 256), 1, 1});
+  build.wait();
+  index = {std::move(offsets), std::move(bin_rows), std::move(chunks), *chunk_count.as<u32>(), true};
+  return index;
+}
+
+Buffer Matrix::csr_partition_index() const {
+  // For short rows the direct lookup is already cheap. Limit additional
+  // storage to a quarter of the CSR column and value arrays and 32 MiB.
+  if (!sparse_ || rows < 8192 || sparse_->nnz / rows < 16) return {};
+  auto blocks = div_up(cols, 32);
+  auto words = checked_product(rows, blocks + div_up(blocks, 4));
+  if (words > sparse_->nnz / 2 || words > (32u << 20) / sizeof(u32)) return {};
+  std::lock_guard lock(recode_mutex_);
+  if (!sparse_->csr_lookup) {
+    auto index = Buffer::for_overwrite(words * sizeof(u32));
+    Command build("CSR partition index");
+    std::array<u32, 2> shape{rows, static_cast<u32>(blocks)};
+    build.dispatch("make_csr_lookup", {sparse_->csr_row_ptr, sparse_->csr_col_idx, index},
+                   shape, {div_up(rows, 256), 1, 1});
+    build.wait();
+    sparse_->csr_lookup = std::move(index);
+  }
+  return sparse_->csr_lookup;
 }
 
 void Matrix::ensure_dense_bins() {
@@ -1068,13 +1324,14 @@ void Matrix::filter_missing(float missing) {
     flags.zero();
     Buffer new_ptr((static_cast<std::size_t>(rows) + 1) * sizeof(u32));
     SparseParams sp{rows, cols, sparse_->nnz, 0, missing, 0, 0, 1};
+    auto row_groups = sparse_row_groups(sp);
     std::vector<Buffer> keepalive;
     {
       Command cmd("filter missing CSR");
       if (rows > 0)
         cmd.dispatch("sparse_count_csr",
                      {sparse_->csr_row_ptr, sparse_->csr_col_idx, sparse_->csr_val, row_counts, row_dirty, flags},
-                     sp, {div_up(rows, 256), 1, 1});
+                     sp, {row_groups, 1, 1});
       prefix_sum_u32(cmd, row_counts, new_ptr, rows, keepalive);
       cmd.wait();
     }
@@ -1086,7 +1343,7 @@ void Matrix::filter_missing(float missing) {
         Command cmd("compact filtered CSR");
         cmd.dispatch("sparse_compact_csr",
                      {sparse_->csr_row_ptr, sparse_->csr_col_idx, sparse_->csr_val, new_ptr, new_col, new_val},
-                     sp, {div_up(rows, 256), 1, 1});
+                     sp, {row_groups, 1, 1});
         cmd.wait();
       }
       auto updated = std::make_shared<SparseStorage>();
@@ -1100,6 +1357,7 @@ void Matrix::filter_missing(float missing) {
       materialized_dense_ = {};
     }
   } else {
+    if (data.use_count() > 1) data = Buffer(data.data(), data.size());
     for (std::size_t i = 0; i < static_cast<std::size_t>(rows) * cols; ++i)
       if (data.as<float>()[i] == missing) data.as<float>()[i] = kNaN;
   }
@@ -1143,7 +1401,7 @@ void Matrix::set_info(std::string const& field, Array const& a) {
       group_ptr.push_back(rows);
     }
     ++generation;
-    refresh_metadata();
+    refresh_metadata(field);
     return;
   }
   set_info(field, a.floats(), {a.shape[0], a.shape.size() == 2 ? a.shape[1] : 1});
@@ -1162,50 +1420,91 @@ void Matrix::set_info(std::string const& field, std::vector<float> values,
     }
     require(shape[1] <= UINT32_MAX, "Metadata columns exceed the index range.");
     if (field == "label") {
-      require(std::all_of(values.begin(), values.end(), [](float value) { return std::isfinite(value); }),
-              "Label contains NaN, infinity or a value too large.");
+      bool finite = true;
+      for (float value : values) finite &= std::isfinite(value);
+      require(finite, "Label contains NaN, infinity or a value too large.");
       label_shape = shape;
       label_cols = std::max<std::size_t>(shape[1], 1);
     } else margin_shape = shape;
   }
   if (field == "weight" || field == "feature_weights") {
-    require(std::all_of(values.begin(), values.end(), [](float value) { return std::isfinite(value) && value >= 0; }),
-            "Weights must be finite and nonnegative.");
+    bool valid = true;
+    for (float value : values) valid &= std::isfinite(value) && value >= 0;
+    require(valid, "Weights must be finite and nonnegative.");
     if (field == "feature_weights") require(values.empty() || values.size() == cols, "Feature weight length must match the number of columns.");
   }
   info[field] = std::move(values);
   ++generation;
-  refresh_metadata();
+  refresh_metadata(field);
 }
 std::vector<float> const& Matrix::get_info(std::string_view field) const {
   static std::vector<float> const empty;
   auto it = info.find(field);
   return it == info.end() ? empty : it->second;
 }
-void Matrix::refresh_metadata() {
-  auto const& y = get_info("label"); labels = Buffer(y.data(), y.size() * sizeof(float));
-  auto const& w = get_info("weight");
-  if (w.empty()) {
-    weights = Buffer(static_cast<std::size_t>(rows) * sizeof(float));
-    std::fill_n(weights.as<float>(), rows, 1.0f);
+namespace {
+// Default row weights are immutable on both the host and GPU. Share up to
+// 4 MiB across live matrices and retain older allocations through any
+// existing prefixes. Setting explicit weights always allocates new storage.
+Buffer unit_weights(u32 rows) {
+  auto bytes = checked_product(rows, sizeof(float));
+  if (rows > (1u << 20)) {
+    auto buffer = Buffer::for_overwrite(bytes);
+    std::fill_n(buffer.as<float>(), rows, 1.0f);
+    return buffer;
   }
-  else weights = Buffer(w.data(), w.size() * sizeof(float));
+  static std::mutex mutex;
+  static Buffer ones;
+  std::lock_guard lock(mutex);
+  if (!ones || ones.size() < bytes) {
+    auto count = std::bit_ceil(std::max(1u, rows));
+    ones = Buffer(count * sizeof(float));
+    std::fill_n(ones.as<float>(), count, 1.0f);
+  }
+  return ones.prefix(bytes);
+}
+}  // namespace
+
+void Matrix::refresh_metadata(std::string_view changed) {
+  // The adapter sets metadata fields one by one. Keep unrelated buffers
+  // alive and never mutate a buffer retained by an earlier GPU command.
+  auto update = [&](std::string_view field, Buffer& dest, bool optional = false) {
+    if (!changed.empty() && changed != field) return;
+    auto const& values = get_info(field);
+    if (values.empty()) {
+      if (optional) dest = {};
+      else {
+        static Buffer const empty(0);
+        dest = empty;
+      }
+      return;
+    }
+    dest = Buffer::for_overwrite(values.size() * sizeof(float));
+    std::memcpy(dest.data(), values.data(), dest.size());
+  };
+  update("label", labels);
+  update("base_margin", margins);
+  update("label_lower_bound", lower_bounds, true);
+  update("label_upper_bound", upper_bounds, true);
+  if (!changed.empty() && changed != "weight" && changed != "group" && changed != "qid") return;
+  auto const& w = get_info("weight");
+  if (changed.empty() || changed == "weight") {
+    if (w.empty()) {
+      weights = unit_weights(rows);
+    } else {
+      update("weight", weights);
+    }
+  }
   sketch_weights = weights;
   // A proxy batch keeps the previous batch's group pointers until its own
   // query ids arrive. Expand group weights only for groups covering these rows.
   if (!w.empty() && !group_ptr.empty() && w.size() + 1 == group_ptr.size() && w.size() != rows &&
       group_ptr.back() == rows) {
-    // Metadata expansion only. The weighted quantile calculation stays on Metal.
-    std::vector<float> expanded(rows);
+    sketch_weights = Buffer::for_overwrite(static_cast<std::size_t>(rows) * sizeof(float));
+    auto dest = sketch_weights.as<float>();
     for (std::size_t g = 0; g < w.size(); ++g)
-      std::fill(expanded.begin() + group_ptr[g], expanded.begin() + group_ptr[g + 1], w[g]);
-    sketch_weights = Buffer(expanded.data(), expanded.size() * sizeof(float));
+      std::fill(dest + group_ptr[g], dest + group_ptr[g + 1], w[g]);
   }
-  auto const& m = get_info("base_margin"); margins = Buffer(m.data(), m.size() * sizeof(float));
-  auto const& lower = get_info("label_lower_bound");
-  auto const& upper = get_info("label_upper_bound");
-  lower_bounds = lower.empty() ? Buffer{} : Buffer(lower.data(), lower.size() * sizeof(float));
-  upper_bounds = upper.empty() ? Buffer{} : Buffer(upper.data(), upper.size() * sizeof(float));
 }
 void Matrix::quantize(u32 requested_bins, Matrix const* reference) {
   require(requested_bins >= 2 && requested_bins <= INT32_MAX, "max_bin must be in [2, 2147483647].");
@@ -1227,10 +1526,12 @@ void Matrix::quantize(u32 requested_bins, Matrix const* reference) {
       std::any_of(types, types + cols, [](auto type) { return type != 0; });
   histogram_bins = std::max(1u, std::min(requested_bins, rows));
   MatrixParams p{rows, cols, static_cast<u32>(div_up(rows, 256) * 256), histogram_bins, requested_bins};
+  Buffer slot_ranks;
   cut_counts = Buffer(cols * sizeof(u32)); cut_counts.zero();
   if (reference) {
     histogram_bins = reference->histogram_bins; p.bins = histogram_bins;
     cuts = reference->cuts; cut_counts = reference->cut_counts; cut_minima = reference->cut_minima;
+    direct_cuts = reference->direct_cuts;
     cut_tile_size = reference->cut_tile_size; cut_tile_count = reference->cut_tile_count;
     summary_group_size = reference->summary_group_size; summary_batch_count = reference->summary_batch_count;
     weighted_summary_stages = reference->weighted_summary_stages;
@@ -1258,7 +1559,7 @@ void Matrix::quantize(u32 requested_bins, Matrix const* reference) {
       }
       p.bins = histogram_bins;
     }
-    make_quantile_cuts(p);
+    slot_ranks = make_quantile_cuts(p);
   }
   auto bin_elem_bytes = histogram_bins <= 65534 ? sizeof(std::uint16_t) : sizeof(u32);
   if (is_sparse()) {
@@ -1268,7 +1569,8 @@ void Matrix::quantize(u32 requested_bins, Matrix const* reference) {
                            reference->generation == slice_parent_generation_ &&
                            static_cast<bool>(sparse_->csr_bins);
     if (!pre_sliced_bins) {
-      sparse_->csr_bins = Buffer(checked_product(sparse_->nnz, bin_elem_bytes));
+      sparse_->root_bins = {};
+      sparse_->csr_bins = Buffer::for_overwrite(checked_product(sparse_->nnz, bin_elem_bytes));
       if (sparse_->nnz > 0) {
         SparseParams sp{rows, cols, sparse_->nnz, histogram_bins, kNaN, 0, 0, 1};
         Command command("quantize sparse CSR");
@@ -1280,7 +1582,8 @@ void Matrix::quantize(u32 requested_bins, Matrix const* reference) {
     }
     quantized_dense = (static_cast<std::uint64_t>(sparse_->nnz) == static_cast<std::uint64_t>(rows) * cols) && rows > 0 && cols > 0;
   } else {
-    bins = Buffer(checked_product(checked_product(rows, cols), bin_elem_bytes));
+    if (!slot_ranks)
+      bins = Buffer::for_overwrite(checked_product(checked_product(rows, cols), bin_elem_bytes));
     Buffer missing(sizeof(u32)); missing.zero();
     auto slice_parent = slice_parent_.lock();
     if (reference && slice_parent.get() == reference &&
@@ -1293,7 +1596,10 @@ void Matrix::quantize(u32 requested_bins, Matrix const* reference) {
       quantize_seconds += command.wait(); ++quantize_commands;
     } else {
       Command command("quantize");
-      command.dispatch("quantize", {data, cuts, cut_counts, bins, categorical, missing}, p, {div_up(rows, 256), cols, 1});
+      if (slot_ranks)
+        command.dispatch("resolve_cut_slots", {bins, slot_ranks, missing}, p, {div_up(rows, 256), cols, 1});
+      else
+        command.dispatch("quantize", {data, cuts, cut_counts, bins, categorical, missing}, p, {div_up(rows, 256), cols, 1});
       quantize_seconds += command.wait(); ++quantize_commands;
     }
     quantized_dense = !missing.as<u32>()[0];
@@ -1334,6 +1640,7 @@ void Matrix::finish_quantile() {
     recoded_data_ = {}; recoded_categories_ = nullptr;
     return;
   }
+  if (data.use_count() > 1) data = Buffer::for_overwrite(data.size());
   decode_quantiles(data, false);
   std::lock_guard lock(recode_mutex_);
   recoded_data_ = {}; recoded_categories_ = nullptr;
@@ -1385,7 +1692,7 @@ Buffer Matrix::export_data() const {
     }
     return output;
   }
-  Buffer output(data.size());
+  auto output = Buffer::for_overwrite(data.size());
   decode_quantiles(output, true);
   return output;
 }
@@ -1418,7 +1725,7 @@ Buffer Matrix::packed_bins(u32 chunk) const {
     auto code_bytes = checked_product(checked_product(groups, rows), sizeof(u32));
     auto mask_bytes = mask ? div_up(checked_product(checked_product(groups / chunk, rows), sizeof(std::uint16_t)),
                                     sizeof(u32)) * sizeof(u32) : 0;
-    Buffer packed(code_bytes + mask_bytes);
+    auto packed = Buffer::for_overwrite(code_bytes + mask_bytes);
     Buffer invalid(sizeof(u32)); invalid.zero();
     PackBinsParams p{rows, cols, histogram_bins, chunk, mask};
     Command command("pack histogram bins");
@@ -1524,75 +1831,85 @@ std::shared_ptr<Matrix> Matrix::slice(std::span<int const> indices, bool allow_g
   require(indices.size() <= UINT32_MAX, "DMatrix slice exceeds the row index range.");
   auto result = std::make_shared<Matrix>();
   result->rows = indices.size(); result->cols = cols;
+  std::optional<Command> gather;
+  if (!indices.empty() && cols) {
+    // Keep the validated indices for bin slicing even after the caller
+    // releases or changes its index array.
+    auto& index = result->slice_indices_;
+    index = Buffer::for_overwrite(indices.size_bytes());
+    std::memcpy(index.data(), indices.data(), indices.size_bytes());
+    indices = {index.as<int>(), indices.size()};
+    result->slice_parent_ = shared_from_this();
+    result->slice_parent_generation_ = generation;
+  }
+  auto check = [&](int idx) {
+    require(idx >= 0 && static_cast<u32>(idx) < rows, "DMatrix slice index out of bounds.");
+  };
   if (is_sparse()) {
-    for (auto idx : indices)
-      require(idx >= 0 && static_cast<u32>(idx) < rows, "DMatrix slice index out of bounds.");
     auto sliced = std::make_shared<SparseStorage>();
-    u32 srows = static_cast<u32>(indices.size());
-    sliced->csr_row_ptr = Buffer((static_cast<std::size_t>(srows) + 1) * sizeof(u32));
-    if (srows > 0 && cols > 0) {
-      Buffer idx_buf(indices.data(), indices.size() * sizeof(int));
-      Buffer counts(static_cast<std::size_t>(srows) * sizeof(u32));
-      std::vector<Buffer> keepalive;
-      {
-        Command cmd("slice sparse CSR counts");
-        cmd.dispatch("sparse_slice_counts", {sparse_->csr_row_ptr, idx_buf, counts}, srows,
-                     {div_up(srows, 256), 1, 1});
-        prefix_sum_u32(cmd, counts, sliced->csr_row_ptr, srows, keepalive);
-        cmd.wait();
-      }
-      u32 out_nnz = sliced->csr_row_ptr.as<u32>()[srows];
-      sliced->nnz = out_nnz;
-      sliced->csr_col_idx = Buffer(static_cast<std::size_t>(out_nnz) * sizeof(u32));
-      sliced->csr_val = Buffer(static_cast<std::size_t>(out_nnz) * sizeof(float));
-      bool copy_bins = max_bin != 0 && static_cast<bool>(sparse_->csr_bins);
-      if (copy_bins) {
-        auto bin_elem_bytes = histogram_bins <= 65534 ? sizeof(std::uint16_t) : sizeof(u32);
-        sliced->csr_bins = Buffer(checked_product(out_nnz, bin_elem_bytes));
-      }
-      if (out_nnz > 0) {
-        Buffer dummy(sizeof(u32));
-        SparseParams sp{srows, cols, out_nnz, histogram_bins, kNaN, copy_bins ? 1u : 0u, 0, 1};
-        Command scmd("slice sparse CSR scatter");
-        scmd.dispatch("sparse_slice_scatter",
-                      {sparse_->csr_row_ptr, sparse_->csr_col_idx, sparse_->csr_val,
-                       copy_bins ? sparse_->csr_bins : dummy, idx_buf,
-                       sliced->csr_row_ptr, sliced->csr_col_idx, sliced->csr_val,
-                       copy_bins ? sliced->csr_bins : dummy},
-                      sp, {div_up(srows, 256), 1, 1});
-        scmd.wait();
-      }
-      result->slice_parent_ = shared_from_this();
-      result->slice_indices_ = std::move(idx_buf);
-      result->slice_parent_generation_ = generation;
-    } else {
-      for (auto idx : indices)
-        require(idx >= 0 && static_cast<u32>(idx) < rows, "DMatrix slice index out of bounds.");
-      sliced->csr_row_ptr.zero();
+    sliced->csr_row_ptr = Buffer::for_overwrite((indices.size() + 1) * sizeof(u32));
+    auto source = sparse_->csr_row_ptr.as<u32>();
+    auto dest = sliced->csr_row_ptr.as<u32>();
+    // Compute offsets during validation. Repeating a row can exceed
+    // the CSR index range even if both the parent and row count fit.
+    std::uint64_t total = 0;
+    dest[0] = 0;
+    for (std::size_t i = 0; i < indices.size(); ++i) {
+      auto idx = indices[i];
+      check(idx);
+      total += source[static_cast<u32>(idx) + 1] - source[idx];
+      require(total <= 0x7fffffffu, "DMatrix slice exceeds the sparse entry index range.");
+      dest[i + 1] = static_cast<u32>(total);
     }
+    sliced->nnz = static_cast<u32>(total);
+    sliced->csr_col_idx = Buffer::for_overwrite(total * sizeof(u32));
+    sliced->csr_val = Buffer::for_overwrite(total * sizeof(float));
+    bool copy_bins = max_bin != 0 && static_cast<bool>(sparse_->csr_bins);
+    if (copy_bins) {
+      auto bin_bytes = histogram_bins <= 65534 ? sizeof(std::uint16_t) : sizeof(u32);
+      sliced->csr_bins = Buffer::for_overwrite(total * bin_bytes);
+    }
+    if (total) {
+      SparseParams sp{result->rows, cols, sliced->nnz, histogram_bins, kNaN, copy_bins ? 1u : 0u, 0, 1};
+      Buffer dummy(0);
+      gather.emplace("slice sparse CSR scatter");
+      gather->dispatch("sparse_slice_scatter",
+                       {sparse_->csr_row_ptr, sparse_->csr_col_idx, sparse_->csr_val,
+                        copy_bins ? sparse_->csr_bins : dummy, result->slice_indices_, sliced->csr_row_ptr,
+                        sliced->csr_col_idx, sliced->csr_val, copy_bins ? sliced->csr_bins : dummy},
+                       sp, {div_up(result->rows, 256), 1, 1});
+      gather->commit();
+    }
+    // Matrix() provides a placeholder for empty dense matrices. A sparse
+    // slice has no dense values, including when used as a validation set.
     result->data = {};
     result->sparse_ = std::move(sliced);
-  } else if (!indices.empty() && cols > 0) {
-    Buffer idx_buf(indices.data(), indices.size() * sizeof(int));
-    result->data = Buffer(checked_product(indices.size(), cols) * sizeof(float));
-    Buffer invalid(sizeof(u32)); invalid.zero();
-    SliceParams sp{static_cast<u32>(indices.size()), rows, cols, 0};
-    Command command("slice rows");
-    command.dispatch("slice_rows_dense", {data, idx_buf, result->data, invalid}, sp,
-                     {div_up(cols, 16), div_up(indices.size(), 16), 1}, {16, 16, 1});
-    command.wait();
-    require(!invalid.as<u32>()[0], "DMatrix slice index out of bounds.");
-    result->slice_parent_ = shared_from_this();
-    result->slice_indices_ = std::move(idx_buf);
-    result->slice_parent_generation_ = generation;
   } else {
-    for (auto idx : indices)
-      require(idx >= 0 && static_cast<u32>(idx) < rows, "DMatrix slice index out of bounds.");
-    result->data = Buffer(0);
+    for (auto idx : indices) check(idx);
+    result->data = Buffer::for_overwrite(checked_product(checked_product(indices.size(), cols), sizeof(float)));
+    if (!indices.empty() && cols) {
+      SliceParams sp{result->rows, rows, cols, 0};
+      gather.emplace("slice rows");
+      gather->dispatch("slice_rows_dense", {data, result->slice_indices_, result->data}, sp,
+                       {div_up(cols, 16), div_up(result->rows, 16), 1}, {16, 16, 1});
+      gather->commit();
+    }
   }
+  // Gather host metadata while the GPU copies matrix values.
+  auto slice_info = [&](std::vector<float> const& values, std::size_t columns) {
+    std::vector<float> out(checked_product(indices.size(), columns));
+    if (columns == 1) {
+      for (std::size_t i = 0; i < indices.size(); ++i) out[i] = values[indices[i]];
+    } else if (columns) {
+      for (std::size_t i = 0; i < indices.size(); ++i)
+        std::copy_n(values.data() + indices[i] * columns, columns, out.data() + i * columns);
+    }
+    return out;
+  };
   if (sparse_page) {
     result->sparse_page = std::make_shared<SparsePage>();
     auto& page = *result->sparse_page;
+    page.offsets.reserve(indices.size() + 1);
     page.offsets.push_back(0);
     for (auto row : indices) {
       auto begin = sparse_page->entries.begin() + sparse_page->offsets[row];
@@ -1609,19 +1926,14 @@ std::shared_ptr<Matrix> Matrix::slice(std::span<int const> indices, bool allow_g
     if (field == "weight" && !group_ptr.empty() && metadata.size() + 1 == group_ptr.size()) continue;
     require(metadata.empty() || (rows && metadata.size() % rows == 0), "Cannot slice group weights as row weights.");
     auto columns = rows ? metadata.size() / rows : 0;
-    std::vector<float> out(indices.size() * columns);
-    for (std::size_t i = 0; i < indices.size(); ++i) std::copy_n(metadata.data() + static_cast<std::size_t>(indices[i]) * columns, columns, out.data() + i * columns);
-    result->info[field] = std::move(out);
+    result->info[field] = slice_info(metadata, columns);
   }
   for (auto field : {"label", "base_margin"}) {
     auto const& metadata = get_info(field);
     auto shape = std::string_view(field) == "label" ? label_shape : margin_shape;
     auto columns = metadata.size() == rows ? 1 : shape[1];
     require(metadata.empty() || (rows && shape[0] == rows), "Cannot slice metadata with an inconsistent row count.");
-    std::vector<float> out(checked_product(indices.size(), columns));
-    if (columns) for (std::size_t i = 0; i < indices.size(); ++i)
-      std::copy_n(metadata.data() + static_cast<std::size_t>(indices[i]) * columns, columns, out.data() + i * columns);
-    result->info[field] = std::move(out);
+    result->info[field] = slice_info(metadata, columns);
     auto& output_shape = std::string_view(field) == "label" ? result->label_shape : result->margin_shape;
     output_shape = {indices.size(), columns};
   }
@@ -1629,6 +1941,7 @@ std::shared_ptr<Matrix> Matrix::slice(std::span<int const> indices, bool allow_g
   result->label_cols = std::max<std::size_t>(result->label_shape[1], 1); result->categories = categories;
   result->category_sorted_idx = category_sorted_idx;
   result->refresh_metadata();
+  if (gather) gather->wait();
   return result;
 }
 void Matrix::append(Matrix const& batch) {
@@ -1650,72 +1963,53 @@ void Matrix::append(Matrix const& batch) {
   auto new_margin_shape = stack_shape(margin_shape, batch.margin_shape, "base_margin");
   bool can_append_sparse = batch.is_sparse() && (rows == 0 || (is_sparse() && categories == batch.categories)) &&
                            ((rows == 0 ? 0ull : std::uint64_t(sparse_->nnz)) + batch.sparse_->nnz <= 0x7fffffffu);
-  if (can_append_sparse) {
-    u32 old_nnz = rows == 0 ? 0u : sparse_->nnz;
-    u32 add_nnz = batch.sparse_->nnz;
-    u32 tot_nnz = old_nnz + add_nnz;
-    auto merged = std::make_shared<SparseStorage>();
-    merged->nnz = tot_nnz;
-    merged->csr_row_ptr = Buffer((static_cast<std::size_t>(new_rows) + 1) * sizeof(u32));
-    merged->csr_col_idx = Buffer(static_cast<std::size_t>(tot_nnz) * sizeof(u32));
-    merged->csr_val = Buffer(static_cast<std::size_t>(tot_nnz) * sizeof(float));
-    auto* dst_rp = merged->csr_row_ptr.as<u32>();
-    if (rows > 0) {
-      std::copy_n(sparse_->csr_row_ptr.as<u32>(), rows + 1, dst_rp);
-      if (old_nnz) {
-        std::copy_n(sparse_->csr_col_idx.as<u32>(), old_nnz, merged->csr_col_idx.as<u32>());
-        std::copy_n(sparse_->csr_val.as<float>(), old_nnz, merged->csr_val.as<float>());
-      }
-    } else {
-      dst_rp[0] = 0;
-    }
-    auto const* add_rp = batch.sparse_->csr_row_ptr.as<u32>();
-    for (u32 r = 1; r <= batch.rows; ++r) dst_rp[rows + r] = old_nnz + add_rp[r];
-    if (add_nnz) {
-      std::copy_n(batch.sparse_->csr_col_idx.as<u32>(), add_nnz, merged->csr_col_idx.as<u32>() + old_nnz);
-      std::copy_n(batch.sparse_->csr_val.as<float>(), add_nnz, merged->csr_val.as<float>() + old_nnz);
-    }
-    if (sparse_page || batch.sparse_page) {
-      auto page = rows ? raw_csr() : SparsePage{{0}, {}};
-      auto incoming = batch.raw_csr();
-      auto offset = page.entries.size();
-      page.entries.insert(page.entries.end(), incoming.entries.begin(), incoming.entries.end());
-      for (std::size_t r = 1; r < incoming.offsets.size(); ++r) page.offsets.push_back(offset + incoming.offsets[r]);
-      sparse_page = std::make_shared<SparsePage>(std::move(page));
-    }
-    for (auto const& [field, metadata] : batch.info) {
-      if (field == "feature_weights") info[field] = metadata;
-      else info[field].insert(info[field].end(), metadata.begin(), metadata.end());
-    }
-    if (!batch.group_ptr.empty()) {
-      if (group_ptr.empty()) group_ptr = {0};
-      for (std::size_t i = 1; i < batch.group_ptr.size(); ++i) group_ptr.push_back(rows + batch.group_ptr[i]);
-    }
-    if (!rows) { categories = batch.categories; category_sorted_idx = batch.category_sorted_idx; }
-    rows = new_rows; cols = batch.cols;
-    label_shape = new_label_shape; margin_shape = new_margin_shape;
-    label_cols = std::max<std::size_t>(label_shape[1], 1);
-    data = {};
-    sparse_ = std::move(merged);
-    materialized_dense_ = {};
-    feature_names = batch.feature_names; feature_types = batch.feature_types;
-    max_bin = 0; bins = {}; ++generation; refresh_metadata();
-    slice_parent_.reset(); slice_indices_ = {};
-    packed_bins_ = {}; packed_chunk_ = 0; nonzero_csc_ = {}; nonzero_csc_built_ = false; first_bin_share_ = -1;
-    return;
-  }
-  std::vector<float> values(checked_product(new_rows, batch.cols));
-  if (rows) std::copy_n(dense_data().as<float>(), static_cast<std::size_t>(rows) * cols, values.data());
-  auto batch_data = rows ? batch.data_for_categories(categories) : batch.dense_data();
-  if (!batch_data) batch_data = batch.dense_data();
-  std::copy_n(batch_data.as<float>(), static_cast<std::size_t>(batch.rows) * batch.cols, values.data() + static_cast<std::size_t>(rows) * batch.cols);
-  if (sparse_page || batch.sparse_page || is_sparse() || batch.is_sparse()) {
-    auto page = rows ? raw_csr() : SparsePage{{0}, {}};
+  if (sparse_page || batch.sparse_page || (!can_append_sparse && (is_sparse() || batch.is_sparse()))) {
+    if (!sparse_page)
+      sparse_page = std::make_shared<SparsePage>(rows ? raw_csr() : SparsePage{{0}, {}});
     auto incoming = batch.raw_csr();
-    auto offset = page.entries.size();
-    page.entries.insert(page.entries.end(), incoming.entries.begin(), incoming.entries.end());
-    for (std::size_t r = 1; r < incoming.offsets.size(); ++r) page.offsets.push_back(offset + incoming.offsets[r]);
-    sparse_page = std::make_shared<SparsePage>(std::move(page));
+    auto offset = sparse_page->entries.size();
+    sparse_page->entries.insert(sparse_page->entries.end(), incoming.entries.begin(), incoming.entries.end());
+    for (std::size_t r = 1; r < incoming.offsets.size(); ++r)
+      sparse_page->offsets.push_back(offset + incoming.offsets[r]);
+  }
+  if (can_append_sparse) {
+    if (!rows) sparse_ = std::make_shared<SparseStorage>();
+    u32 old_nnz = sparse_->nnz, add_nnz = batch.sparse_->nnz;
+    auto total = static_cast<std::size_t>(old_nnz) + add_nnz;
+    sparse_->csr_row_ptr.reserve((static_cast<std::size_t>(new_rows) + 1) * sizeof(u32),
+                                 rows ? (static_cast<std::size_t>(rows) + 1) * sizeof(u32) : 0);
+    sparse_->csr_col_idx.reserve(total * sizeof(u32), old_nnz * sizeof(u32));
+    sparse_->csr_val.reserve(total * sizeof(float), old_nnz * sizeof(float));
+    auto* dst_rp = sparse_->csr_row_ptr.as<u32>();
+    if (!rows) dst_rp[0] = 0;
+    auto const* add_rp = batch.sparse_->csr_row_ptr.as<u32>();
+    for (std::size_t r = 1; r <= batch.rows; ++r) dst_rp[rows + r] = old_nnz + add_rp[r];
+    if (add_nnz) {
+      std::copy_n(batch.sparse_->csr_col_idx.as<u32>(), add_nnz, sparse_->csr_col_idx.as<u32>() + old_nnz);
+      std::copy_n(batch.sparse_->csr_val.as<float>(), add_nnz, sparse_->csr_val.as<float>() + old_nnz);
+    }
+    sparse_->root_bins = {};
+    sparse_->csr_lookup = {};
+    sparse_->nnz = static_cast<u32>(total);
+    data = {};
+  } else {
+    auto batch_data = rows ? batch.data_for_categories(categories) : batch.dense_data();
+    if (rows && batch.is_sparse()) {
+      batch_data = batch_data.native() == batch.sparse_->csr_val.native() ? batch.dense_data() :
+                   scatter_dense(*batch.sparse_, batch_data, batch.rows, batch.cols);
+    }
+    if (!rows) {
+      // A one-batch iterator can share the proxy's owned, normalized
+      // storage. Growing or reconstructing the matrix detaches it.
+      data = batch_data;
+    } else if (batch.rows || is_sparse()) {
+      auto bytes = checked_product(checked_product(new_rows, batch.cols), sizeof(float));
+      auto previous = static_cast<std::size_t>(rows) * cols;
+      if (is_sparse()) data = dense_data();
+      data.reserve(bytes, previous * sizeof(float));
+      std::copy_n(batch_data.as<float>(), static_cast<std::size_t>(batch.rows) * batch.cols, data.as<float>() + previous);
+    }
+    sparse_.reset();
   }
   for (auto const& [field, metadata] : batch.info) {
     if (field == "feature_weights") info[field] = metadata;
@@ -1729,11 +2023,22 @@ void Matrix::append(Matrix const& batch) {
   rows = new_rows; cols = batch.cols;
   label_shape = new_label_shape; margin_shape = new_margin_shape;
   label_cols = std::max<std::size_t>(label_shape[1], 1);
-  sparse_.reset(); materialized_dense_ = {};
-  data = Buffer(values.data(), values.size() * sizeof(float));
+  materialized_dense_ = {};
   feature_names = batch.feature_names; feature_types = batch.feature_types;
-  max_bin = 0; ++generation; refresh_metadata();
+  max_bin = 0; bins = {}; ++generation;
   slice_parent_.reset(); slice_indices_ = {};
   packed_bins_ = {}; packed_chunk_ = 0; nonzero_csc_ = {}; nonzero_csc_built_ = false; first_bin_share_ = -1;
+}
+void Matrix::finish_batches() {
+  // Keep capacity while appending. Present only the initialized prefix
+  // to consumers and upload the assembled metadata once.
+  if (is_sparse()) {
+    sparse_->csr_row_ptr = sparse_->csr_row_ptr.prefix((static_cast<std::size_t>(rows) + 1) * sizeof(u32));
+    sparse_->csr_col_idx = sparse_->csr_col_idx.prefix(sparse_->nnz * sizeof(u32));
+    sparse_->csr_val = sparse_->csr_val.prefix(sparse_->nnz * sizeof(float));
+  } else {
+    data = data.prefix(checked_product(checked_product(rows, cols), sizeof(float)));
+  }
+  refresh_metadata();
 }
 }  // namespace metalgb

@@ -109,99 +109,146 @@ inline long cox_shuffle_up_integer(long value, ushort delta) {
 inline long2 cox_compose_increments(long2 before, long2 after) {
   return before + long2(after[ulong(before.x) & 1], after[ulong(before.y + 1) & 1]);
 }
-// With the actual incoming carry known, scan the two parity translations in
-// five SIMD steps and verify every proposed prefix. Only a warp that crosses
-// a binade boundary (or contains a reset/special value) needs ordered replay.
+inline long2 cox_increment_prefix(long2 increment, uint lane) {
+  for (ushort delta = 1; delta < 32; delta *= 2) {
+    long2 previous(cox_shuffle_up_integer(increment.x, delta), cox_shuffle_up_integer(increment.y, delta));
+    if (lane >= delta) increment = cox_compose_increments(previous, increment);
+  }
+  return increment;
+}
+
+// Each segment can start at its own last reset. Keep all shuffle
+// sources active even when the lanes have different segment lengths.
+inline ulong cox_segmented_warp(ulong own, uint resets, ulong initial, uint lane, uint count,
+                                thread ulong& carry) {
+  uint through = min(lane, count - 1u);
+  uint prior = resets & (0xffffffffu >> (31u - through));
+  uint begin = prior ? 32u - clz(prior) : 0u;
+  ulong restart = cox_shuffle_bits(own, ushort(begin ? begin - 1u : 0u));
+  ulong result = begin ? restart : initial;
+  uint length = through + 1u - begin;
+  uint iterations = simd_max(length);
+  for (uint i = 0; i < iterations; ++i) {
+    auto value = cox_shuffle_bits(own, ushort(min(through, begin + i)));
+    if (i < length) result = cox_add_bits(result, value);
+  }
+  carry = cox_shuffle_bits(result, ushort(count - 1u));
+  return result;
+}
+
+// Accept the longest exact run within one binade. Perform a single
+// ordered addition at its boundary and restart the lattice at the new
+// exponent. Bound the retries for cancellation or special values.
 inline ulong cox_ordered_warp(ulong own, uint reset, ulong initial, uint lane, uint count,
-                               thread ulong& carry) {
-  if (simd_all(reset || lane >= count)) {
-    carry = cox_shuffle_bits(own, ushort(count - 1));
-    return own;
-  }
-  if (simd_all(!reset)) {
-    if (simd_all(own == 0)) { carry = cox_add_bits(initial, 0); return carry; }
-    uint power = uint((initial >> 52) & 2047);
-    bool valid = power && power != 2047;
-    long2 increment(0);
-    valid = cox_lattice_increment(own, int(power) - 1023, increment) && valid;
-    for (ushort delta = 1; delta < 32; delta *= 2) {
-      long2 previous(cox_shuffle_up_integer(increment.x, delta), cox_shuffle_up_integer(increment.y, delta));
-      if (lane >= delta) increment = cox_compose_increments(previous, increment);
-    }
-    bool negative = (initial & kCoxSign) != 0;
-    long mantissa = long((initial & kCoxFraction) | (1ul << 52));
-    if (negative) mantissa = -mantissa;
-    long result = mantissa + increment[ulong(mantissa) & 1];
-    long lower = negative ? -(1l << 53) + 2 : (1l << 52) + 2;
-    long upper = negative ? -(1l << 52) - 2 : (1l << 53) - 2;
-    valid = valid && mantissa >= lower && mantissa <= upper && result >= lower && result <= upper;
-    if (simd_all(valid)) {
-      ulong bits = (initial & kCoxSign) | (ulong(power) << 52) |
-                     (ulong(negative ? -result : result) & kCoxFraction);
-      carry = cox_shuffle_bits(bits, ushort(count - 1));
-      return bits;
-    }
-  }
+                              thread ulong& carry) {
+  uint resets = uint(simd_vote::vote_t(simd_ballot(reset != 0)));
+  if (resets) return cox_segmented_warp(own, resets, initial, lane, count, carry);
+  if (simd_all(own == 0)) { carry = cox_add_bits(initial, 0); return carry; }
   ulong result = 0;
   carry = initial;
-  #pragma clang loop unroll_count(4)
-  for (ushort j = 0; j < count; ++j) {
-    auto value = cox_shuffle_bits(own, j);
-    carry = simd_shuffle(reset, j) ? value : cox_add_bits(carry, value);
-    if (lane == j) result = carry;
+  uint start = 0;
+  for (uint attempt = 0; attempt < 4; ++attempt) {
+    uint power = uint((carry >> 52) & 2047);
+    long2 increment(0);
+    bool valid = cox_lattice_increment(lane < start ? 0ul : own, int(power) - 1023, increment);
+    increment = cox_increment_prefix(increment, lane);
+    bool negative = (carry & kCoxSign) != 0;
+    long mantissa = long((carry & kCoxFraction) | (1ul << 52));
+    if (negative) mantissa = -mantissa;
+    long next = mantissa + increment[ulong(mantissa) & 1];
+    long lower = negative ? -(1l << 53) + 2 : (1l << 52) + 2;
+    long upper = negative ? -(1l << 52) - 2 : (1l << 53) - 2;
+    valid = valid && power && power != 2047 && mantissa >= lower && mantissa <= upper &&
+            next >= lower && next <= upper;
+    uint failed = uint(simd_vote::vote_t(simd_ballot(lane >= start && !valid)));
+    uint stop = failed ? min(count, ctz(failed)) : count;
+    if (stop > start) {
+      if (lane >= start && lane < stop)
+        result = (carry & ~kCoxFraction) | (ulong(negative ? -next : next) & kCoxFraction);
+      carry = cox_shuffle_bits(result, ushort(stop - 1u));
+    }
+    if (stop == count) return result;
+    carry = cox_add_bits(carry, cox_shuffle_bits(own, ushort(stop)));
+    if (lane == stop) result = carry;
+    start = stop + 1;
+    if (start == count) return result;
+  }
+  for (uint i = start; i < count; ++i) {
+    carry = cox_add_bits(carry, cox_shuffle_bits(own, ushort(i)));
+    if (lane == i) result = carry;
   }
   return result;
 }
+
 inline CoxTransform cox_build_transform(device const ulong2* input, device const float* labels,
                                         device const uint* order, uint block, uint channel,
-                                        SurvivalReal estimate, constant CoxScanParams& p, uint lane) {
+                                        SurvivalReal estimate, ulong seed, constant CoxScanParams& p, uint lane) {
+  CoxTransform result{long2(0), 0, -1, 0, 0};
+  ulong begin = ulong(block) * kCoxScanRows, end = min(begin + kCoxScanRows, ulong(p.rows));
+  // The last reset makes the outgoing carry independent of all earlier
+  // rows. The first tile likewise starts with a known seed. Resolve both
+  // here so they do not stall the serial part of the scan.
+  uint last = 0;
+  if (!channel && p.segmented) {
+    for (ulong row = begin + lane; row < end; row += 32)
+      if (cox_segment_start(labels, order, row)) last = uint(row - begin + 1);
+    last = simd_max(last);
+  }
+  if (!block || last) {
+    ulong sum = last ? input[begin + last - 1][channel] : seed;
+    for (ulong base = begin + last; base < end; base += 32) {
+      ulong own = base + lane < end ? input[base + lane][channel] : 0;
+      cox_ordered_warp(own, 0, sum, lane, uint(min(32ul, end - base)), sum);
+    }
+    result.kind = 2;
+    result.increment.x = as_type<long>(sum);
+    return result;
+  }
+
   int exponent = estimate.exponent - 1;
   bool valid = isfinite(estimate.significand.x) && estimate.significand.x != 0 &&
-                 exponent >= -1022 && exponent <= 1023;
-  bool negative = estimate.significand.x < 0, all_zero = true, has_reset = false;
-  long2 path(0, 1);
+               exponent >= -1022 && exponent <= 1023;
+  bool all_zero = true, minus_zero = true;
+  long2 carry(0);
   long low = 0, high = 0;
-  ulong zero_sign = kCoxSign, exact = 0;
-  ulong begin = ulong(block) * kCoxScanRows, end = min(begin + kCoxScanRows, ulong(p.rows));
   for (ulong base = begin; base < end; base += 32) {
     ulong row = base + lane;
-    ulong own = row < end ? input[row][channel] : 0;
-    uint reset = row < end && !channel && p.segmented && cox_segment_start(labels, order, row);
-    #pragma clang loop unroll_count(4)
-    for (ushort j = 0; j < 32; ++j) {
-      if (base + j >= end) break;
-      ulong value = cox_shuffle_bits(own, j);
-      bool restart = simd_shuffle(reset, j);
-      all_zero = all_zero && !(value & ~kCoxSign);
-      zero_sign &= value;
-      if (restart) { exact = value; has_reset = true; }
-      else if (has_reset) exact = cox_add_bits(exact, value);
-      if (valid && !has_reset) {
-        long2 increment;
-        valid = cox_lattice_increment(value, exponent, increment);
-        if (valid) {
-          path += long2(increment[ulong(path.x) & 1], increment[ulong(path.y) & 1]);
-          low = min(low, min(path.x, path.y - 1));
-          high = max(high, max(path.x, path.y - 1));
-        }
-      }
-    }
+    ulong value = row < end ? input[row][channel] : 0;
+    all_zero = all_zero && !(value & ~kCoxSign);
+    minus_zero = minus_zero && (row >= end || (value & kCoxSign));
+    long2 increment(0);
+    if (valid) valid = cox_lattice_increment(value, exponent, increment);
+    // Unlike a real-valued reduction, integer translation composition is
+    // associative. Save the extremes over *all* prefixes and both incoming
+    // parities, including the prefixes inside each SIMD group.
+    auto path = cox_compose_increments(carry, cox_increment_prefix(increment, lane));
+    low = min(low, min(path.x, path.y));
+    high = max(high, max(path.x, path.y));
+    carry = as_type<long2>(simd_broadcast(as_type<uint4>(path), 31));
   }
-  CoxTransform result{long2(0), 0, -1, exponent, 0};
-  if (has_reset) { result.kind = 2; result.increment.x = as_type<long>(exact); }
-  else if (all_zero) { result.kind = 3; result.increment.x = as_type<long>(zero_sign); }
-  else if (valid) {
+  if (simd_all(all_zero)) {
+    result.kind = 3;
+    result.increment.x = as_type<long>(simd_all(minus_zero) ? kCoxSign : 0ul);
+  } else if (simd_all(valid)) {
+    for (ushort delta = 16; delta; delta >>= 1) {
+      long2 peer = as_type<long2>(simd_shuffle_down(as_type<uint4>(long2(low, high)), delta));
+      low = min(low, peer.x);
+      high = max(high, peer.y);
+    }
     // A two-ULP guard keeps both rounded and unrounded intermediates away from
     // the boundary where the spacing changes. Include both incoming parities.
+    bool negative = estimate.significand.x < 0;
     long lower = negative ? -(1l << 53) + 2 : (1l << 52) + 2;
     long upper = negative ? -(1l << 52) - 2 : (1l << 53) - 2;
-    result.increment = path - long2(0, 1);
+    result.increment = carry;
     result.lower = lower - low;
     result.upper = upper - high;
+    result.exponent = exponent;
     result.kind = 1;
   }
   return result;
 }
+
 kernel void cox_scan_transforms(device const ulong2* input [[buffer(0)]],
                                  device const float* labels [[buffer(1)]],
                                  device const uint* order [[buffer(2)]],
@@ -209,14 +256,19 @@ kernel void cox_scan_transforms(device const ulong2* input [[buffer(0)]],
                                  device const CoxEstimate* estimates [[buffer(4)]],
                                  device CoxTransform* output [[buffer(5)]],
                                  constant CoxScanParams& p [[buffer(6)]],
-                                 uint block [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-  auto initial = seed[0];
-  CoxEstimate start{SurvivalSum{cox_estimate(initial.x), cox_estimate(initial.y)}, uint4(0)};
-  if (block) start = cox_estimate_join(start, estimates[block - 1]);
-  auto first = cox_build_transform(input, labels, order, block, 0, start.sum.value, p, lane);
-  auto second = cox_build_transform(input, labels, order, block, 1, start.sum.weight, p, lane);
-  if (!lane) { output[2 * block] = first; output[2 * block + 1] = second; }
+                                 uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  uint block = group.x, channel = group.y;
+  ulong initial = seed[0][channel];
+  auto estimate = cox_estimate(initial);
+  if (block) {
+    auto prefix = estimates[block - 1];
+    if (channel) estimate = estimate + prefix.sum.weight;
+    else estimate = prefix.reset.x ? prefix.sum.value : estimate + prefix.sum.value;
+  }
+  auto transform = cox_build_transform(input, labels, order, block, channel, estimate, initial, p, lane);
+  if (!lane) output[2 * block + channel] = transform;
 }
+
 inline CoxTransform cox_shuffle_transform(CoxTransform value, ushort lane) {
   value.increment.x = as_type<long>(cox_shuffle_bits(as_type<ulong>(value.increment.x), lane));
   value.increment.y = as_type<long>(cox_shuffle_bits(as_type<ulong>(value.increment.y), lane));
@@ -242,61 +294,104 @@ inline bool cox_apply_transform(CoxTransform t, thread ulong& sum) {
   sum = (mantissa < 0 ? kCoxSign : 0) | (ulong(power) << 52) | (magnitude & kCoxFraction);
   return true;
 }
+// Compose up to 32 tile transforms in parallel. A known reset produces
+// its own output. For a common binade, check each *incoming* mantissa
+// against its tile's certified interval before accepting any carries.
+inline bool cox_carry_batch(CoxTransform t, uint lane, uint count, ulong sum,
+                             thread ulong& incoming, thread ulong& next) {
+  if (simd_all(t.kind == 2 || lane >= count)) {
+    next = as_type<ulong>(t.increment.x);
+  } else {
+    uint power = uint((sum >> 52) & 2047);
+    if (simd_all(t.kind == 3 || lane >= count) && power != 2047 && sum != kCoxSign) {
+      incoming = next = sum;
+      return true;
+    }
+    // A nonempty interval bounds each translation by the width of
+    // one binade (2^52). Even 32 composed translations fit in int64.
+    bool use = lane < count && t.kind == 1 && t.exponent == int(power) - 1023 && t.lower <= t.upper;
+    if (!power || power == 2047 || !simd_all(use || t.kind == 3 || lane >= count)) return false;
+    long2 path = cox_increment_prefix(use ? t.increment : long2(0), lane);
+    bool negative = (sum & kCoxSign) != 0;
+    long mantissa = long((sum & kCoxFraction) | (1ul << 52));
+    if (negative) mantissa = -mantissa;
+    long after = mantissa + path[ulong(mantissa) & 1];
+    long before = cox_shuffle_up_integer(after, 1);
+    if (!lane) before = mantissa;
+    if (!simd_all(!use || (before >= t.lower && before <= t.upper))) return false;
+    next = (sum & ~kCoxFraction) | (ulong(negative ? -after : after) & kCoxFraction);
+  }
+  incoming = as_type<ulong>(simd_shuffle_up(as_type<uint2>(next), 1));
+  if (!lane) incoming = sum;
+  next = cox_shuffle_bits(next, ushort(count - 1u));
+  return true;
+}
 kernel void cox_scan_carries(device const ulong2* input [[buffer(0)]],
-                              device const float* labels [[buffer(1)]],
-                              device const uint* order [[buffer(2)]],
-                              device const ulong2* seed [[buffer(3)]],
-                              device const CoxTransform* transforms [[buffer(4)]],
-                              device ulong2* starts [[buffer(5)]],
-                              constant CoxScanParams& p [[buffer(6)]], uint lane [[thread_index_in_simdgroup]]) {
-  ulong2 sum = seed[0];
-  for (ulong base = 0; base < p.blocks; base += 32) {
-    bool valid = base + lane < p.blocks;
+                              device const ulong2* seed [[buffer(1)]],
+                              device const CoxTransform* transforms [[buffer(2)]],
+                              device ulong* starts [[buffer(3)]],
+                              constant CoxScanParams& p [[buffer(4)]],
+                              uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  // A reset fixes its tile's outgoing sum regardless of the incoming
+  // carry. Start one independent chain per such tile. The preceding
+  // chain still supplies that tile's incoming carry for the replay.
+  uint channel = p.segmented ? uint(group == 0) : group;
+  bool chain = p.segmented && !channel;
+  ulong sum = seed[0][channel], first = 0;
+  if (chain) {
+    first = group;
+    if (first == 1 && !lane) starts[0] = sum;
+    auto head = transforms[2 * (first - 1)];
+    if (head.kind != 2) return;
+    sum = as_type<ulong>(head.increment.x);
+  }
+  for (ulong base = first; base < p.blocks; base += 32) {
     CoxTransform empty{long2(0), 0, -1, 0, 0};
-    auto first = valid ? transforms[2 * (base + lane)] : empty;
-    auto second = valid ? transforms[2 * (base + lane) + 1] : empty;
-    for (ushort j = 0; j < 32 && base + j < p.blocks; ++j) {
-      if (j == lane) starts[base + j] = sum;
-      auto a = sum.x, b = sum.y;
-      bool fallback_a = !cox_apply_transform(cox_shuffle_transform(first, j), a);
-      bool fallback_b = !cox_apply_transform(cox_shuffle_transform(second, j), b);
-      sum = ulong2(a, b);
-      if (fallback_a || fallback_b) {
-        ulong begin = (base + j) * kCoxScanRows, end = min(begin + kCoxScanRows, ulong(p.rows));
-        for (ulong batch = begin; batch < end; batch += 32) {
-          ulong row = batch + lane;
-          ulong2 own = row < end ? input[row] : ulong2(0);
-          uint reset = row < end && p.segmented && cox_segment_start(labels, order, row);
-          uint count = uint(min(32ul, end - batch));
-          ulong a = sum.x, b = sum.y;
-          if (fallback_a) cox_ordered_warp(own.x, reset, sum.x, lane, count, a);
-          if (fallback_b) cox_ordered_warp(own.y, 0, sum.y, lane, count, b);
-          sum = ulong2(a, b);
-        }
+    auto local = base + lane < p.blocks ? transforms[2 * (base + lane) + channel] : empty;
+    uint count = uint(min(32ul, p.blocks - base));
+    if (chain) {
+      uint reset = uint(simd_vote::vote_t(simd_ballot(local.kind == 2)));
+      if (reset) count = ctz(reset);
+    }
+    ulong incoming, next;
+    if (count && cox_carry_batch(local, lane, count, sum, incoming, next)) {
+      if (lane < count) starts[2 * (base + lane) + channel] = incoming;
+      sum = next;
+    } else for (ushort j = 0; j < count; ++j) {
+      if (j == lane) starts[2 * (base + j) + channel] = sum;
+      if (cox_apply_transform(cox_shuffle_transform(local, j), sum)) continue;
+      ulong begin = (base + j) * kCoxScanRows, end = min(begin + kCoxScanRows, ulong(p.rows));
+      for (ulong batch = begin; batch < end; batch += 32) {
+        ulong row = batch + lane;
+        ulong own = row < end ? input[row][channel] : 0;
+        // Every reset tile was resolved by cox_build_transform.
+        cox_ordered_warp(own, 0, sum, lane, uint(min(32ul, end - batch)), sum);
       }
     }
+    if (count < 32) {
+      if (!lane) starts[2 * (base + count) + channel] = sum;
+      return;
+    }
   }
-  if (!lane) starts[p.blocks] = sum;
+  if (!lane) starts[2 * p.blocks + channel] = sum;
 }
+
 kernel void cox_scan_replay(device const ulong2* input [[buffer(0)]],
                              device const float* labels [[buffer(1)]],
                              device const uint* order [[buffer(2)]],
                              device const ulong2* starts [[buffer(3)]],
-                             device ulong2* output [[buffer(4)]],
+                             device ulong* output [[buffer(4)]],
                              constant CoxScanParams& p [[buffer(5)]],
-                             uint block [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-  ulong2 sum = starts[block];
+                             uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  uint block = group.x, channel = group.y;
+  ulong sum = starts[block][channel];
   ulong begin = ulong(block) * kCoxScanRows, end = min(begin + kCoxScanRows, ulong(p.rows));
   for (ulong base = begin; base < end; base += 32) {
     ulong row = base + lane;
-    ulong2 own = row < end ? input[row] : ulong2(0);
-    uint reset = row < end && p.segmented && cox_segment_start(labels, order, row);
+    ulong own = row < end ? input[row][channel] : 0;
+    uint reset = row < end && !channel && p.segmented && cox_segment_start(labels, order, row);
     uint count = uint(min(32ul, end - base));
-    ulong a = sum.x, b = sum.y;
-    auto x = cox_ordered_warp(own.x, reset, sum.x, lane, count, a);
-    auto y = cox_ordered_warp(own.y, 0, sum.y, lane, count, b);
-    sum = ulong2(a, b);
-    ulong2 result(x, y);
-    if (row < end) output[row] = result;
+    ulong result = cox_ordered_warp(own, reset, sum, lane, count, sum);
+    if (row < end) output[2 * row + channel] = result;
   }
 }

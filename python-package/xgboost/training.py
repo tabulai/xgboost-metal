@@ -20,6 +20,7 @@ from typing import (
     cast,
 )
 
+from . import compat
 from ._c_api import _LIB, _check_call
 from ._typing import HAS_NUMPY, BoosterParam, Callable, FPreProcCallable
 from .callback import (
@@ -28,7 +29,6 @@ from .callback import (
     EvaluationMonitor,
     TrainingCallback,
 )
-from .compat import SKLEARN_INSTALLED, XGBStratifiedKFold
 from .core import (
     Booster,
     CustomObj,
@@ -369,7 +369,7 @@ def mknfold(
     evals: Sequence[str] = (),
     fpreproc: Optional[FPreProcCallable] = None,
     stratified: Optional[bool] = False,
-    folds: Optional[XGBStratifiedKFold] = None,
+    folds: Optional["compat.XGBStratifiedKFold"] = None,
     shuffle: bool = True,
 ) -> List[CVPack]:
     """
@@ -441,7 +441,7 @@ def cv(
     *,
     nfold: int = 3,
     stratified: bool = False,
-    folds: Optional[XGBStratifiedKFold] = None,
+    folds: Optional["compat.XGBStratifiedKFold"] = None,
     metrics: Sequence[str] = (),
     obj: Optional[CustomObj] = None,
     maximize: Optional[bool] = None,

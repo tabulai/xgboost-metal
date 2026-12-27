@@ -22,6 +22,16 @@ else:
 if TYPE_CHECKING:
     import pandas as pd
     import pyarrow as pa
+    from sklearn.model_selection import StratifiedKFold as XGBStratifiedKFold  # noqa: F401 - re-exported lazily at runtime
+
+    from ._sklearn_compat import (  # noqa: F401 - re-exported lazily at runtime
+        SKLEARN_INSTALLED,
+        XGBClassifierBase,
+        XGBModelBase,
+        XGBRegressorBase,
+        _sklearn_Tags,
+        _sklearn_version,
+    )
 
 
 def py_str(x: bytes | None) -> str:
@@ -41,40 +51,37 @@ def lazy_isinstance(instance: Any, module: str, name: str) -> bool:
     return is_same_module and has_same_name
 
 
-# sklearn
-try:
-    from sklearn import __version__ as _sklearn_version
-    from sklearn.base import BaseEstimator as XGBModelBase
-    from sklearn.base import ClassifierMixin as XGBClassifierBase
-    from sklearn.base import RegressorMixin as XGBRegressorBase
-    from sklearn.model_selection import StratifiedKFold as XGBStratifiedKFold
+# Keep the public compatibility aliases available without importing scikit-learn
+# (and its dependencies) on the core train/predict path.
+_SKLEARN_NAMES = (
+    "SKLEARN_INSTALLED",
+    "XGBClassifierBase",
+    "XGBModelBase",
+    "XGBRegressorBase",
+    "XGBStratifiedKFold",
+    "_sklearn_Tags",
+    "_sklearn_version",
+)
 
-    # sklearn.utils Tags types can be imported unconditionally once
-    # xgboost's minimum scikit-learn version is 1.6 or higher
-    try:
-        from sklearn.utils import Tags as _sklearn_Tags
-    except ImportError:
-        _sklearn_Tags = object
 
-    SKLEARN_INSTALLED = True
+def __getattr__(name: str) -> Any:
+    if name not in _SKLEARN_NAMES:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    if name == "XGBStratifiedKFold":
+        try:
+            from sklearn.model_selection import StratifiedKFold as value
+        except ImportError:
+            value = None
+    else:
+        from . import _sklearn_compat
 
-except ImportError:
-    SKLEARN_INSTALLED = False
+        value = getattr(_sklearn_compat, name)
+    globals()[name] = value
+    return value
 
-    # used for compatibility without sklearn
-    class XGBModelBase:  # type: ignore[no-redef]
-        """Dummy class for sklearn.base.BaseEstimator."""
 
-    class XGBClassifierBase:  # type: ignore[no-redef]
-        """Dummy class for sklearn.base.ClassifierMixin."""
-
-    class XGBRegressorBase:  # type: ignore[no-redef]
-        """Dummy class for sklearn.base.RegressorMixin."""
-
-    XGBStratifiedKFold = None
-
-    _sklearn_Tags = object
-    _sklearn_version = object
+def __dir__() -> list[str]:
+    return sorted(set(globals()).union(_SKLEARN_NAMES))
 
 
 _logger = logging.getLogger(__name__)

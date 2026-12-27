@@ -1,4 +1,5 @@
 #include "metalgb/engine.hpp"
+#include <cstring>
 #include <iomanip>
 #include <sstream>
 
@@ -56,6 +57,41 @@ std::vector<float> Learner::drop_trees() {
   auto masked = tree_weights_;
   for (auto t : dropped_trees_) masked[t] = 0;
   return masked;
+}
+
+u32 Learner::encode_dropout_prediction(Command& command, Matrix const& data, Buffer const& output) {
+  auto& cache = dropout_cache_;
+  if (cache.matrix.lock().get() != &data || cache.generation != data.generation) {
+    cache = {data.weak_from_this(), data.generation, {}, 0};
+  }
+  // Bound the cache even on long runs. The suffix beyond the limit is
+  // traversed directly. Only copy the prefix from completed commands.
+  auto limit = std::min<std::size_t>(256u << 20, Runtime::get().recommended_working_set() / 64);
+  auto stride = checked_product(data.rows, sizeof(float));
+  auto count = std::min(forest_size_, limit / stride);
+  if (!cache.leaves || cache.leaves.size() < count * stride) {
+    auto capacity = std::max({16 * stride, count * stride, 2 * cache.leaves.size()});
+    auto grown = Buffer::for_overwrite(count ? std::min(capacity, limit) : 0);
+    if (cache.trees) std::memcpy(grown.data(), cache.leaves.data(), cache.trees * stride);
+    cache.leaves = std::move(grown);
+  }
+  auto masked = drop_trees();
+  auto weights = masked.empty() ? forest_weights_ : Buffer(masked.data(), masked.size() * sizeof(float));
+  auto const& margins = data.get_info("base_margin");
+  require(margins.empty() || margins.size() == checked_product(data.rows, groups),
+          "base_margin shape must match rows and output groups.");
+  auto input = data.data_for_categories(categories);
+  auto const* sparse = data.sparse_.get();
+  DropoutPrediction args{{data.rows, data.cols, groups, static_cast<u32>(forest_size_), 0, rounds,
+                          objective(), 1, static_cast<u32>(!margins.empty()), groups, 1, 0},
+                         cache.trees, static_cast<u32>(count), u32(sparse != nullptr)};
+  // Metal requires bindings for both CSR arguments even for a dense row.
+  command.dispatch("predict_dropout",
+                   {input, forest_nodes_, forest_trees_, base_buffer_, data.margins,
+                    output, forest_categories_, weights, cache.leaves, sparse ? sparse->csr_row_ptr : input,
+                    sparse ? sparse->csr_col_idx : input},
+                   args, {div_up(data.rows, 256), groups, 1});
+  return static_cast<u32>(count);
 }
 
 void Learner::normalize_trees(std::size_t added) {

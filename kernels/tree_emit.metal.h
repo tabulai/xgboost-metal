@@ -5,7 +5,7 @@
 // Node bytes with this table before publishing the tree.
 
 constant uint kTreeEmitThreads = 256;
-constant uint kTreeEmitNodes = 2048;
+constant uint kTreeEmitNodes = 4 * kTreeDriverSlots;
 constant uint kTreeEmitSplitWords = 24;
 constant uint kTreeEmitNodeWords = 12;
 
@@ -78,7 +78,6 @@ inline void tree_emit_nodes_body(device const TreeDriverState* state,
                                  constant TreeEmitParams& p,
                                  uint tid, uint threads, uint simd, uint simds, uint lane,
                                  threadgroup ushort* parent_of,
-                                 threadgroup ushort* first_child,
                                  threadgroup uint* totals) {
   TreeDriverState s = state[0];
   uint capacity = min(p.node_capacity, kTreeEmitNodes);
@@ -103,23 +102,25 @@ inline void tree_emit_nodes_body(device const TreeDriverState* state,
     if (lane < simds) totals[lane] = scanned;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint created = 1 + 2 * (totals[simd] + prefix);
-  if (!tid) parent_of[0] = 0xffffu;
+  // Siblings share a parent. Replay the local expansion prefix in the
+  // second loop instead of keeping another per-node table for left children.
+  uint first = 1 + 2 * (totals[simd] + prefix);
+  uint created = first;
   for (uint id = begin; id < end; ++id) {
     if (!(flags[id] & kTreeDriverExpanded)) continue;
     uint left = created;
     created += 2;
     if (left + 1 >= count) continue;
-    first_child[id] = ushort(left);
-    parent_of[left] = parent_of[left + 1] = ushort(id);
+    parent_of[left >> 1] = ushort(id);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+  created = first;
   uint eta = as_type<uint>(p.eta);
   for (uint id = begin; id < end; ++id) {
     uint node[kTreeEmitNodeWords] = {0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0, 0, 0, 0, 0, 0, 0, 0};
     uint status = flags[id];
     if (id) {
-      uint parent = parent_of[id];
+      uint parent = parent_of[(id - 1u) >> 1];
       if (parent < id) {
         device const uint* split = history + ulong(parent) * kTreeEmitSplitWords;
         bool left = id & 1u;
@@ -133,8 +134,9 @@ inline void tree_emit_nodes_body(device const TreeDriverState* state,
     if (status & kTreeDriverEvaluated) {
       device const uint* split = history + ulong(id) * kTreeEmitSplitWords;
       node[6] = split[11];                                       // total Hessian
-      if ((status & kTreeDriverExpanded) && first_child[id] + 1u < count) {
-        uint left = first_child[id];
+      if ((status & kTreeDriverExpanded) && created + 1u < count) {
+        uint left = created;
+        created += 2;
         node[0] = left;
         node[1] = left + 1;
         node[2] = split[6];                                      // feature
@@ -162,11 +164,10 @@ kernel void tree_emit_nodes(device const TreeDriverState* state [[buffer(0)]],
                             uint simd [[simdgroup_index_in_threadgroup]],
                             uint simds [[simdgroups_per_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup ushort parent_of[kTreeEmitNodes];
-  threadgroup ushort first_child[kTreeEmitNodes];
+  threadgroup ushort parent_of[kTreeEmitNodes / 2];
   threadgroup uint totals[kTreeEmitThreads / 32];
   tree_emit_nodes_body<false>(state, flags, history, nodes, meta, p, tid, threads, simd, simds, lane,
-                              parent_of, first_child, totals);
+                              parent_of, totals);
 }
 
 kernel void tree_emit_nodes_batch(device const TreeDriverState* state [[buffer(0)]],
@@ -180,9 +181,8 @@ kernel void tree_emit_nodes_batch(device const TreeDriverState* state [[buffer(0
                                   uint simd [[simdgroup_index_in_threadgroup]],
                                   uint simds [[simdgroups_per_threadgroup]],
                                   uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup ushort parent_of[kTreeEmitNodes];
-  threadgroup ushort first_child[kTreeEmitNodes];
+  threadgroup ushort parent_of[kTreeEmitNodes / 2];
   threadgroup uint totals[kTreeEmitThreads / 32];
   tree_emit_nodes_body<true>(state, flags, history, nodes, meta, p, tid, threads, simd, simds, lane,
-                             parent_of, first_child, totals);
+                             parent_of, totals);
 }

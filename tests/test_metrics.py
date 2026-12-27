@@ -4,6 +4,142 @@ import numpy as np
 import pytest
 import xgboost as xgb
 
+from test_gpu_tree import assert_identical, profile, snapshot
+
+
+@pytest.mark.parametrize("classes,radix", [(2, 1), (3, 1), (2, 0)])
+def test_batched_evaluation_preserves_early_stopping_and_predictions(classes, radix):
+    rng = np.random.default_rng(8913)
+    X = rng.normal(size=(18433, 9)).astype(np.float32)
+    y = np.argmax(X[:, :classes], axis=1)
+    weights = rng.uniform(0, 2, len(y)).astype(np.float32)
+    if classes == 2:
+        params = dict(objective="binary:logistic", eval_metric=["logloss", "auc", "error", "aucpr"])
+    else:
+        params = dict(objective="multi:softmax", num_class=classes,
+                      eval_metric=["mlogloss", "aucpr", "merror", "auc"])
+
+    def run(batch):
+        train = xgb.DMatrix(X, label=y, weight=weights)
+        valid = xgb.DMatrix(X[:2049], label=(y[:2049] + 1) % classes)
+        history = {}
+        model = xgb.train(dict(**params, max_depth=3, metal_eval_batch=batch, metal_auc_radix=radix),
+                          train, num_boost_round=20, evals=[(train, "train"), (valid, "valid")],
+                          evals_result=history, early_stopping_rounds=3, verbose_eval=False)
+        stats = profile(model)
+        return history, model.best_iteration, stats, snapshot(model, [train, valid])
+
+    control, actual = run(0), run(1)
+    assert control[:2] == actual[:2]
+    assert actual[2]["command_buffers"] < control[2]["command_buffers"]
+    assert_identical(control[3], actual[3])
+
+
+def test_invalid_metric_data_does_not_publish_an_unfinished_prediction():
+    rng = np.random.default_rng(319)
+    X = rng.normal(size=(8293, 5)).astype(np.float32)
+    y = (X[:, 0] > 0).astype(np.float32)
+    train = xgb.DMatrix(X, label=y)
+    model = xgb.Booster(dict(objective="binary:logistic", base_score=0.5, eval_metric=["logloss", "auc"]), [train])
+    model.update(train, 0)
+    assert profile(model)["tuning"]["prediction_cache_deferred"] == 1
+    train.set_label(y + 2)
+    with pytest.raises(xgb.core.XGBoostError, match="AUC labels"):
+        model.eval(train)
+    train.set_label(y)
+    fresh = xgb.DMatrix(X, label=y)
+    assert model.eval(train) == model.eval(fresh)
+    np.testing.assert_array_equal(model.predict(train, output_margin=True), model.predict(fresh, output_margin=True))
+
+
+@pytest.mark.parametrize("classes", [2, 3])
+def test_evaluation_rechecks_replaced_labels(classes):
+    rng = np.random.default_rng(274)
+    X = rng.standard_normal((1025, 6), dtype=np.float32)
+    y = X[:, :classes].argmax(axis=1)
+    a, b = xgb.DMatrix(X, label=y), xgb.DMatrix(X[::-1].copy(), label=y[::-1].copy())
+    if classes == 2:
+        params = dict(objective="binary:logistic", eval_metric=["auc", "aucpr"])
+        error = "AUC labels"
+    else:
+        params = dict(objective="multi:softprob", num_class=classes, eval_metric="mlogloss")
+        error = "Multiclass evaluation label"
+    model = xgb.train(params, a, 3)
+    datasets = [(a, "train"), (b, "valid")]
+    expected = model.eval_set(datasets)
+    assert model.eval_set(datasets) == expected
+    for matrix, original in ((a, y), (b, y[::-1].copy())):
+        bad = original.copy()
+        bad[-1] = classes
+        matrix.set_label(bad)
+        for _ in range(2):
+            with pytest.raises(xgb.core.XGBoostError, match=error):
+                model.eval_set(datasets)
+        matrix.set_label(original)
+        assert model.eval_set(datasets) == expected
+
+
+@pytest.mark.parametrize("kind", ["dense", "sparse", "quantile"])
+@pytest.mark.parametrize("order", ["validation", "validation-first", "training-first"])
+@pytest.mark.parametrize("classes", [2, 3])
+def test_incremental_validation_uses_its_own_rows(kind, order, classes):
+    from scipy.sparse import csr_matrix
+
+    rng = np.random.default_rng(184)
+    X = rng.standard_normal((20153, 23), dtype=np.float32)
+    y = X[:, :classes].argmax(axis=1)
+    if kind == "sparse":
+        X[rng.random(X.shape) < 0.89] = 0
+        X = csr_matrix(X)
+    params = dict(max_depth=3, max_bin=64, seed=7)
+    if classes == 2:
+        params.update(objective="binary:logistic", eval_metric=["logloss", "auc"])
+    else:
+        params.update(objective="multi:softprob", num_class=classes, eval_metric=["mlogloss", "merror"])
+
+    def run(batch):
+        matrix = xgb.QuantileDMatrix if kind == "quantile" else xgb.DMatrix
+        opts = dict(max_bin=64) if kind == "quantile" else {}
+        train = matrix(X[:17000], label=y[:17000], **opts)
+        if kind == "quantile":
+            opts["ref"] = train
+        valid = matrix(X[17000:], label=y[17000:], **opts)
+        evals = [(valid, "valid")]
+        if order != "validation":
+            evals.insert(0 if order == "training-first" else 1, (train, "train"))
+        history = {}
+        model = xgb.train(dict(**params, metal_eval_batch=batch), train, 9, evals=evals,
+                          evals_result=history, early_stopping_rounds=3, verbose_eval=False)
+        return history, model.best_iteration, profile(model), snapshot(model, [train, valid])
+
+    control, actual = run(0), run(1)
+    assert control[:2] == actual[:2]
+    assert actual[2]["command_buffers"] < control[2]["command_buffers"]
+    assert_identical(control[3], actual[3])
+
+
+def test_validation_retry_and_skipped_round():
+    rng = np.random.default_rng(4941)
+    X = rng.standard_normal((20017, 9), dtype=np.float32)
+    y = (X[:, 0] > X[:, 1]).astype(np.float32)
+    train = xgb.DMatrix(X[1024:], label=y[1024:])
+    valid = xgb.DMatrix(X[:1024], label=y[:1024])
+    other = xgb.DMatrix(X[:1024], label=y[:1024])
+    model = xgb.Booster(dict(objective="binary:logistic", eval_metric="auc", base_score=0.35), [train])
+    model.update(train, 0)
+    model.eval(valid)
+    model.update(train, 1)
+    valid.set_label(y[:1024] + 2)
+    with pytest.raises(xgb.core.XGBoostError, match="AUC labels"):
+        model.eval(valid)
+    valid.set_label(y[:1024])
+    assert model.eval(valid) == model.eval(other)
+    model.update(train, 2)
+    model.update(train, 3)
+    assert model.eval(valid) == model.eval(other)
+    np.testing.assert_array_equal(model.predict(valid), model.predict(xgb.DMatrix(X[:1024])))
+
+
 @pytest.mark.parametrize("objective,metrics", [
     ("reg:squarederror", ["rmse", "mae", "mape"]),
     ("reg:squaredlogerror", ["rmsle"]),

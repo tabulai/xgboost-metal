@@ -30,7 +30,9 @@ inline ulong split_stat_value_bits_fast(long value, float scale) {
   // This is deliberately the original scale decoding and scaling operation.
   uint bits = as_type<uint>(scale), power = (bits >> 23) & 255;
   int exponent = power ? int(power) - 127 : 31 - int(clz(bits & 0x7fffffu)) - 149;
-  return cox_scale_bits(split_stat_integer_bits_fast(value), -exponent);
+  // RN64(int64) has exponent 0..63. A float scale shifts it by at
+  // most 149, so the binary64 result is always finite and normal.
+  return split_stat_integer_bits_fast(value) - (ulong(exponent) << 52);
 }
 
 inline ulong2 scalar_histogram_sum_fast(long2 value, float2 scale) {
@@ -45,7 +47,7 @@ template <bool FastWeight, bool FastGain>
 inline void consider_split_stats_fast(thread Split& best, long2 left_int, long2 right_int,
                                      float2 scale, float threshold, uint default_left,
                                      uint feature, int monotone, float2 bounds,
-                                     float parent_gain, constant SplitParams& p) {
+                                     ulong parent_gain, constant SplitParams& p) {
   auto left = scalar_histogram_sum_fast(left_int, scale);
   auto right = scalar_histogram_sum_fast(right_int, scale);
   if (!scalar_valid_hessian(left.y, p.min_child_weight) ||
@@ -54,7 +56,7 @@ inline void consider_split_stats_fast(thread Split& best, long2 left_int, long2 
   float rw = FastWeight ? scalar_weight_fast(right, p, bounds) : scalar_weight(right, p, bounds);
   if ((monotone > 0 && !fp32_less_equal(lw, rw)) ||
       (monotone < 0 && !fp32_greater_equal(lw, rw))) return;
-  float gain = hist_loss_change(left, right, left_int + right_int, scale, lw, rw, bounds, p);
+  float gain = hist_loss_change(left, right, parent_gain, lw, rw, bounds, p);
   if (gain > best.gain) {
     best.gain = gain; best.threshold = threshold; best.feature = feature;
     best.default_left = default_left;

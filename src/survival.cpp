@@ -12,9 +12,14 @@ SurvivalParams Learner::aft_parameters(u32 rows) const {
           1, rounds, 0};
 }
 
-Buffer Learner::survival_order(Command& command, Matrix const& data) {
+Buffer Learner::cached_survival_order(Matrix const& data) const {
   for (auto const& entry : survival_orders_)
     if (entry.matrix.lock().get() == &data && entry.generation == data.generation) return entry.indices;
+  return {};
+}
+
+Buffer Learner::survival_order(Command& command, Matrix const& data) {
+  if (auto cached = cached_survival_order(data)) return cached;
   std::erase_if(survival_orders_, [&](auto const& entry) {
     auto matrix = entry.matrix.lock();
     return !matrix || matrix.get() == &data;
@@ -68,16 +73,21 @@ void Learner::survival_gradients(Command& command, Matrix const& data, Buffer co
     return;
   }
   auto order = survival_order(command, data);
-  Buffer inputs(checked_product(data.rows, 2 * sizeof(std::uint64_t)));
-  Buffer increments(inputs.size()), terms(inputs.size()), zero(2 * sizeof(u64)), risk_seed(zero.size());
+  CoxScratch scratch{integer("metal_round_buffers", 1) ? &round_buffers_.cox : nullptr};
+  auto inputs = scratch.take(checked_product(data.rows, 2 * sizeof(u64)));
+  auto terms = scratch.take(inputs.size());
+  auto zero = scratch.take(2 * sizeof(u64));
+  auto risk_seed = scratch.take(zero.size());
   command.zero(zero);
   command.dispatch("cox_exact_inputs", {prediction, order, inputs}, data.rows, {div_up(data.rows, 256), 1, 1});
-  auto prefix = cox_ordered_scan(command, inputs, data.labels, order, zero, data.rows, true);
-  command.dispatch("cox_risk_increments", {prefix, data.labels, order, increments, risk_seed}, data.rows,
+  // Only the original inputs and one pair of full-length vectors need to
+  // coexist. Increments and terms, and all three scan outputs, alternate.
+  auto prefix = cox_ordered_scan(command, inputs, data.labels, order, zero, data.rows, true, scratch);
+  command.dispatch("cox_risk_increments", {prefix, data.labels, order, terms, risk_seed}, data.rows,
                    {div_up(data.rows, 256), 1, 1});
-  auto risks = cox_ordered_scan(command, increments, data.labels, order, risk_seed, data.rows, false);
+  auto risks = cox_ordered_scan(command, terms, data.labels, order, risk_seed, data.rows, false, scratch);
   command.dispatch("cox_exact_terms", {risks, data.labels, order, terms}, data.rows, {div_up(data.rows, 256), 1, 1});
-  auto cumulative = cox_ordered_scan(command, terms, data.labels, order, zero, data.rows, false);
+  auto cumulative = cox_ordered_scan(command, terms, data.labels, order, zero, data.rows, false, scratch);
   command.dispatch("cox_exact_gradients", {inputs, cumulative, data.labels, data.weights, order, gradient},
                    data.rows, {div_up(data.rows, 256), 1, 1});
 }

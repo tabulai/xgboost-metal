@@ -16,7 +16,7 @@ import warnings
 import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from functools import wraps
+from functools import lru_cache, wraps
 from inspect import Parameter, signature
 from types import EllipsisType
 from typing import (
@@ -294,10 +294,48 @@ def c_array(
     return (ctype * len(values))(*values)
 
 
+@lru_cache(maxsize=64, typed=True)
+def _prediction_config(
+    kind: int, training: bool, begin: int, end: int, strict_shape: bool, proba: bool
+) -> bytes:
+    """Reuse only immutable serialized options, never input or prediction data."""
+    return make_jcargs(
+        type=kind,
+        training=training,
+        iteration_begin=begin,
+        iteration_end=end,
+        strict_shape=strict_shape,
+        metal_proba=proba,
+    )
+
+
+def _prediction_type(
+    margin: bool, contribs: bool, interactions: bool, approx: bool, leaf: bool
+) -> int:
+    if sum((bool(margin), bool(contribs), bool(interactions), bool(leaf))) > 1:
+        raise ValueError("One type of prediction at a time.")
+    if contribs:
+        return 3 if approx else 2
+    if interactions:
+        return 5 if approx else 4
+    if leaf:
+        return 6
+    return 1 if margin else 0
+
+
 def _prediction_output(
     shape: CNumericPtr, dims: c_bst_ulong, predts: CFloatPtr, is_cuda: bool
 ) -> NumpyOrCupy:
     arr_shape = tuple(int(shape[i]) for i in range(dims.value))
+    if not is_cuda and HAS_NUMPY and np is not None:
+        # The C API returns contiguous float32 in shared memory. Copy it
+        # directly into the caller's array before the next API call.
+        out = np.empty(arr_shape, dtype=np.float32)
+        if out.nbytes:
+            if not predts:
+                raise RuntimeError("Missing prediction buffer")
+            ctypes.memmove(out.ctypes.data, predts, out.nbytes)
+        return out
     dt: Any = np.float32 if (HAS_NUMPY and np is not None) else "float32"
     array = from_array_interface(
         make_array_interface(predts, arr_shape, dt, is_cuda)
@@ -1172,15 +1210,16 @@ class DMatrix:  # pylint: disable=too-many-instance-attributes,too-many-public-m
         .. versionadded:: 1.7.0
 
         """
+        rows, cols, nnz = self.num_row(), self.num_col(), self.num_nonmissing()
         if HAS_NUMPY and np is not None:
-            indptr = np.empty(self.num_row() + 1, dtype=np.uint64)
-            indices = np.empty(self.num_nonmissing(), dtype=np.uint32)
-            data = np.empty(self.num_nonmissing(), dtype=np.float32)
+            indptr = np.empty(rows + 1, dtype=np.uint64)
+            indices = np.empty(nnz, dtype=np.uint32)
+            data = np.empty(nnz, dtype=np.float32)
 
             c_indptr = indptr.ctypes.data_as(ctypes.POINTER(c_bst_ulong))
             c_indices = indices.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32))
             c_data = data.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-            config = from_pystr_to_cstr(json.dumps({}))
+            config = from_pystr_to_cstr("{}")
 
             _check_call(
                 _LIB.XGDMatrixGetDataAsCSR(self.handle, config, c_indptr, c_indices, c_data)
@@ -1188,31 +1227,30 @@ class DMatrix:  # pylint: disable=too-many-instance-attributes,too-many-public-m
             try:
                 import scipy.sparse
 
-                return scipy.sparse.csr_matrix(
-                    (data, indices, indptr), shape=(self.num_row(), self.num_col())
-                )
+                # SciPy uses signed indices. Every column index fits in
+                # int32 on these shapes, so we can reuse the C output.
+                if max(rows, cols, nnz) <= np.iinfo(np.int32).max:
+                    indices = indices.view(np.int32)
+                    indptr = indptr.astype(np.int32)
+                return scipy.sparse.csr_matrix((data, indices, indptr), shape=(rows, cols))
             except ImportError:
                 from ._sparse import CSRMatrix
 
-                return CSRMatrix(
-                    (data, indices, indptr), shape=(self.num_row(), self.num_col())
-                )
+                return CSRMatrix((data, indices, indptr), shape=(rows, cols))
 
         from ._sparse import CSRMatrix
 
-        indptr_m = MetalArray.empty((self.num_row() + 1,), dtype="int64")
-        indices_m = MetalArray.empty((self.num_nonmissing(),), dtype="int32")
-        data_m = MetalArray.empty((self.num_nonmissing(),), dtype="float32")
+        indptr_m = MetalArray.empty((rows + 1,), dtype="int64")
+        indices_m = MetalArray.empty((nnz,), dtype="int32")
+        data_m = MetalArray.empty((nnz,), dtype="float32")
         c_indptr = ctypes.cast(indptr_m.data_ptr, ctypes.POINTER(c_bst_ulong))
         c_indices = ctypes.cast(indices_m.data_ptr, ctypes.POINTER(ctypes.c_uint32))
         c_data = ctypes.cast(data_m.data_ptr, ctypes.POINTER(ctypes.c_float))
-        config = from_pystr_to_cstr(json.dumps({}))
+        config = from_pystr_to_cstr("{}")
         _check_call(
             _LIB.XGDMatrixGetDataAsCSR(self.handle, config, c_indptr, c_indices, c_data)
         )
-        return CSRMatrix(
-            (data_m, indices_m, indptr_m), shape=(self.num_row(), self.num_col())
-        )
+        return CSRMatrix((data_m, indices_m, indptr_m), shape=(rows, cols))
 
     def get_quantile_cut(self) -> Tuple[Any, Any]:
         """Get quantile cuts for quantization.
@@ -1847,14 +1885,17 @@ class Booster:
 
         if isinstance(model_file, Booster):
             assert self.handle is not None
-            # We use the pickle interface for getting memory snapshot from
-            # another model, and load the snapshot with this booster.
-            state = model_file.__getstate__()
-            handle = state["handle"]
-            del state["handle"]
-            ptr = (ctypes.c_char * len(handle)).from_buffer(handle)
-            length = c_bst_ulong(len(handle))
-            _check_call(_LIB.XGBoosterUnserializeFromBuffer(self.handle, ptr, length))
+            if type(model_file) is Booster and hasattr(_LIB, "XGBoosterMetalCopy"):
+                _check_call(_LIB.XGBoosterMetalCopy(model_file.handle, self.handle))
+                state = model_file.__dict__.copy()
+                del state["handle"]
+            else:
+                # Respect subclasses that customize their pickle snapshot.
+                state = model_file.__getstate__()
+                handle = state.pop("handle")
+                ptr = (ctypes.c_char * len(handle)).from_buffer(handle)
+                length = c_bst_ulong(len(handle))
+                _check_call(_LIB.XGBoosterUnserializeFromBuffer(self.handle, ptr, length))
             self.__dict__.update(state)
         elif isinstance(model_file, (str, os.PathLike, bytearray)):
             self.load_model(model_file)
@@ -1863,7 +1904,11 @@ class Booster:
         else:
             raise TypeError("Unknown type:", model_file)
 
-        params = params or {}
+        if not params:
+            if cache or model_file is not None:
+                self._set_params([("validate_parameters", "True")])
+            return
+
         params_processed = _configure_metrics(params.copy())
         params_processed = self._configure_constraints(params_processed)
         if isinstance(params_processed, list):
@@ -1875,8 +1920,7 @@ class Booster:
             prepared = self._prepare_parameters(params_processed.items())
         else:
             prepared = self._prepare_parameters(params_processed)
-        if cache or model_file is not None or params:
-            self._set_params(prepared)
+        self._set_params(prepared)
 
     @staticmethod
     def _prepare_parameters(params: Iterable[Tuple[str, Any]]) -> List[Tuple[str, str]]:
@@ -1893,10 +1937,16 @@ class Booster:
         return prepared
 
     def _set_params(self, params: List[Tuple[str, str]]) -> None:
-        if params:
-            _check_call(
-                _LIB.XGBoosterSetParams(self.handle, make_jcargs(params=params))
-            )
+        if not params:
+            return
+        if len(params) == 1:
+            # A single assignment can skip both JSON conversions. Keep the
+            # length-aware batch API for strings with embedded NULs.
+            key, value = params[0]
+            if isinstance(key, str) and "\0" not in key and "\0" not in value:
+                _check_call(_LIB.XGBoosterSetParam(self.handle, c_str(key), c_str(value)))
+                return
+        _check_call(_LIB.XGBoosterSetParams(self.handle, make_jcargs(params=params)))
 
     def _transform_monotone_constrains(
         self, value: Union[Dict[str, int], str, Tuple[int, ...]]
@@ -2610,31 +2660,14 @@ class Booster:
         if not isinstance(data, DMatrix):
             raise TypeError("Expecting data to be a DMatrix object, got: ", type(data))
         if validate_features:
-            fn = data.feature_names
-            self._validate_features(fn)
-        args: Dict[str, Any] = {
-            "type": 0,
-            "training": training,
-            "iteration_begin": int(iteration_range[0]),
-            "iteration_end": int(iteration_range[1]),
-            "strict_shape": strict_shape,
-        }
-        if _metal_proba:
-            args["metal_proba"] = True
-
-        def assign_type(t: int) -> None:
-            if args["type"] != 0:
-                raise ValueError("One type of prediction at a time.")
-            args["type"] = t
-
-        if output_margin:
-            assign_type(1)
-        if pred_contribs:
-            assign_type(2 if not approx_contribs else 3)
-        if pred_interactions:
-            assign_type(4 if not approx_contribs else 5)
-        if pred_leaf:
-            assign_type(6)
+            self._validate_dmatrix_features(data)
+        kind = _prediction_type(
+            output_margin, pred_contribs, pred_interactions, approx_contribs, pred_leaf
+        )
+        args = _prediction_config(
+            kind, training, int(iteration_range[0]), int(iteration_range[1]),
+            strict_shape, bool(_metal_proba),
+        )
         preds = ctypes.POINTER(ctypes.c_float)()
         shape = ctypes.POINTER(c_bst_ulong)()
         dims = c_bst_ulong()
@@ -2642,7 +2675,7 @@ class Booster:
             _LIB.XGBoosterPredictFromDMatrix(
                 self.handle,
                 data.handle,
-                from_pystr_to_cstr(json.dumps(args)),
+                args,
                 ctypes.byref(shape),
                 ctypes.byref(dims),
                 ctypes.byref(preds),
@@ -2673,32 +2706,14 @@ class Booster:
         if not isinstance(data, DMatrix):
             raise TypeError("Expecting data to be a DMatrix object, got: ", type(data))
         if validate_features:
-            fn = data.feature_names
-            self._validate_features(fn)
-        args: Dict[str, Any] = {
-            "type": 0,
-            "training": training,
-            "iteration_begin": int(iteration_range[0]),
-            "iteration_end": int(iteration_range[1]),
-            "strict_shape": strict_shape,
-        }
-        if _metal_proba:
-            args["metal_proba"] = True
-
-        def assign_type(t: int) -> None:
-            if args["type"] != 0:
-                raise ValueError("One type of prediction at a time.")
-            args["type"] = t
-
-        if output_margin:
-            assign_type(1)
-        if pred_contribs:
-            assign_type(2 if not approx_contribs else 3)
-        if pred_interactions:
-            assign_type(4 if not approx_contribs else 5)
-        if pred_leaf:
-            assign_type(6)
-
+            self._validate_dmatrix_features(data)
+        kind = _prediction_type(
+            output_margin, pred_contribs, pred_interactions, approx_contribs, pred_leaf
+        )
+        args = _prediction_config(
+            kind, training, int(iteration_range[0]), int(iteration_range[1]),
+            strict_shape, bool(_metal_proba),
+        )
         mv = memoryview(out)
         if mv.readonly:
             raise ValueError("Output buffer for predict_to_buffer must be writable.")
@@ -2725,7 +2740,7 @@ class Booster:
             _LIB.XGBoosterPredictToBuffer(
                 self.handle,
                 data.handle,
-                from_pystr_to_cstr(json.dumps(args)),
+                args,
                 out_ptr,
                 c_bst_ulong(capacity),
                 ctypes.byref(shape),
@@ -3325,16 +3340,13 @@ class Booster:
             )
         )
         features_arr = from_cstr_to_pystr(features, n_out_features)
+        if not features_arr:
+            return {}
+        if out_dim.value == 1:
+            # ctypes materializes the scalar scores as Python floats.
+            return dict(zip(features_arr, scores[: n_out_features.value]))
         scores_arr = _prediction_output(shape, out_dim, scores, False)
-
-        results: Dict[str, Union[float, List[float]]] = {}
-        if len(scores_arr.shape) > 1 and scores_arr.shape[1] > 1:
-            for feat, score in zip(features_arr, scores_arr):
-                results[feat] = [float(s) for s in score]
-        else:
-            for feat, score in zip(features_arr, scores_arr):
-                results[feat] = float(score)
-        return results
+        return dict(zip(features_arr, scores_arr.tolist()))
 
     # pylint: disable=too-many-locals, too-many-statements
     def trees_to_dataframe(self, fmap: PathLike = "") -> PdDataFrame:
@@ -3355,7 +3367,7 @@ class Booster:
         if not is_pandas_available():
             raise ImportError("pandas must be available to use this method.")
 
-        from pandas import DataFrame
+        from pandas import DataFrame, array
 
         model = json.loads(self.save_raw(raw_format="json"))
         gbm = model["learner"]["gradient_booster"]
@@ -3371,12 +3383,14 @@ class Booster:
                 " `Booster.feature_names` and `Booster.feature_types` by default.",
                 FutureWarning,
             )
-        fnames = dict(enumerate(self.feature_names or []))
-        ftypes = dict(enumerate(self.feature_types or []))
+        learner = model["learner"]
+        fnames = dict(enumerate(learner["feature_names"]))
+        ftypes = dict(enumerate(learner["feature_types"]))
 
         tree_ids: List[int] = []
         target_ids: List[Optional[int]] = []
         node_ids: List[int] = []
+        ids: List[str] = []
         fids: List[str] = []
         splits: List[float | None] = []
         categories: List[None | List[int]] = []
@@ -3413,24 +3427,32 @@ class Booster:
             ):
                 node_cats[nidx] = tree["categories"][beg : beg + size]
 
-            # Depth-first traversal from the root so that pruned/deleted nodes, which
-            # remain in the arrays but are unreachable, are skipped.
+            # Mark the reachable nodes first. Iterating the marks in node order
+            # skips pruned nodes and emits the final (tree, node, target) order
+            # without sorting or copying the assembled DataFrame.
+            reachable = bytearray(len(left))
             stack = [0]
             while stack:
                 nid = stack.pop()
-                if left[nid] == -1:  # leaf
+                reachable[nid] = 1
+                if left[nid] >= 0:
+                    stack.append(left[nid])
+                    stack.append(right[nid])
+            names = [f"{tid}-{i}" for i in range(len(left))]
+            for nid, active in enumerate(reachable):
+                if not active:
+                    continue
+                if left[nid] < 0:  # leaf
                     if is_vector:
                         assert leaf_weights is not None
                         beg = right[nid] * size_leaf_vector
-                        leaf_rows = list(
-                            enumerate(
-                                float(v)
-                                for v in leaf_weights[beg : beg + size_leaf_vector]
-                            )
+                        leaf_rows: Iterable[Tuple[int, float]] = enumerate(
+                            leaf_weights[beg : beg + size_leaf_vector]
                         )
                     else:
                         leaf_rows = [(tree_target, float(sconds[nid]))]
                     for target, value in leaf_rows:
+                        ids.append(names[nid])
                         tree_ids.append(tid)
                         target_ids.append(target)
                         node_ids.append(nid)
@@ -3444,15 +3466,14 @@ class Booster:
                         covers.append(sum_hess[nid])
                     continue
 
-                stack.append(left[nid])
-                stack.append(right[nid])
+                ids.append(names[nid])
                 tree_ids.append(tid)
                 # A vector-leaf split is shared by all targets, so it has no single
                 # target; scalar-tree splits belong to the tree's target.
                 target_ids.append(None if is_vector else tree_target)
                 node_ids.append(nid)
                 fidx = sindex[nid]
-                fids.append(fnames.get(fidx, f"f{fidx}"))
+                fids.append(fnames[fidx] if fidx in fnames else f"f{fidx}")
                 dft_child = left[nid] if dft_left[nid] else right[nid]
                 if stypes[nid] == 1:  # categorical
                     yes, no = right[nid], left[nid]
@@ -3470,47 +3491,29 @@ class Booster:
                     else:
                         splits.append(sconds[nid])
                     categories.append(None)
-                y_directs.append(f"{tid}-{yes}")
-                n_directs.append(f"{tid}-{no}")
-                missings.append(f"{tid}-{dft_child}")
+                y_directs.append(names[yes])
+                n_directs.append(names[no])
+                missings.append(names[dft_child])
                 gains.append(loss_chg[nid])
                 covers.append(sum_hess[nid])
 
-        ids = [f"{t_id}-{n_id}" for t_id, n_id in zip(tree_ids, node_ids)]
-        df = DataFrame(
+        return DataFrame(
             {
-                "Tree": tree_ids,
-                "Target": target_ids,
-                "Node": node_ids,
-                "ID": ids,
-                "Feature": fids,
-                "Split": splits,
-                "Yes": y_directs,
-                "No": n_directs,
-                "Missing": missings,
-                "Gain": gains,
-                "Cover": covers,
+                "Tree": array(np.asarray(tree_ids, dtype=np.int64), dtype="Int64", copy=False),
+                "Target": array(target_ids, dtype="Int64"),
+                "Node": array(np.asarray(node_ids, dtype=np.int64), dtype="Int64", copy=False),
+                "ID": array(ids, dtype="string"),
+                "Feature": array(fids, dtype="string"),
+                "Split": array(np.asarray(splits, dtype=np.float64), dtype="Float64", copy=False),
+                "Yes": array(y_directs, dtype="string"),
+                "No": array(n_directs, dtype="string"),
+                "Missing": array(missings, dtype="string"),
+                "Gain": array(np.asarray(gains, dtype=np.float64), dtype="Float64", copy=False),
+                "Cover": array(np.asarray(covers, dtype=np.float64), dtype="Float64", copy=False),
                 "Category": categories,
-            }
+            },
+            copy=False,
         )
-        df = df.astype(
-            {
-                "Tree": "Int64",
-                "Target": "Int64",
-                "Node": "Int64",
-                "ID": "string",
-                "Feature": "string",
-                "Split": "Float64",
-                "Yes": "string",
-                "No": "string",
-                "Missing": "string",
-                "Gain": "Float64",
-                "Cover": "Float64",
-                # `Category` holds Python lists
-            }
-        )
-
-        return df.sort_values(["Tree", "Node", "Target"]).reset_index(drop=True)
 
     def _assign_dmatrix_features(self, data: DMatrix) -> None:
         if data.num_row() == 0:
@@ -3526,23 +3529,39 @@ class Booster:
 
         self._validate_features(fn)
 
+    def _validate_dmatrix_features(self, data: DMatrix) -> None:
+        # Check the current names on every call. Only decode the two lists
+        # into Python when needed to construct a detailed mismatch error.
+        if (
+            type(self) is not Booster
+            or type(data) not in (DMatrix, QuantileDMatrix)
+            or not hasattr(_LIB, "XGBoosterMetalFeatureNamesMatch")
+        ):
+            self._validate_features(data.feature_names)
+            return
+        match = ctypes.c_int()
+        _check_call(
+            _LIB.XGBoosterMetalFeatureNamesMatch(
+                self.handle, data.handle, ctypes.byref(match)
+            )
+        )
+        if not match.value:
+            self._validate_features(data.feature_names)
+
     def _validate_features(self, feature_names: Optional[FeatureNames]) -> None:
-        if self.feature_names is None:
+        expected = self.feature_names
+        if expected is None:
             return
 
-        if feature_names is None and self.feature_names is not None:
+        if feature_names is None:
             raise ValueError(
                 "data did not contain feature names, but the following fields "
-                "are expected: " + ", ".join(self.feature_names)
+                "are expected: " + ", ".join(expected)
             )
 
-        if self.feature_names != feature_names:
-            dat_missing = set(cast(FeatureNames, self.feature_names)) - set(
-                cast(FeatureNames, feature_names)
-            )
-            my_missing = set(cast(FeatureNames, feature_names)) - set(
-                cast(FeatureNames, self.feature_names)
-            )
+        if expected != feature_names:
+            dat_missing = set(expected) - set(feature_names)
+            my_missing = set(feature_names) - set(expected)
 
             msg = "feature_names mismatch: {0} {1}"
 
@@ -3559,7 +3578,7 @@ class Booster:
                     + ", ".join(str(s) for s in my_missing)
                 )
 
-            raise ValueError(msg.format(self.feature_names, feature_names))
+            raise ValueError(msg.format(expected, feature_names))
 
     def get_split_value_histogram(
         self,

@@ -1,19 +1,19 @@
 // Fuse sibling-histogram materialization with the numeric SIMD split search.
 // The host selects this only for nonroot scalar GPU-driver levels with at most
 // 256 bins. Scoring, prefix scans, candidate order and applied model arithmetic
-// remain in their existing paths. FastWeight optionally replaces restoring
+// remain in their existing paths. FastWeight optionally replaces radix-2048
 // division with an exactly certified quotient and the same rounding rules.
 // FastGain uses an exact integer square for normal-range float32 weights;
 // the original software path handles all other values.
 inline void consider_split_fast(thread Split& best, long2 left_int, long2 right_int, float2 scale, float threshold,
                            uint default_left, uint feature, int monotone,
-                           float2 bounds, float parent_gain, constant SplitParams& p) {
+                           float2 bounds, ulong parent_gain, constant SplitParams& p) {
   auto left = scalar_histogram_sum(left_int, scale), right = scalar_histogram_sum(right_int, scale);
   if (!scalar_valid_hessian(left.y, p.min_child_weight) ||
       !scalar_valid_hessian(right.y, p.min_child_weight)) return;
   float lw = scalar_weight_fast(left, p, bounds), rw = scalar_weight_fast(right, p, bounds);
   if ((monotone > 0 && !fp32_less_equal(lw, rw)) || (monotone < 0 && !fp32_greater_equal(lw, rw))) return;
-  float gain = hist_loss_change(left, right, left_int + right_int, scale, lw, rw, bounds, p);
+  float gain = hist_loss_change(left, right, parent_gain, lw, rw, bounds, p);
   if (gain > best.gain) {
     best.gain = gain; best.threshold = threshold; best.feature = feature;
     best.default_left = default_left;
@@ -28,14 +28,14 @@ inline void consider_split_fast(thread Split& best, long2 left_int, long2 right_
 template <bool FastWeight>
 inline void consider_split_gain(thread Split& best, long2 left_int, long2 right_int, float2 scale, float threshold,
                            uint default_left, uint feature, int monotone,
-                           float2 bounds, float parent_gain, constant SplitParams& p) {
+                           float2 bounds, ulong parent_gain, constant SplitParams& p) {
   auto left = scalar_histogram_sum(left_int, scale), right = scalar_histogram_sum(right_int, scale);
   if (!scalar_valid_hessian(left.y, p.min_child_weight) ||
       !scalar_valid_hessian(right.y, p.min_child_weight)) return;
   float lw = FastWeight ? scalar_weight_fast(left, p, bounds) : scalar_weight(left, p, bounds);
   float rw = FastWeight ? scalar_weight_fast(right, p, bounds) : scalar_weight(right, p, bounds);
   if ((monotone > 0 && !fp32_less_equal(lw, rw)) || (monotone < 0 && !fp32_greater_equal(lw, rw))) return;
-  float gain = hist_loss_change(left, right, left_int + right_int, scale, lw, rw, bounds, p);
+  float gain = hist_loss_change(left, right, parent_gain, lw, rw, bounds, p);
   if (gain > best.gain) {
     best.gain = gain; best.threshold = threshold; best.feature = feature;
     best.default_left = default_left;
@@ -100,7 +100,7 @@ inline void evaluate_subtracted_feature(
   best.parent_weight = w;
   uint order = 0xffffffffu;
   if (allowed[ulong(node) * p.cols + feature]) {
-    float parent_gain = FastGain ? scalar_gain_fast(total, w, p) : scalar_gain(total, w, p);
+    ulong parent_gain = hist_parent_gain(total, w, bounds[node], p);
     long2 preceding = 0;
     for (uint begin = 0; begin < count; begin += 32) {
       uint bin = begin + lane;

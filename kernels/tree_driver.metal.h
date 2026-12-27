@@ -3,9 +3,8 @@
 // retain all training arithmetic; this driver only copies their results and
 // generates dense work descriptions. Model leaves and eta scaling remain in
 // the host's original apply path after the one tree completion wait.
-// The host limits this path to depth ten. A 512-node final frontier can span
-// two CPU pop batches, but terminal expansion only appends children in node-ID
-// order. Every frontier that requires another partition has at most 256 nodes.
+// The host checks that a frontier fits one CPU pop batch. Terminal
+// expansion can also span batches since it only appends children in ID order.
 
 kernel void tree_driver_init(device TreeDriverState* state [[buffer(0)]],
                               device uint* ids [[buffer(1)]],
@@ -122,6 +121,7 @@ kernel void tree_driver_prepare(device const TreeDriverState* state [[buffer(0)]
   histogram[0].subtract = uint(p.histogram.subtract && parents);
   partition[0] = p.partition;
   partition[0].nodes = 2 * parents;
+  if (state[0].depth != 1) partition[0].padding &= ~kPartitionIdentityRows;
   parent_count[0] = parents;
 
   // These are tightly packed 12-byte argument records, not Metal uint3

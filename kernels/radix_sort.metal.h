@@ -790,22 +790,15 @@ kernel void auc_final_reduce(device const ulong* tile_areas [[buffer(0)]],
 }
 
 // Bit-exact GPU row slicing for dense float32 matrices (uint32 word copy
-// preserves NaN payloads and subnormals) with bounds checking.
+// preserves NaN payloads and subnormals). The host checks indices
+// before submitting the gather and slicing row metadata.
 kernel void slice_rows_dense(device const uint* source [[buffer(0)]],
                              device const int* indices [[buffer(1)]],
                              device uint* destination [[buffer(2)]],
-                             device atomic_uint* invalid [[buffer(3)]],
-                             constant SliceParams& p [[buffer(4)]],
+                             constant SliceParams& p [[buffer(3)]],
                              uint2 id [[thread_position_in_grid]]) {
-  if (id.y >= p.slice_rows) return;
-  int src_row = indices[id.y];
-  if (src_row < 0 || uint(src_row) >= p.parent_rows) {
-    if (id.x == 0) atomic_store_explicit(invalid, 1u, memory_order_relaxed);
-    return;
-  }
-  if (id.x < p.cols) {
-    destination[ulong(id.y) * p.cols + id.x] = source[ulong(uint(src_row)) * p.cols + id.x];
-  }
+  if (id.y >= p.slice_rows || id.x >= p.cols) return;
+  destination[ulong(id.y) * p.cols + id.x] = source[ulong(indices[id.y]) * p.cols + id.x];
 }
 
 kernel void slice_bins_u16(device const ushort* source [[buffer(0)]],

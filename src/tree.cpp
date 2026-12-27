@@ -80,11 +80,11 @@ class TreeWorkspace {
   void retain_prefix() { retained_ = next_; }
   Buffer get(std::size_t bytes) {
     ++requests;
-    if (!reuse_) { ++allocations; return Buffer(bytes); }
+    if (!reuse_) { ++allocations; return Buffer::for_overwrite(bytes); }
     auto& buffer = slot();
     // Any other use may rewrite this slot, so it no longer holds known input.
     inputs_[next_ - 1].clear();
-    if (!buffer || buffer.size() < bytes) { buffer = Buffer(bytes); ++allocations; }
+    if (!buffer || buffer.size() < bytes) { buffer = Buffer::for_overwrite(bytes); ++allocations; }
     return buffer.prefix(bytes);
   }
   template<class Container> Buffer copy(Container const& values) {
@@ -133,7 +133,8 @@ class TreeBuilder {
   TreeBuilder(Learner& learner, Matrix& data, Buffer const& gradient, Buffer const& scales,
               std::mt19937& rng, u32 group, float eta, bool compact, u32 targets, u32 outputs,
               std::vector<Buffer>& workspace, std::vector<std::vector<std::uint8_t>>& inputs,
-              Command* root_command, GpuTreeRound* async_round, Buffer const& precomputed_root = {})
+              Command* root_command, GpuTreeRound* async_round, Buffer const& precomputed_root,
+              Buffer const& gradient_codes)
       : learner_(learner), data_(data), gradient_(gradient), scales_(scales), rng_(rng),
         tree_{{Node{}}, group, learner.rounds, {}, {0}, 1, 1, {}}, eta_(eta), targets_(targets),
         max_depth_(learner.integer("max_depth", 6)), max_leaves_(learner.integer("max_leaves", 0)),
@@ -157,7 +158,7 @@ class TreeBuilder {
         split_simd_pairs_(learner.integer("metal_split_simd_pairs", 512)),
         workspace_(learner.integer("metal_tree_workspace", 1) != 0, workspace, inputs),
         root_command_(root_command), async_round_(async_round), precomputed_root_(precomputed_root),
-        queue_(LeafOrder{lossguide_}) {
+        gradient_codes_(gradient_codes), queue_(LeafOrder{lossguide_}) {
     partition_input_ = data.partition_data();
     partition_bounds_ = data.partition_category_bounds();
     auto cache = learner.str("max_cached_hist_node", "18446744073709551615");
@@ -242,14 +243,14 @@ class TreeBuilder {
     // trees never use packed bins; their small nodes favor ungrouped histograms.
     bool packed_grouping = (data.quantized_dense ||
                             (histogram_missing_ && data.packed_bins_masked() && data.rows >= 32768 && data.cols >= 16)) &&
-                           !vector_ && !has_categories_ && !lossguide_ &&
+                           !lossguide_ &&
                            data.rows >= 16384 &&
                            learner.integer("metal_histogram_packed_bins", 16) != 0;
     bool unit_w8 = data.quantized_dense && packed_grouping && data.cols >= 32 && data.rows >= 65536 &&
                    data.histogram_bins <= 256 && learner.objective() == 0 &&
                    data.get_info("weight").empty() &&
                    learner.integer("metal_histogram_unit_hessian", 1) != 0 &&
-                   !compact_ && (max_depth_ >= 2 && max_depth_ <= 10);
+                   !compact_ && (max_depth_ >= 2 && max_depth_ <= 12);
     auto feature_group = sparse_pipeline_ ? 1 : (data.histogram_bins <= 256 ?
         ((packed_grouping && data.cols >= 32 && data.histogram_bins <= 128) || unit_w8 ? 8 :
          large || packed_grouping ? 4 :
@@ -279,7 +280,7 @@ class TreeBuilder {
                             {"histogram_schedule", 0}, {"histogram_single_owner", 0}, {"histogram_packed_bins", 0},
                             {"histogram_packed_mask", 0},
                             {"histogram_unit_hessian", 0}, {"histogram_i32", 0}, {"histogram_first_bin", 0},
-                            {"histogram_skip_first_bin", 0},
+                            {"histogram_skip_first_bin", 0}, {"fused_hist_eval", 0},
                             {"split_threads", 32}, {"fast_stats", 0}, {"compact_splits", 0}, {"parallel_root", 0}, {"fused_score", 0},
                             {"fallback_parallel_root", 0}, {"fallback_parallel_splits", 0},
                             {"gpu_tree", 0}, {"gpu_tree_levels", 0}, {"gpu_tree_scratch_bytes", 0},
@@ -288,11 +289,12 @@ class TreeBuilder {
                                                           learner.integer("metal_tree_persistent_workspace", 1)},
                             {"parallel_splits", parallel_splits_},
                             {"scalar_split_bin_tile", scalar_tile_}, {"scalar_split_bin_tiles", scalar_tiles_},
+                            {"quantile_direct", data.direct_cuts},
                             {"quantile_cut_tile", data.cut_tile_size}, {"quantile_cut_tiles", data.cut_tile_count},
                             {"quantile_summary_group", data.summary_group_size}, {"quantile_summary_batches", data.summary_batch_count},
                             {"quantile_weighted_summary_stages", data.weighted_summary_stages},
                             {"quantile_weighted_summary_batches", data.weighted_summary_batch_count},
-                            {"terminal_histogram_elision", 0},
+                            {"terminal_histogram_elision", 0}, {"terminal_histogram_pairs", 0},
                             {"parallel_select", 0}, {"deferred_parent_statistics", 0},
                             {"parallel_tree_control", 0},
                             {"parallel_partition_plan", 0}, {"partition_single_pass", 0},
@@ -306,10 +308,10 @@ class TreeBuilder {
   }
 
   Tree grow() {
-    if (gpu_tree_eligible()) {
-      if (!gpu_row_init_ && !compact_) initialize_rows();
-      return grow_on_gpu();
-    }
+    return gpu_tree_eligible() ? grow_on_gpu() : grow_on_host();
+  }
+
+  Tree grow_on_host() {
     if (features_per_group_ > 4 || static_cast<std::size_t>(data_.histogram_bins) * features_per_group_ > 1024) {
       features_per_group_ = std::min(features_per_group_, 4u);
       if (static_cast<std::size_t>(data_.histogram_bins) * features_per_group_ > 1024) features_per_group_ = 1;
@@ -391,28 +393,44 @@ class TreeBuilder {
     }
   }
 
+  char const* csr_histogram_kernel() const {
+    bool short_rows = data_.sparse_->nnz <= std::uint64_t(data_.rows) * 32;
+    return learner_.integer("metal_csr_row_histogram", short_rows) ?
+        "histogram_csr_rows" : "histogram_csr_accumulate";
+  }
+
+  std::size_t batch_limit() const {
+    return !lossguide_ && !max_leaves_ && cache_limit_ >= 4096 && data_.rows >= 4096 &&
+           colsample_bylevel_ == 1.0f && colsample_bynode_ == 1.0f ? 2048 : 256;
+  }
+
   bool gpu_tree_eligible() const {
-    // Through depth ten, every nonterminal frontier fits the CPU driver's
-    // 256-parent batch. Its final depth-nine frontier may contain 512 nodes,
-    // but both CPU batches only append terminal children: no row partition or
-    // child evaluation occurs between them. Applying those parents in node-ID
-    // order therefore preserves the exact tree layout. Depth eleven needs
-    // deferred-parent batching and remains on the original driver.
-    // Unsupported settings use this same builder, preserving its RNG.
+    // Through depth ten, only the terminal frontier may exceed the CPU
+    // driver's 256-parent batch, and terminal children are appended in ID
+    // order without further evaluation. For deeper trees we require the
+    // wide CPU batch so no parent needs to be deferred across levels.
     bool has_colsample_level_node = learner_.number("colsample_bylevel", 1) < 1.0f ||
                                     learner_.number("colsample_bynode", 1) < 1.0f;
     if (!learner_.integer("metal_gpu_tree", 1) || vector_ || lossguide_ ||
         has_categories_ || !scan_ || !fused_ || !subtract_ || max_leaves_ ||
-        max_depth_ < 2 || max_depth_ > 10 || data_.histogram_bins > 256 || scalar_tiles_ != 1 ||
+        max_depth_ < 2 || max_depth_ > 12 || data_.histogram_bins > 256 || scalar_tiles_ != 1 ||
         !interactions_.empty() || (sparse_pipeline_ && !parallel_splits_)) return false;
     if (has_colsample_level_node &&
         (!data_.cols || data_.cols > 2048 || !data_.get_info("feature_weights").empty() || async_round_))
       return false;
     if (cache_limit_ < (std::size_t{1} << max_depth_) - 1) return false;
-    return gpu_tree_scratch_bytes() <= 256 * 1024 * 1024;
+    if (max_depth_ > 10 && batch_limit() < (std::size_t{1} << (max_depth_ - 1))) return false;
+    // Reject oversized requests before preparing packed bins. The final
+    // estimate below includes the actual terminal storage layout.
+    return gpu_tree_scratch_bytes(data_.rows >= 8192) <= gpu_tree_budget();
   }
 
-  std::size_t gpu_tree_scratch_bytes() const {
+  std::size_t gpu_tree_budget() const {
+    if (max_depth_ <= 10) return 256u << 20;
+    return std::min<std::uint64_t>(512ull << 20, Runtime::get().recommended_working_set() / 64);
+  }
+
+  std::size_t gpu_tree_scratch_bytes(bool pair_slots) const {
     auto n = std::size_t{1} << (max_depth_ - 1);
     auto parents = std::max<std::size_t>(1, n / 2);
     auto nodes = (std::size_t{1} << (max_depth_ + 1)) - 1;
@@ -424,11 +442,28 @@ class TreeBuilder {
     bool gpu_colsample = learner_.number("colsample_bylevel", 1) < 1.0f ||
                          learner_.number("colsample_bynode", 1) < 1.0f;
     std::size_t extra = 0;
-    if (has_monotone) extra += (2 * n + nodes) * sizeof(Pair);
+    if (has_monotone) extra += 2 * n * sizeof(Pair);
     if (compact_) extra += sizeof(u32);
     if (sparse_pipeline_) extra += n * sizeof(IntPair);
-    if (gpu_colsample) extra += (2 * std::size_t(data_.cols) + max_depth_ + (std::size_t{1} << max_depth_) + 8) * sizeof(u32);
-    return checked_product(2 * n, histogram_words_ * sizeof(u32)) +
+    if (gpu_colsample) {
+      auto draws = max_depth_ + (std::size_t{1} << max_depth_) - 1;
+      extra += (data_.cols + max_depth_ + draws * (1 + 2 * div_up(data_.cols, 32))) * sizeof(u32);
+    }
+    // The compact queues are optional, but their high-water mark is
+    // significant on wide matrices. Bound them for every eligible depth.
+    if (!sparse_pipeline_ && data_.rows >= 8192 && features_per_group_ >= 4) {
+      auto pairs = checked_product(n, data_.cols);
+      auto survivors = std::min(pairs * 32, std::max<std::size_t>(65536, n * 64));
+      extra += survivors * sizeof(ScreenSurvivor) + pairs * sizeof(ScreenExactPair) +
+               (survivors + pairs) * (sizeof(Split) + 2 * sizeof(u32)) +
+               2 * pairs + n * 16 + parents * sizeof(FusedHistTask);
+    }
+    if (async_round_) extra += nodes * sizeof(Node);
+    // Small dense batches retain the previous speculative memory limit,
+    // even if a nearly empty tree could fit in the smaller pair of banks.
+    auto hist_slots = pair_slots ? 2 * parents : n + parents;
+    if (!sparse_pipeline_ && data_.rows < 4096) hist_slots = 2 * n;
+    return checked_product(hist_slots, histogram_words_ * sizeof(u32)) +
         checked_product(n, data_.cols * (sizeof(Split) + std::size_t{1})) +
         checked_product(hist_tasks, sizeof(HistTask)) +
         checked_product(part_tasks, sizeof(PartitionTask) + sizeof(u32)) +
@@ -449,11 +484,12 @@ class TreeBuilder {
            std::none_of(monotone_.begin(), monotone_.end(), [](auto value) { return value != 0; });
   }
 
-  // A dense root scores one candidate per lane in a latency-bound dispatch;
-  // screening only lengthens it. Missing values add a second, backward one.
+  // Screen dense roots with enough bins to amortize the bound. Missing
+  // values also add a backward pass and benefit even with few bins.
   bool root_screening_eligible(bool dense_zero_heavy = false) const {
+    bool large = data_.rows >= 16384 && data_.histogram_bins >= 128;
     return split_screening_eligible() &&
-           learner_.integer("metal_split_screening_root", !data_.quantized_dense || dense_zero_heavy) != 0;
+           learner_.integer("metal_split_screening_root", !data_.quantized_dense || dense_zero_heavy || large) != 0;
   }
 
   // SIMD-group twins (scalar_screen.metal.h) score one (node, feature) per
@@ -525,10 +561,6 @@ class TreeBuilder {
     auto requested_split_threads = learner_.integer("metal_split_threads", 256);
     require(requested_split_threads == 32 || requested_split_threads == 256,
             "metal_split_threads must be 32 or 256.");
-    // Select this only after the real GPU-tree eligibility check. Borrowed
-    // commands retain their already encoded prediction/gradient boundaries.
-    coalesce_ = learner_.integer("metal_coalesce_encoders",
-                                data_.quantized_dense && max_depth_ <= 6) != 0;
     bool histogram_present = histogram_missing_ && learner_.integer("metal_histogram_present", 0) != 0;
     bool control_fusion = learner_.integer("metal_tree_control_fusion", 1) != 0;
     // Parallel control kernels: SIMD-group node selection, a threadgroup scan
@@ -553,6 +585,11 @@ class TreeBuilder {
     bool bin_predicate = !data_.is_sparse() && single_pass && parallel_plan &&
                          partition_input_.native() == data_.data.native() &&
                          learner_.integer("metal_partition_bin_predicate", 1) != 0;
+    bool inline_partitions = bin_predicate && parallel_control && data_.cuts_sorted && data_.rows >= 8192 &&
+                             learner_.integer("metal_partition_inline", 1) != 0;
+    auto controller_plans = [&](u32 depth) {
+      return inline_partitions && depth + 1 < max_depth_ && (1u << depth) <= kTreeSelectSlots;
+    };
     bool fused_subtraction = parallel_splits_ && learner_.integer("metal_fused_subtraction", 1) != 0;
     bool histogram_compact_scratch = !sparse_pipeline_ && !histogram_present && features_per_group_ <= 2 &&
         learner_.integer("metal_histogram_compact_scratch", !data_.quantized_dense) != 0;
@@ -567,7 +604,10 @@ class TreeBuilder {
     // Histogram dataflow variants keep each row's exact integer contribution.
     // They need dense input or private missing sums; metal_histogram_missing=0
     // with missing values therefore keeps the original kernels.
-    auto packed_request = learner_.integer("metal_histogram_packed_bins", 16);
+    // With sparse root lists, the later levels read only a few rows per
+    // node. Keep each four-feature word contiguous across those gathers.
+    auto packed_request = learner_.integer("metal_histogram_packed_bins",
+                                           precomputed_root_ && features_per_group_ == 4 ? 4 : 16);
     require(packed_request == 0 || packed_request == 4 || packed_request == 16,
             "metal_histogram_packed_bins must be 0, 4 or 16.");
     bool tiled_histograms = !sparse_pipeline_ && (data_.quantized_dense || histogram_missing_);
@@ -594,9 +634,8 @@ class TreeBuilder {
     // Unweighted squared error quantizes every row's Hessian to one constant.
     // A per-tree GPU check verifies that before count-based Hessians are used,
     // so caller-supplied gradients reaching this path keep the 16-byte sums.
-    // The check reads every row once per tree, so it pays off only when the
-    // count-based sums replace enough histogram work: at least four feature
-    // groups times levels by default (one group at depth two lost 2-3%).
+    // The check runs during quantization. Keep the count-based kernels
+    // for trees with at least four feature groups times levels by default.
     auto unit_work = div_up(data_.cols, features_per_group_) * max_depth_;
     bool unit_hessian = tiled_histograms && !compact_ && data_.rows && learner_.objective() == 0 &&
                         data_.get_info("weight").empty() &&
@@ -619,6 +658,11 @@ class TreeBuilder {
       // values (MNIST pixels: four fifths); continuous features hold 1/bins.
       first_bin = learner_.integer("metal_histogram_first_bin", data_.first_bin_share() >= 0.125) != 0;
       if (first_bin) { selected_histogram_kernel += "_z"; present_histogram_kernel += "_z"; }
+      // Metal shader instrumentation can increase the 24 KiB allocation
+      // beyond the device limit. The smaller variant processes two slices.
+      if (data_.quantized_dense && unit_hessian && features_per_group_ > 4 &&
+          !Runtime::get().fits_threadgroup_memory(selected_histogram_kernel))
+        selected_histogram_kernel = "histogram_tiled_dense_w8" + source + "_small" + (first_bin ? "_z" : "");
       skip_first_bin = first_bin && data_.quantized_dense && packed_bins && histogram_schedule &&
                        features_per_group_ == 4 && !unit_hessian &&
                        learner_.integer("metal_histogram_skip_first_bin",
@@ -632,7 +676,6 @@ class TreeBuilder {
                    (single_owner ? u32(kHistogramPlanSingleOwner) : 0u);
     }
     auto const& histogram_bins = packed_bins ? packed_bins : data_.bins;
-    if (skip_first_bin) rows_per_tile_ = learner_.integer("metal_histogram_rows", 8192);
     auto histogram_threads = learner_.integer("metal_histogram_threads",
         skip_first_bin ? 192 : (features_per_group_ == 8 && unit_hessian && data_.histogram_bins > 128 ? 384 : 256));
     require(histogram_threads >= 32 && histogram_threads <= 512 && histogram_threads % 32 == 0,
@@ -723,6 +766,43 @@ class TreeBuilder {
     bool gpu_bylevel = bylevel_frac < 1.0f;
     bool gpu_bynode = bynode_frac < 1.0f;
     bool gpu_colsample = gpu_bylevel || gpu_bynode;
+    bool fuse_plan_fill = control_fusion && single_pass && fused_subtraction && histogram_clear_built &&
+                          data_.rows >= 8192;
+    bool fused_eligible_data = data_.quantized_dense ||
+                               (packed_mask && unit_hessian && !histogram_present && !first_bin);
+    // Wide matrices amortize the fused scorer from the first sibling pair.
+    // On narrower inputs wait until nodes are small, where keeping the
+    // histogram in the threadgroup saves more than the extra queue traffic.
+    bool wide_fusion = data_.cols >= 128 && data_.rows >= 16384 && data_.quantized_dense;
+    bool deep_fusion = data_.rows >= 32768 &&
+        (data_.quantized_dense ? max_depth_ >= 10 && data_.rows <= 262144
+                               : max_depth_ >= 11 && data_.rows <= 131072);
+    bool fused_hist_eval = control_fusion && parallel_select && fused_eligible_data && tiled && packed_bins &&
+                           (features_per_group_ == 4 || features_per_group_ == 8) && histogram_schedule > 0 &&
+                           single_owner && fuse_plan_fill && split_screening && native_bounds && fast_stats &&
+                           !screening_stats && !has_monotone &&
+                           learner_.integer("metal_fused_hist_eval", wide_fusion || deep_fusion) != 0;
+    // The fused evaluator requires a partitioned sibling pair.
+    u32 fused_min_depth = fused_hist_eval ?
+        std::max(1u, learner_.integer("metal_fused_min_depth",
+            data_.cols >= 128 ? 1 : (data_.quantized_dense ? 8 : 9))) : 0u;
+    bool implicit_totals = sparse_pipeline_ && split_screening && root_screening &&
+                           !compact_ && learner_.integer("metal_csr_implicit_total", 1) != 0;
+    // The last screened level builds one histogram per sibling pair.
+    // The fused evaluator may reuse the parent for an exact rescan. Keep
+    // a precomputed root read-only when parallel trees can share it.
+    bool fused_terminal = fused_hist_eval && fused_min_depth < max_depth_;
+    bool pair_slots = terminal_histogram_elision && fuse_plan_fill && split_screening &&
+        (fused_terminal ? (max_depth_ > 2 || !precomputed_root_) :
+                          ((tiled || implicit_totals) && level_simd(max_depth_ - 1)));
+    auto scratch_bytes = gpu_tree_scratch_bytes(pair_slots);
+    if (scratch_bytes > gpu_tree_budget()) return grow_on_host();
+    if (!gpu_row_init_ && !compact_) initialize_rows();
+    // Select this only after the real GPU-tree eligibility check. Borrowed
+    // commands retain their already encoded prediction/gradient boundaries.
+    coalesce_ = learner_.integer("metal_coalesce_encoders",
+                                data_.quantized_dense && max_depth_ <= 6) != 0;
+    if (skip_first_bin) rows_per_tile_ = learner_.integer("metal_histogram_rows", 8192);
     // Reused scratch is written by GPU commands between levels. Never reset
     // the workspace or memcpy over buffers referenced by an unsubmitted level.
     auto capacity = u32{1} << (max_depth_ - 1);
@@ -730,13 +810,16 @@ class TreeBuilder {
     auto node_capacity = (u32{1} << (max_depth_ + 1)) - 1;
     auto get = [&](std::size_t count, std::size_t width) { return workspace_.get(checked_product(count, width)); };
     struct Bank { Buffer ids, sums, counts, offsets, histogram, bounds; };
-    auto bank = [&]() {
+    auto bank = [&](u32 index) {
+      // Only the final level's bank can hold the maximum frontier. Its
+      // opposite bank never has to store more than half that many nodes.
+      auto slots = pair_slots || index == (max_depth_ & 1u) ? parent_capacity : capacity;
       return Bank{get(capacity, sizeof(u32)), get(capacity, sizeof(IntPair)),
                   get(capacity, sizeof(u32)), get(capacity, sizeof(u32)),
-                  get(capacity, histogram_words_ * sizeof(u32)),
+                  get(slots, histogram_words_ * sizeof(u32)),
                   has_monotone ? get(capacity, sizeof(Pair)) : Buffer{}};
     };
-    std::array<Bank, 2> banks{bank(), bank()};
+    std::array<Bank, 2> banks{bank(0), bank(1)};
     // Asynchronous and batched rounds retain their readback buffers until host replay.
     Buffer state, history, flags;
     if (async_round_) {
@@ -769,22 +852,29 @@ class TreeBuilder {
     auto& [plan_hist_args, hist_args, plan_part_args, part_args, scan_args,
            evaluate_args, select_args, subtract_args, zero_args] = args;
     bool shared_inputs = learner_.has_inflight_rounds() || batch_in_flight;
-    Buffer allowed, sample_seeds, tree_feat_buf, level_feat_buf, rng_cursor, node_seed_base, sample_node_args;
-    u32 tree_feat_count = static_cast<u32>(tree_features_.size());
-    u32 level_feat_count = tree_feat_count, node_feat_count = tree_feat_count;
+    Buffer allowed, sample_seeds, sample_masks, tree_ranks, rng_cursors;
+    TreeSampleParams sample{};
     if (gpu_colsample) {
-      level_feat_count = gpu_bylevel ? static_cast<u32>(std::max<std::size_t>(1, std::floor(tree_feat_count * bylevel_frac))) : tree_feat_count;
-      node_feat_count = gpu_bynode ? static_cast<u32>(std::max<std::size_t>(1, std::floor(level_feat_count * bynode_frac))) : level_feat_count;
-      u32 max_draws = (gpu_bylevel ? max_depth_ : 0u) + (gpu_bynode ? ((1u << max_depth_) - 1u) : 0u);
-      std::mt19937 peek_rng = rng_;
-      std::vector<u32> host_seeds(max_draws);
-      for (u32 i = 0; i < max_draws; ++i) host_seeds[i] = peek_rng();
+      sample.cols = data_.cols;
+      sample.bylevel = gpu_bylevel;
+      sample.bynode = gpu_bynode;
+      sample.tree_features = static_cast<u32>(tree_features_.size());
+      auto kept = [](u32 n, float fraction) {
+        return std::max(1u, static_cast<u32>(n * fraction));
+      };
+      sample.level_features = kept(sample.tree_features, bylevel_frac);
+      sample.node_features = kept(sample.level_features, bynode_frac);
+      sample.draws = (gpu_bylevel ? max_depth_ : 0u) + (gpu_bynode ? ((1u << max_depth_) - 1u) : 0u);
+      auto peek_rng = rng_;
+      std::vector<u32> host_seeds(sample.draws);
+      for (auto& seed : host_seeds) seed = peek_rng();
       sample_seeds = upload(host_seeds);
-      tree_feat_buf = upload(tree_features_);
-      level_feat_buf = get(std::max(1u, tree_feat_count), sizeof(u32));
-      rng_cursor = get(1, sizeof(u32));
-      node_seed_base = get(1, sizeof(u32));
-      sample_node_args = get(1, sizeof(TreeDriverDispatch));
+      std::vector<u32> ranks(data_.cols, UINT32_MAX);
+      for (u32 i = 0; i < sample.tree_features; ++i) ranks[tree_features_[i]] = i;
+      tree_ranks = upload(ranks);
+      sample_masks = get(sample.draws * (sample.bylevel + sample.bynode) * div_up(sample.tree_features, 32),
+                         sizeof(u32));
+      rng_cursors = get(max_depth_, sizeof(u32));
       allowed = get(checked_product(capacity, data_.cols), sizeof(std::uint8_t));
     } else {
       std::vector<std::uint8_t> mask(checked_product(capacity, data_.cols), 0);
@@ -796,8 +886,6 @@ class TreeBuilder {
     Buffer bounds = has_monotone ? Buffer{} :
         workspace_.copy_input(std::vector<Pair>(capacity, Pair{-infinity, infinity}),
                               constant_inputs_, shared_inputs);
-    Buffer history_bounds = has_monotone ?
-        (deferred_statistics ? get(node_capacity, sizeof(Pair)) : banks[0].bounds) : Buffer{};
     auto unused = get(0, 1);
     auto sampled_count = compact_ ? get(1, sizeof(u32)) : state;
     // Level d uses cells [2^d - 1, 2^(d + 1) - 1); one clear per tree suffices.
@@ -808,28 +896,30 @@ class TreeBuilder {
     auto screen_counters = screening_stats ?
         (batched_sync ? learner_.round_output(6 * sizeof(u32)) :
                         workspace_.copy_input(std::array<u32, 6>{}, false, shared_inputs)) : unused;
-    bool fuse_plan_fill = control_fusion && single_pass && fused_subtraction && histogram_clear_built &&
-                          data_.rows >= 8192;
-    bool fused_eligible_data = data_.quantized_dense ||
-                               (packed_mask && unit_hessian && !histogram_present && !first_bin);
-    bool fused_hist_eval = control_fusion && parallel_select && fused_eligible_data && tiled && packed_bins &&
-                           (features_per_group_ == 4 || features_per_group_ == 8) && histogram_schedule > 0 &&
-                           single_owner && fuse_plan_fill && split_screening && native_bounds && fast_stats &&
-                           !screening_stats && !has_monotone &&
-                           learner_.integer("metal_fused_hist_eval",
-                                            ((data_.cols >= 128 && data_.rows >= 16384 && data_.quantized_dense) ||
-                                             (data_.quantized_dense && max_depth_ >= 8 && data_.rows >= 32768 && data_.rows <= 131072) ||
-                                             (!data_.quantized_dense && max_depth_ >= 9 && data_.rows >= 32768 && data_.rows <= 131072)) ? 1 : 0) != 0;
-    u32 fused_min_depth = fused_hist_eval ?
-        static_cast<u32>(learner_.integer("metal_fused_min_depth",
-            data_.cols >= 128 ? 1 : (max_depth_ >= 9 ? 8 : 7))) : 0u;
+    bool partition_plan = fuse_plan_fill && (sparse_pipeline_ || (bin_predicate && histogram_schedule)) &&
+                          (!fused_hist_eval || fused_min_depth > 1) && data_.rows <= kPartitionPlanRows &&
+                          learner_.integer("metal_partition_plan_fusion", 1) != 0;
+    // Large frontiers expose enough independent tiles for four rows
+    // per thread. Small datasets benefit from more active SIMD groups.
+    bool four_rows = data_.rows >= 32768;
     u32 fused_max_rows = skip_first_bin ? std::max<u32>(rows_per_tile_, 32768u) : rows_per_tile_;
     bool fused_need_fallback = (data_.rows / 2) > fused_max_rows;
     auto fill_nodes = fuse_plan_fill ? get(capacity, sizeof(u32)) : unused;
-    auto fused_tasks = fused_hist_eval ? get(parent_capacity, sizeof(HistTask)) : unused;
+    // A single-pass partition has no rank array to maintain. Use that
+    // space to stream codes in child order and avoid gathering the same
+    // gradients again for each four-feature slice of a wide histogram.
+    Buffer source_codes;
+    if (gradient_codes_ && fused_hist_eval && skip_first_bin && bin_predicate) {
+      auto bytes = checked_product(data_.rows, sizeof(u32));
+      source_codes = gradient_codes_.subrange(checked_product(hp_.group, bytes), bytes);
+    }
+    auto fused_tasks = fused_hist_eval ? get(parent_capacity, sizeof(FusedHistTask)) : unused;
     auto eval_nodes = fused_hist_eval ? get(capacity, sizeof(u32)) : unused;
-    u32 surv_cap = fused_hist_eval ? std::max<u32>(65536u, capacity * 256u) : 0u;
-    u32 scored_cap = fused_hist_eval ? std::max<u32>(32768u, capacity * 128u) : 0u;
+    // Each node-feature pair stages at most 32 survivors and can append
+    // at most one exact fallback. Tied gains can keep every score live.
+    auto pairs = fused_hist_eval ? capacity * data_.cols : 0u;
+    u32 surv_cap = std::min(pairs * 32u, std::max(65536u, capacity * 64u));
+    u32 scored_cap = surv_cap + pairs;
     auto fused_state = fused_hist_eval ? get(8, sizeof(u32)) : unused;
     auto exact_args = fused_hist_eval ? fused_state.subrange(2 * sizeof(u32), 3 * sizeof(u32)) : unused;
     auto surv_args = fused_hist_eval ? fused_state.subrange(5 * sizeof(u32), 3 * sizeof(u32)) : unused;
@@ -845,18 +935,42 @@ class TreeBuilder {
     auto scored_splits = fused_hist_eval ? get(scored_cap, sizeof(Split)) : unused;
     auto scored_meta = fused_hist_eval ? get(scored_cap, 2 * sizeof(u32)) : unused;
     auto exact_pairs = fused_hist_eval ? get(checked_product(capacity, data_.cols), sizeof(ScreenExactPair)) : unused;
-    auto node_totals = sparse_pipeline_ ? get(capacity, sizeof(IntPair)) : unused;
+    // The screened kernels know each exact node total (the quantization
+    // certificate at the root and the parent's winning split below it).
+    auto node_totals = sparse_pipeline_ && !implicit_totals ? get(capacity, sizeof(IntPair)) : unused;
     bool has_root_hist = static_cast<bool>(precomputed_root_) &&
                          precomputed_root_.size() == histogram_words_ * sizeof(u32);
+    bool direct_root = !has_root_hist && !compact_ && data_.rows && histogram_schedule &&
+                       single_owner && learner_.integer("metal_histogram_direct_root", 1) != 0;
+    // The direct root consumes the original row order. Its partition can
+    // derive row IDs from tile positions, avoiding an identity-buffer pass.
+    bool identity_rows = gpu_row_init_ && single_pass && !compact_ && (direct_root || has_root_hist);
+    CsrRootBins root_bins;
+    u32 root_width = 0;
+    auto root_slots = std::size_t(hp_.cols) * (std::size_t(hp_.bins) + 1);
+    if (implicit_totals && !has_root_hist && learner_.integer("metal_csr_root_index", 1)) {
+      root_bins = data_.csr_root_bins();
+      if (root_bins.offsets) {
+        auto mean = data_.sparse_->nnz / root_slots;
+        root_width = mean > 128 ? 32 : mean > 32 ? 8 : mean > 6 ? 4 : 1;
+      }
+    }
+    Buffer csr_index;
+    if (sparse_pipeline_ && partition_plan && max_depth_ > 1 &&
+        learner_.integer("metal_csr_partition_index", 1))
+      csr_index = data_.csr_partition_index();
+    u32 partition_flags = learner_.integer("metal_partition_aggregation", 1) != 0;
+    if (csr_index) partition_flags |= kPartitionCsrIndex;
+    if (identity_rows) partition_flags |= kPartitionIdentityRows;
     SplitParams driver_sp = sp_;
-    if (data_.quantized_dense && !compact_) driver_sp.padding0 = hp_.groups;
+    if ((data_.quantized_dense && !compact_) || implicit_totals) driver_sp.padding0 = hp_.groups;
     u32 simd_pair_threshold = (control_fusion && fuse_plan_fill && !sparse_pipeline_ &&
                                split_screening && fused_subtraction && split_simd_tier_ &&
                                (!fused_hist_eval || fused_min_depth > 1) &&
                                data_.quantized_dense && data_.cols <= 32) ?
         static_cast<u32>(std::clamp<std::size_t>(split_simd_pairs_, 1u, UINT32_MAX)) : 0u;
     TreeDriverParams p{driver_sp, {1, data_.cols, sparse_pipeline_ ? data_.cols : features_per_group_, rows_per_tile_, 1, plan_flags},
-                       {data_.rows, data_.cols, 0, learner_.integer("metal_partition_aggregation", 1)},
+                       {data_.rows, data_.cols, 0, partition_flags},
                        max_depth_, node_capacity, static_cast<u32>(parallel_splits_),
                        static_cast<u32>(histogram_words_ / 4), min_gain_,
                        (parallel_select ? kTreeDriverParallelSelect : 0u) |
@@ -867,7 +981,7 @@ class TreeBuilder {
                            (fuse_plan_fill ? kTreeDriverFillBuiltList : 0u) |
                            (fused_hist_eval ? kTreeDriverFusedEval : 0u), simd_pair_threshold, fused_min_depth};
     // One threadgroup scans a frontier of at most `capacity` slots.
-    auto control_threads = std::clamp<std::size_t>(capacity, 32, kTreeDriverSlots);
+    auto control_threads = std::clamp<std::size_t>(capacity, 32, 512);
     char const* plan_kernel = parallel_plan ?
         (bin_predicate ? "plan_partitions_parallel_bins" :
          single_pass ? "plan_partitions_parallel_cursors" : "plan_partitions_parallel") :
@@ -888,7 +1002,7 @@ class TreeBuilder {
       if (data_.rows)
         command.dispatch("tree_rows_compact_sampled", {gradient_, rows_, sampled_count}, hp_,
                          {div_up(data_.rows, 256), 1, 1});
-    } else if (gpu_row_init_) {
+    } else if (gpu_row_init_ && !identity_rows) {
       command.dispatch("tree_rows_init", {rows_}, data_.rows, {div_up(data_.rows, 256), 1, 1});
     }
     if (screening_stats && batched_sync)
@@ -898,9 +1012,10 @@ class TreeBuilder {
     if (fused_hist_eval)
       command.dispatch("fill_zero", {fused_state}, static_cast<u64>(fused_state.size()), {1, 1, 1});
     if (has_monotone)
-      command.dispatch("tree_init_bounds", {banks[0].bounds, history_bounds}, 0u, {1, 1, 1}, {1, 1, 1});
+      command.dispatch("tree_init_bounds", {banks[0].bounds}, 0u, {1, 1, 1}, {1, 1, 1});
     if (gpu_colsample)
-      command.dispatch("fill_zero", {rng_cursor}, static_cast<u64>(rng_cursor.size()), {1, 1, 1});
+      command.dispatch("tree_sample_masks", {sample_seeds, sample_masks}, sample,
+                       {sample.draws, sample.bylevel + sample.bynode, 1}, {32, 1, 1});
     if (control_fusion)
       command.dispatch(parallel_control ? "tree_driver_init_prepare_parallel" : "tree_driver_init_prepare",
                        {state, banks[0].ids, banks[0].sums,
@@ -913,6 +1028,9 @@ class TreeBuilder {
                        banks[0].counts, banks[0].offsets, flags, sampled_count}, p, {1, 1, 1}, {1, 1, 1});
     command.set_coalescing(coalesce_);
     for (u32 depth = 0; depth < max_depth_; ++depth) {
+      bool depth_fused = fused_hist_eval && depth >= fused_min_depth;
+      bool terminal_level = pair_slots && depth + 1 == max_depth_;
+      bool plan_during_partition = partition_plan && !depth_fused;
       auto& current = banks[depth & 1u];
       auto& other = banks[(depth & 1u) ^ 1u];
       auto const& current_hist = (!depth && has_root_hist) ? precomputed_root_ : current.histogram;
@@ -924,40 +1042,56 @@ class TreeBuilder {
                        evaluate_args, select_args, subtract_args, zero_bytes, zero_args}, p,
                        {1, 1, 1}, {1, 1, 1});
       if (gpu_colsample) {
-        TreeSampleParams tsp{data_.cols, tree_feat_count, level_feat_count, node_feat_count,
-                             static_cast<u32>(gpu_bylevel), static_cast<u32>(gpu_bynode), 0, 0};
-        command.dispatch("tree_sample_level",
-                         {state, sample_seeds, tree_feat_buf, level_feat_buf,
-                          rng_cursor, node_seed_base, sample_node_args},
-                         tsp, {1, 1, 1}, {32, 1, 1});
-        command.dispatch_indirect("tree_sample_nodes",
-                                  {sample_seeds, level_feat_buf, node_seed_base, allowed},
-                                  tsp, sample_node_args, {32, 1, 1});
+        sample.depth = depth;
+        command.dispatch("tree_sample_columns", {state, sample_masks, tree_ranks, rng_cursors, allowed},
+                         sample, {1u << depth, 1, 1}, {32, 1, 1});
       }
       if (depth) {
-        if (!parallel_plan && !single_pass)
-          command.dispatch_indirect("plan_partitions", {selected_counts, selected_offsets, selected_children,
-                                    partition_tasks, segments, part_args, parent_count}, nullptr, 0,
-                                    plan_part_args, {64, 1, 1});
-        else if (bin_predicate)
-          // Single-pass partitioning has no per-tile counts; its planner stores
-          // each parent's equal-cut bin index in that slot instead.
-          command.dispatch_indirect(plan_kernel, {selected_counts, selected_offsets, selected_children,
-                                    partition_tasks, segments, part_args, current.counts, parent_count,
-                                    selected_splits, data_.cuts, data_.cut_counts, block_counts, split_params},
-                                    nullptr, 0, plan_part_args, {256, 1, 1});
-        else
-          command.dispatch_indirect(plan_kernel, {selected_counts, selected_offsets, selected_children,
-                                    partition_tasks, segments, part_args, current.counts, parent_count},
-                                    nullptr, 0, plan_part_args, {parallel_plan ? 256u : 64u, 1, 1});
+        if (!controller_plans(depth - 1)) {
+          if (!parallel_plan && !single_pass)
+            command.dispatch_indirect("plan_partitions", {selected_counts, selected_offsets, selected_children,
+                                      partition_tasks, segments, part_args, parent_count}, nullptr, 0,
+                                      plan_part_args, {64, 1, 1});
+          else if (bin_predicate)
+            // Single-pass partitioning has no per-tile counts; its planner stores
+            // each parent's equal-cut bin index in that slot instead.
+            command.dispatch_indirect(plan_kernel, {selected_counts, selected_offsets, selected_children,
+                                      partition_tasks, segments, part_args, current.counts, parent_count,
+                                      selected_splits, data_.cuts, data_.cut_counts, block_counts, split_params},
+                                      nullptr, 0, plan_part_args, {256, 1, 1});
+          else
+            command.dispatch_indirect(plan_kernel, {selected_counts, selected_offsets, selected_children,
+                                      partition_tasks, segments, part_args, current.counts, parent_count},
+                                      nullptr, 0, plan_part_args, {parallel_plan ? 256u : 64u, 1, 1});
+        }
         if (single_pass) {
           // Children counts are the final atomic cursors; offsets follow from
           // them exactly as in the stable scan's per-segment epilogue.
-          if (data_.is_sparse())
+          if (sparse_pipeline_ && plan_during_partition)
+            command.dispatch_indirect("partition_and_plan_csr",
+                                      {data_.sparse_->csr_row_ptr, csr_index ? csr_index : data_.sparse_->csr_col_idx,
+                                       partition_input_,
+                                       rows_, selected_splits, partition_tasks, segments, current.counts,
+                                       scratch_rows_, unused, partition_params, current.offsets, parent_indices,
+                                       histogram_tasks, subtraction, hist_args, fill_nodes, subtract_args,
+                                       histogram_params}, nullptr, 0, part_args);
+          else if (data_.is_sparse())
             command.dispatch_indirect("partition_two_ended_csr",
                                       {data_.sparse_->csr_row_ptr, data_.sparse_->csr_col_idx, partition_input_,
                                        rows_, selected_splits, partition_tasks, segments, current.counts,
                                        scratch_rows_, unused, partition_params},
+                                      nullptr, 0, part_args);
+          else if (plan_during_partition)
+            command.dispatch_indirect(four_rows ? "partition_and_plan_bins_4" : "partition_and_plan_bins",
+                                      {partition_input_, rows_, selected_splits,
+                                      partition_tasks, segments, current.counts, scratch_rows_, unused,
+                                      partition_params, data_.bins, block_counts, current.offsets, parent_indices,
+                                      histogram_tasks, subtraction, hist_args, fill_nodes, subtract_args,
+                                      histogram_params}, nullptr, 0, part_args, {four_rows ? 64u : 256u, 1, 1});
+          else if (source_codes && depth_fused)
+            command.dispatch_indirect("partition_bins_codes", {partition_input_, rows_, selected_splits,
+                                      partition_tasks, segments, current.counts, scratch_rows_, unused,
+                                      partition_params, data_.bins, block_counts, source_codes, ranks_},
                                       nullptr, 0, part_args);
           else if (bin_predicate)
             command.dispatch_indirect("partition_two_ended_bins", {partition_input_, rows_, selected_splits,
@@ -990,9 +1124,7 @@ class TreeBuilder {
         // selected segments are needed by the next frontier after this swap.
         std::swap(rows_, scratch_rows_);
       }
-      bool depth_fused = fused_hist_eval && depth >= fused_min_depth;
       if (depth_fused) {
-        bool terminal_level = terminal_histogram_elision && depth + 1 == max_depth_;
         ScreenParams screen{(1u << depth) - 1, static_cast<u32>(node_cutoff), 0u,
                             static_cast<u32>(inherit_parent)};
         any_simd_level = any_simd_level || level_simd(depth);
@@ -1006,7 +1138,7 @@ class TreeBuilder {
                                    histogram_tasks, subtraction, hist_args, fill_nodes, subtract_args,
                                    fused_tasks, plan_hist_args, eval_nodes, evaluate_args,
                                    fused_state, node_sync, node_fused, cur_nz_valid,
-                                   partition_params, histogram_params},
+                                   partition_params, histogram_params, current.sums, scales_, split_params},
                                   fused_max_rows, scan_args, {64, 1, 1});
         char const* fused_k = !data_.quantized_dense ?
             (terminal_level ? "histogram_and_screen_w4_packed_mask_unit_term"
@@ -1021,12 +1153,15 @@ class TreeBuilder {
                             : "histogram_and_screen_w4_packed");
         FusedHistEvalParams fp{histogram_params_value, screen, surv_cap, scored_cap,
                                fused_max_rows, depth == fused_min_depth ? 1u : 0u};
+        if (terminal_level) fp.hp.tasks |= kHistogramPairSlots;
+        if (gradient_codes_) fp.hp.tasks |= kHistogramGradientCodes;
+        if (source_codes) fp.hp.tasks |= kHistogramOrderedCodes;
         command.dispatch_indirect(fused_k,
                                   {histogram_bins, rows_, gradient_, scales_, fused_tasks,
-                                   current_hist, other_hist, subtraction, data_.cut_counts,
-                                   monotone_buffer_, active_bounds, allowed, current.sums,
-                                   node_cut, fused_state, survivors, exact_pairs, split_params,
-                                   par_nz_mask, par_nz_valid, cur_nz_mask, current.counts},
+                                   current_hist, other_hist, data_.cut_counts, allowed,
+                                   current.sums, node_cut, fused_state, survivors, exact_pairs, split_params,
+                                   par_nz_mask, par_nz_valid, cur_nz_mask, current.counts,
+                                   source_codes ? ranks_ : gradient_codes_ ? gradient_codes_ : unused},
                                   fp, plan_hist_args, {256, 1, 1});
         command.dispatch_indirect(fused_score ? "score_screened_survivors_score" : "score_screened_survivors_stats",
                                   {survivors, fused_state, scales_, data_.cuts, data_.cut_minima,
@@ -1037,16 +1172,18 @@ class TreeBuilder {
                                   {current_hist, scales_, data_.cuts, data_.cut_counts, data_.cut_minima,
                                    monotone_buffer_, active_bounds, current.sums, node_cut,
                                    selected_splits, exact_pairs, fused_state, scored_splits, scored_meta,
-                                   node_sync, split_params},
+                                   node_sync, split_params, other_hist, subtraction},
                                   fp, exact_args, {32, 1, 1});
         if (fused_need_fallback) {
           // Multi-tile fallback pairs (0 threadgroups when all pairs fit fused_max_rows).
+          auto fallback = histogram_params_value;
+          if (terminal_level) fallback.tasks |= kHistogramPairSlots;
           command.dispatch_indirect("fill_histogram_built_list",
-                                    {current.histogram, fill_nodes}, hp_, subtract_args);
+                                    {current.histogram, fill_nodes}, fallback, subtract_args);
           command.dispatch_indirect(selected_histogram_kernel,
                                     {histogram_bins, rows_, gradient_, scales_, histogram_tasks,
                                      current.histogram, skip_first_bin ? current.sums : unused},
-                                    histogram_params_value, hist_args, {histogram_threads, 1, 1});
+                                    fallback, hist_args, {histogram_threads, 1, 1});
           char const* list_k = data_.quantized_dense ?
               (terminal_level ?
                   (fused_score ? "evaluate_splits_screened_terminal_gain_stats_score_list_simd_native"
@@ -1076,15 +1213,39 @@ class TreeBuilder {
                                   screen, select_args, {32, 1, 1});
         command.set_coalescing(coalesce_);
       } else {
-      if (!(!depth && has_root_hist)) {
-        if (depth && fuse_plan_fill) {
-          command.dispatch_indirect("plan_histograms_from_partition",
-                                    {segments, current.counts, current.offsets, parent_indices,
-                                     histogram_tasks, subtraction, hist_args, fill_nodes, subtract_args,
-                                     partition_params, histogram_params}, nullptr, 0, scan_args, {64, 1, 1});
+      auto hp_level = hp_;
+      if (terminal_level) hp_level.tasks |= kHistogramPairSlots;
+      if (!depth && root_width) {
+        // Each lane group owns a complete bin, including empty and
+        // missing slots. Only extra chunks need atomic accumulation.
+        command.dispatch("histogram_csr_root_" + std::to_string(root_width),
+                         {root_bins.offsets, root_bins.rows, gradient_, current.histogram}, hp_level,
+                         {div_up(root_slots * root_width, 256), hp_.padding1, 1});
+        if (root_bins.chunk_count) {
+          auto params = hp_level;
+          params.tasks = root_bins.chunk_count;
+          command.dispatch("histogram_csr_root_chunks",
+                           {root_bins.offsets, root_bins.rows, root_bins.chunks, gradient_, current.histogram},
+                           params, {div_up(root_bins.chunk_count, 8), hp_.padding1, 1});
+        }
+      } else if (depth || !has_root_hist) {
+        if (!depth && direct_root) {
+          // The range, tile order and grid size are known before encoding.
+          // A single owner overwrites its complete slice, including zeros.
+          if (data_.rows > rows_per_tile_) {
+            u64 bytes = histogram_words_ * sizeof(u32);
+            command.dispatch("fill_zero", {current.histogram}, bytes,
+                             {std::min<std::size_t>(div_up(bytes, 4096), 65535), 1, 1});
+          }
+        } else if (depth && fuse_plan_fill) {
+          if (!plan_during_partition)
+            command.dispatch_indirect("plan_histograms_from_partition",
+                                      {segments, current.counts, current.offsets, parent_indices,
+                                       histogram_tasks, subtraction, hist_args, fill_nodes, subtract_args,
+                                       partition_params, histogram_params}, nullptr, 0, scan_args, {64, 1, 1});
           command.dispatch_indirect("fill_histogram_built_list",
-                                    {current.histogram, fill_nodes}, hp_, subtract_args);
-          if (sparse_pipeline_)
+                                    {current.histogram, fill_nodes}, hp_level, subtract_args);
+          if (sparse_pipeline_ && !implicit_totals)
             command.dispatch("fill_zero", {node_totals}, static_cast<u64>(node_totals.size()), {1, 1, 1});
         } else {
           if (depth && histogram_clear_built)
@@ -1092,7 +1253,7 @@ class TreeBuilder {
                                       hp_, evaluate_args);
           else
             command.dispatch_indirect("fill_zero", {current.histogram, zero_bytes}, nullptr, 0, zero_args);
-          if (sparse_pipeline_)
+          if (sparse_pipeline_ && !implicit_totals)
             command.dispatch("fill_zero", {node_totals}, static_cast<u64>(node_totals.size()), {1, 1, 1});
           command.dispatch_indirect("plan_histograms", {current.counts, current.offsets, parent_indices,
                                     histogram_tasks, subtraction, hist_args, histogram_params}, nullptr, 0,
@@ -1100,21 +1261,33 @@ class TreeBuilder {
         }
         auto const& histogram_kernel_name = depth && histogram_present ? present_histogram_kernel : selected_histogram_kernel;
         if (sparse_pipeline_) {
-          command.dispatch_indirect("histogram_csr_accumulate",
+          HistParams hp_csr = hp_level;
+          if (implicit_totals) hp_csr.tasks |= kHistogramImplicitTotal;
+          command.dispatch_indirect(csr_histogram_kernel(),
                                     {data_.sparse_->csr_row_ptr, data_.sparse_->csr_col_idx, data_.sparse_->csr_bins,
                                      rows_, gradient_, histogram_tasks, current.histogram, node_totals},
-                                    hp_, hist_args);
-          SparseParams sp_csr{data_.rows, data_.cols, data_.sparse_->nnz, data_.histogram_bins,
-                              kNaN, 0, static_cast<u32>(depth > 0), targets_};
-          command.dispatch_indirect("histogram_csr_finalize_missing",
-                                    {current.histogram, node_totals, data_.cut_counts, current.counts},
-                                    sp_csr, evaluate_args, {32, 1, 1});
+                                    hp_csr, hist_args);
+          if (!implicit_totals) {
+            SparseParams sp_csr{data_.rows, data_.cols, data_.sparse_->nnz, data_.histogram_bins,
+                                kNaN, 0, static_cast<u32>(depth > 0), targets_};
+            command.dispatch_indirect("histogram_csr_finalize_missing",
+                                      {current.histogram, node_totals, data_.cut_counts, current.counts},
+                                      sp_csr, evaluate_args, {32, 1, 1});
+          }
         } else if (tiled) {
           HistParams hp_cur = histogram_params_value;
+          if (terminal_level) hp_cur.tasks |= kHistogramPairSlots;
           if (!depth && skip_first_bin) hp_cur.tasks |= kHistogramRootDepth;
-          command.dispatch_indirect(histogram_kernel_name, {histogram_bins, rows_, gradient_, scales_, histogram_tasks,
-                                    current.histogram, skip_first_bin ? current.sums : unused},
-                                    hp_cur, hist_args, {histogram_threads, 1, 1});
+          std::initializer_list<Buffer> inputs{histogram_bins, rows_, gradient_, scales_, histogram_tasks,
+                                               current.histogram, skip_first_bin ? current.sums : unused};
+          if (!depth && direct_root) {
+            hp_cur.tasks |= kHistogramDirectRoot;
+            hp_cur.padding1 = rows_per_tile_;
+            auto grid = div_up(data_.rows, rows_per_tile_) * div_up(data_.cols, features_per_group_);
+            command.dispatch(histogram_kernel_name, inputs, hp_cur, {grid, 1, 1}, {histogram_threads, 1, 1});
+          } else {
+            command.dispatch_indirect(histogram_kernel_name, inputs, hp_cur, hist_args, {histogram_threads, 1, 1});
+          }
         } else
           command.dispatch_indirect(histogram_kernel_name, {data_.bins, rows_, gradient_, scales_, histogram_tasks,
                                     current.histogram}, hp_, hist_args);
@@ -1124,13 +1297,18 @@ class TreeBuilder {
                                   hp_, subtract_args);
       ScreenParams screen{(1u << depth) - 1, static_cast<u32>(node_cutoff), static_cast<u32>(screening_stats),
                           static_cast<u32>(inherit_parent && depth)};
+      if (implicit_totals) screen.inherit |= kScreenCsrMissing;
+      if (terminal_level) screen.inherit |= kScreenPairSlots;
       bool simd_level = split_screening && depth && fused_subtraction && level_simd(depth);
       any_simd_level = any_simd_level || simd_level || (!depth && root_screening && level_simd(0));
       if (depth && fused_subtraction && split_screening) {
         ScreenParams level_screen = screen;
         if (simd_level && simd_pair_threshold) level_screen.inherit |= 2u;
-        command.dispatch_indirect(screened_kernel(terminal_histogram_elision && depth + 1 == max_depth_ ? 1 : 0,
-                                                  fast_stats, fused_score, simd_level, native_bounds),
+        bool terminal = terminal_histogram_elision && depth + 1 == max_depth_;
+        auto kernel = screened_kernel(terminal, fast_stats, fused_score, simd_level, native_bounds);
+        if (implicit_totals && simd_level && fused_score && native_bounds && hp_.bins > 64)
+          kernel = terminal ? "evaluate_splits_screened_terminal_csr" : "evaluate_splits_screened_subtracted_csr";
+        command.dispatch_indirect(kernel,
                                   {current_hist, scales_, data_.cuts, data_.cut_counts, data_.cut_minima,
                                    monotone_buffer_, active_bounds, allowed, candidates, data_.categorical,
                                    unused, unused, unused, current.sums, split_params,
@@ -1162,7 +1340,7 @@ class TreeBuilder {
       }
       bool fuse_select_apply = !depth_fused && !(!depth && data_.quantized_dense) &&
                                data_.rows >= 8192 && parallel_control && parallel_select &&
-                               deferred_statistics && !has_monotone && depth <= 5;
+                               deferred_statistics && !has_monotone && (1u << depth) <= kTreeSelectSlots;
       if (!depth_fused && !fuse_select_apply) {
       if (!depth && data_.quantized_dense)
         command.dispatch_indirect("select_dense_root_split", {candidates, best, scales_, active_bounds,
@@ -1176,18 +1354,21 @@ class TreeBuilder {
         command.dispatch_indirect("select_splits", {candidates, best, scales_, active_bounds, split_params},
                                   nullptr, 0, select_args, {64, 1, 1});
       }
-      if (has_monotone && deferred_statistics)
-        command.dispatch("tree_record_node_bounds", {state, current.ids, current.bounds, history_bounds},
-                         0u, {div_up(capacity, 64), 1, 1}, {64, 1, 1});
-      if (fuse_select_apply) {
+      bool plan_next = controller_plans(depth);
+      if (fuse_select_apply || plan_next) {
         auto sel_threads = std::max<std::size_t>(control_threads, std::min<std::size_t>(512, (std::size_t{1} << depth) * 32u));
+        auto driver = p;
+        if (plan_next) driver.control_flags |= kTreeDriverPlanPartitions;
+        if (!fuse_select_apply) driver.control_flags |= kTreeDriverPreselected;
         command.dispatch("tree_driver_select_apply_prepare_parallel",
-                         {state, current.ids, candidates, current.counts, current.offsets,
-                         history, flags, other.ids, other.sums, selected_splits, selected_counts,
-                         selected_offsets, selected_children, parent_indices, split_params, histogram_params,
+                         {state, current.ids, fuse_select_apply ? candidates : best, current.counts, current.offsets,
+                         history, flags, other.ids, other.sums, selected_splits,
+                         plan_next ? other.counts : selected_counts, plan_next ? block_counts : selected_offsets,
+                         plan_next ? segments : selected_children, parent_indices, split_params, histogram_params,
                          partition_params, parent_count, plan_hist_args, hist_args, plan_part_args, part_args,
-                         scan_args, evaluate_args, select_args, subtract_args, zero_bytes, zero_args},
-                         p, {1, 1, 1}, {sel_threads, 1, 1});
+                         scan_args, evaluate_args, select_args, subtract_args, zero_bytes, zero_args,
+                         data_.cuts, data_.cut_counts},
+                         driver, {1, 1, 1}, {sel_threads, 1, 1});
       } else if (control_fusion)
         command.dispatch(parallel_control ? "tree_driver_apply_prepare_parallel" : "tree_driver_apply_prepare",
                          {state, current.ids, best, current.counts, current.offsets,
@@ -1209,7 +1390,7 @@ class TreeBuilder {
     // asynchronous node emission read.
     if (deferred_statistics)
       command.dispatch("tree_driver_applied_statistics",
-                       {state, history, flags, scales_, has_monotone ? history_bounds : bounds}, p,
+                       {state, history, flags, scales_}, p,
                        {div_up(node_capacity, 64), 1, 1}, {64, 1, 1});
     // Path selections are known once encoded; only the evaluated depth
     // depends on GPU results.
@@ -1246,11 +1427,21 @@ class TreeBuilder {
     learner_.active_tuning["partition_bin_predicate"] = bin_predicate;
     learner_.active_tuning["split_screening"] = split_screening;
     learner_.active_tuning["root_screening"] = root_screening;
+    learner_.active_tuning["partition_plan_fusion"] = partition_plan;
+    learner_.active_tuning["fused_hist_eval"] = fused_hist_eval && fused_min_depth < max_depth_;
+    learner_.active_tuning["csr_implicit_total"] = implicit_totals;
+    learner_.active_tuning["csr_root_lanes"] = root_width;
+    learner_.active_tuning["csr_root_chunks"] = root_bins.chunk_count;
+    learner_.active_tuning["csr_partition_index"] = static_cast<bool>(csr_index);
+    learner_.active_tuning["histogram_direct_root"] = direct_root;
+    learner_.active_tuning["partition_identity_rows"] = identity_rows;
+    learner_.active_tuning["partition_inline"] = inline_partitions;
     learner_.active_tuning["split_node_cutoff"] = node_cutoff;
     learner_.active_tuning["split_inherit_parent"] = inherit_parent;
     learner_.active_tuning["split_simd_tier"] = any_simd_level;
     learner_.active_tuning["split_threads"] = parallel_split_groups ? 256 : 32;
-    learner_.active_tuning["gpu_tree_scratch_bytes"] = gpu_tree_scratch_bytes();
+    learner_.active_tuning["gpu_tree_scratch_bytes"] = scratch_bytes;
+    learner_.active_tuning["terminal_histogram_pairs"] = pair_slots;
     learner_.active_tuning["gpu_row_init"] = gpu_row_init_;
     learner_.active_tuning["replay_path_elision"] = path_elision_;
     learner_.active_tuning["tree_buffer_requests"] = workspace_.requests;
@@ -1269,7 +1460,7 @@ class TreeBuilder {
     if (async_round_) {
       // The next round's margin update reads this table on the GPU. The
       // learner replays the same history and compares before publishing.
-      require(node_capacity <= 2048, "GPU tree node emission supports at most depth ten.");
+      require(node_capacity <= 4 * kTreeDriverSlots, "GPU tree node emission capacity exceeded.");
       round.unit_mismatch = unit_hessian ? scales_ : Buffer{};
       round.unit_groups = learner_.groups;
       bool batch_emit = static_cast<bool>(async_round_->nodes);
@@ -1291,7 +1482,7 @@ class TreeBuilder {
     }
     learner_.record(root_command_ ? "gradient_tree" : "gpu_tree", command.wait());
     learner_.active_tuning["tree_encoders"] += command.encoder_count();
-    if (gpu_colsample) rng_.discard(*rng_cursor.as<u32>());
+    if (gpu_colsample) rng_.discard(rng_cursors.as<u32>()[max_depth_ - 1]);
     if (unit_hessian)
       learner_.active_tuning["histogram_unit_hessian"] =
           !reinterpret_cast<GradCert const*>(scales_.as<Pair>() + learner_.groups)[tree_.group].unit_mismatch;
@@ -1307,10 +1498,7 @@ class TreeBuilder {
     if (queue_.empty()) return result;
     // Match the reference CPU driver's batch size, including column-sampling
     // order when a level exceeds 256 nodes. CUDA uses the same driver with 1024.
-    std::size_t batch_limit = (!lossguide_ && !max_leaves_ && cache_limit_ >= 4096 &&
-                               data_.rows >= 4096 &&
-                               colsample_bylevel_ == 1.0f &&
-                               colsample_bynode_ == 1.0f) ? 2048 : 256;
+    auto limit = batch_limit();
     do {
       auto depth = queue_.top().node.depth;
       do {
@@ -1321,7 +1509,7 @@ class TreeBuilder {
           result.push_back(std::move(leaf));
         }
         if (lossguide_) break;
-      } while (!queue_.empty() && queue_.top().node.depth == depth && result.size() < batch_limit);
+      } while (!queue_.empty() && queue_.top().node.depth == depth && result.size() < limit);
     } while (!lossguide_ && result.empty() && !queue_.empty());
     return result;
   }
@@ -1511,7 +1699,7 @@ class TreeBuilder {
       if (!rebuild.empty()) {
         Buffer rebuild_totals = workspace_.get(checked_product(checked_product(parents.size(), targets_), sizeof(IntPair)));
         command.zero(rebuild_totals);
-        command.dispatch("histogram_csr_accumulate",
+        command.dispatch(csr_histogram_kernel(),
                          {data_.sparse_->csr_row_ptr, data_.sparse_->csr_col_idx, data_.sparse_->csr_bins,
                           rows_, gradient_, workspace_.copy(rebuild), combined, rebuild_totals},
                          hp_, {rebuild.size(), targets_, 1});
@@ -1602,16 +1790,20 @@ class TreeBuilder {
     u32 packed_req = learner_.integer("metal_histogram_packed_bins", 16);
     bool packed_mask = data_.packed_bins_masked() && learner_.integer("metal_histogram_packed_mask", 1) != 0;
     u32 packed_chunk = packed_req ? std::max<u32>(1, std::min<u32>(packed_req / 4, div_up(data_.cols, 4))) : 0u;
-    bool fast_host_fused = large_host && !parents.empty() && fused_ && !sparse_pipeline_ &&
-        targets_ == 1 && !has_categories_ && data_.histogram_bins <= 256 &&
-        fallback_parallel_splits && queue_.empty() && features_per_group_ == 4 &&
-        partition_input_.native() == data_.data.native() &&
-        (data_.quantized_dense || histogram_missing_) && packed_chunk > 0 &&
+    bool can_pack = large_host && fused_ && !sparse_pipeline_ && features_per_group_ == 4 &&
+        (packed_req == 4 || packed_req == 16) && (data_.quantized_dense || histogram_missing_) &&
         data_.histogram_bins <= (data_.quantized_dense || packed_mask ? 256u : 255u);
+    bool fast_host_fused = can_pack && !has_categories_ && queue_.empty() &&
+        partition_input_.native() == data_.data.native() &&
+        (fallback_parallel_splits || (vector_ && subtraction_count && n == 2 * subtraction_count));
     Buffer packed_bins;
-    if (fast_host_fused) {
+    if (fast_host_fused || (can_pack && (vector_ || has_categories_))) {
       packed_bins = data_.packed_bins(packed_chunk);
       if (!packed_bins) fast_host_fused = false;
+      else {
+        learner_.active_tuning["histogram_packed_bins"] = packed_req;
+        learner_.active_tuning["histogram_packed_mask"] = packed_mask;
+      }
     }
 
     RowSegments segments{workspace_.copy(std::array<u32, 1>{data_.rows}), workspace_.copy(std::array<u32, 1>{0})};
@@ -1635,6 +1827,21 @@ class TreeBuilder {
     Buffer subtraction_buffer = workspace_.get(subtraction_count * sizeof(HistSubtract));
     Buffer node_totals = sparse_pipeline_ ? workspace_.get(checked_product(checked_product(n, targets_), sizeof(IntPair))) : Buffer{};
     if (sparse_pipeline_) command.zero(node_totals);
+
+    // The same packed words serve every output. Grid y selects the
+    // gradient, certificate, and destination for a given target.
+    auto packed_histogram = [&](const Buffer& hist_tasks, const Buffer& hist_args, bool tiles) {
+      bool unit_hess = !compact_ && learner_.objective() == 0 && data_.get_info("weight").empty() &&
+                       learner_.integer("metal_histogram_unit_hessian", 1) != 0;
+      std::string hk = data_.quantized_dense ? "histogram_tiled_dense_w4_packed" :
+          (packed_mask ? "histogram_tiled_missing_w4_packed_mask" : "histogram_tiled_missing_w4_packed");
+      if (unit_hess) hk += "_unit";
+      HistParams hp_tiled = hp_;
+      hp_tiled.tasks = u32(kHistogramCertI32) | (packed_chunk << kHistogramPackedShift);
+      if (tiles) hp_tiled.tasks |= u32(kHistogramTileRecords) | u32(kHistogramTileMajor);
+      command.dispatch_indirect(hk, {packed_bins, rows_, gradient_, scales_, hist_tasks, hist, workspace_.get(0)},
+                                hp_tiled, hist_args, {256, 1, 1});
+    };
 
     if (fast_host_fused) {
       // Single-pass bin partition + fused plan/fill + packed w4 tiled unit/missing histogram.
@@ -1661,7 +1868,7 @@ class TreeBuilder {
       auto split_buffer = workspace_.copy(p_splits);
       auto parent_count_buf = workspace_.copy(std::array<u32, 1>{static_cast<u32>(parents.size())});
       auto sp_buf = workspace_.copy(std::array<SplitParams, 1>{sp_});
-      PartitionParams pp{data_.rows, data_.cols, n, learner_.integer("metal_partition_aggregation", 1)};
+      PartitionParams pp{data_.rows, data_.cols, n, learner_.integer("metal_partition_aggregation", 1) != 0};
       auto pp_buf = workspace_.copy(std::array<PartitionParams, 1>{pp});
       auto unused = workspace_.get(0);
       command.dispatch("plan_partitions_parallel_bins",
@@ -1677,9 +1884,10 @@ class TreeBuilder {
 
       auto tile_cap = div_up(total_rows, rows_per_tile_) + n;
       auto hist_tasks = workspace_.get(tile_cap * sizeof(HistTask));
-      auto hist_args = dispatch_arguments(1);
+      auto hist_args = dispatch_arguments(targets_);
       auto fill_nodes = workspace_.get(n * sizeof(u32));
-      auto fill_args = workspace_.copy(std::array<u32, 3>{static_cast<u32>(div_up(histogram_words_ / 4, 256)), 0u, 1u});
+      // fill_histogram_built_list launches one group per feature.
+      auto fill_args = workspace_.copy(std::array<u32, 3>{data_.cols, 0u, targets_});
       HistogramPlanParams hp_plan{n, data_.cols, features_per_group_, rows_per_tile_, 1u,
                                   u32(kHistogramPlanTiles) | u32(kHistogramPlanSingleOwner)};
       auto hp_plan_buf = workspace_.copy(std::array<HistogramPlanParams, 1>{hp_plan});
@@ -1689,16 +1897,7 @@ class TreeBuilder {
                         pp_buf, hp_plan_buf},
                        nullptr, 0, {div_up(parents.size(), 64), 1, 1}, {64, 1, 1});
       command.dispatch_indirect("fill_histogram_built_list", {hist, fill_nodes}, hp_, fill_args);
-      bool unit_hess = !compact_ && learner_.objective() == 0 && data_.get_info("weight").empty() &&
-                       learner_.integer("metal_histogram_unit_hessian", 1) != 0;
-      std::string hk = data_.quantized_dense ? "histogram_tiled_dense_w4_packed" :
-          (packed_mask ? "histogram_tiled_missing_w4_packed_mask" : "histogram_tiled_missing_w4_packed");
-      if (unit_hess) hk += "_unit";
-      HistParams hp_tiled = hp_;
-      hp_tiled.tasks = u32(kHistogramTileRecords) | u32(kHistogramTileMajor) | u32(kHistogramCertI32) |
-                       (packed_chunk << kHistogramPackedShift);
-      command.dispatch_indirect(hk, {packed_bins, rows_, gradient_, scales_, hist_tasks, hist, unused},
-                                hp_tiled, hist_args, {256, 1, 1});
+      packed_histogram(hist_tasks, hist_args, true);
     } else {
     if (!parents.empty() && fused_) segments = partition(command, parents);
     command.zero(hist);
@@ -1714,7 +1913,7 @@ class TreeBuilder {
       command.dispatch("plan_histograms", {segments.counts, segments.offsets, workspace_.copy(parent_indices), tasks, subtraction_buffer, arguments},
                        plan, {div_up(n, 64), 1, 1}, {64, 1, 1});
       if (sparse_pipeline_) {
-        command.dispatch_indirect("histogram_csr_accumulate",
+        command.dispatch_indirect(csr_histogram_kernel(),
                                   {data_.sparse_->csr_row_ptr, data_.sparse_->csr_col_idx, data_.sparse_->csr_bins,
                                    rows_, gradient_, tasks, hist, node_totals},
                                   hp_, arguments);
@@ -1723,6 +1922,8 @@ class TreeBuilder {
         command.dispatch("histogram_csr_finalize_missing",
                          {hist, node_totals, data_.cut_counts, segments.counts},
                          sp_csr, {data_.cols, n, targets_}, {32, 1, 1});
+      } else if (packed_bins) {
+        packed_histogram(tasks, arguments, false);
       } else {
         command.dispatch_indirect(histogram_kernel(), {data_.bins, rows_, gradient_, scales_, tasks, hist}, hp_, arguments);
       }
@@ -1740,7 +1941,7 @@ class TreeBuilder {
       }
       subtraction_buffer = workspace_.copy(subtraction);
       if (sparse_pipeline_) {
-        command.dispatch("histogram_csr_accumulate",
+        command.dispatch(csr_histogram_kernel(),
                          {data_.sparse_->csr_row_ptr, data_.sparse_->csr_col_idx, data_.sparse_->csr_bins,
                           rows_, gradient_, workspace_.copy(tasks), hist, node_totals},
                          hp_, {tasks.size(), targets_, 1});
@@ -2038,9 +2239,16 @@ class TreeBuilder {
     }
     command.dispatch("vector_histogram_scan", {hist, data_.cut_counts, data_.categorical, sorted, scans, totals},
                      p, {data_.cols, n, targets_}, {32, 1, 1});
-    command.dispatch("evaluate_vector_splits", {hist, scales_, data_.cut_counts, data_.categorical, monotone_buffer_,
-                                               bounds, allowed, totals, scans, tiled_candidates},
-                     p, {data_.cols, n, tiles}, {32, 1, 1});
+    bool l2 = !has_monotone && sp_.reg_alpha == 0 && sp_.max_delta_step == 0 &&
+              sp_.reg_lambda >= 0 && std::isfinite(sp_.reg_lambda);
+    auto width = tiles > 1 ? tile : data_.histogram_bins;
+    // Up to four SIMD groups share the bin range without materializing
+    // extra tiles or launching a second candidate reduction.
+    u32 score_threads = 32u * std::clamp<u32>(div_up(width, 32), 1, 4);
+    command.dispatch(l2 ? "evaluate_vector_splits_l2" : "evaluate_vector_splits",
+                     {hist, scales_, data_.cut_counts, data_.categorical, monotone_buffer_,
+                      bounds, allowed, totals, scans, tiled_candidates},
+                     p, {data_.cols, n, tiles}, {score_threads, 1, 1});
     if (tiles > 1)
       command.dispatch("reduce_vector_split_tiles", {tiled_candidates, data_.cut_counts, data_.categorical, candidates},
                        p, {data_.cols, n, 1}, {32, 1, 1});
@@ -2049,7 +2257,7 @@ class TreeBuilder {
                      p, {div_up(n, 64), 1, 1}, {64, 1, 1});
     if (!sp_.use_parent_sums && data_.quantized_dense)
       command.dispatch("vector_dense_root_weights", {hist, scales_, data_.cut_counts, bounds, weights},
-                       p, {div_up(targets_, 32), 1, 1}, {32, 1, 1});
+                       p, {targets_, 1, 1}, {32, 1, 1});
     return weights;
   }
 
@@ -2063,6 +2271,8 @@ class TreeBuilder {
   }
   std::string_view split_kernel() const {
     if (!parallel_splits_) return "evaluate_splits";
+    if (has_categories_ && data_.histogram_bins <= 256 && split_screening_eligible())
+      return "evaluate_splits_mixed";
     return split_skip_empty_bins_ ? "evaluate_splits_simd_sparse" : "evaluate_splits_simd";
   }
 
@@ -2087,7 +2297,7 @@ class TreeBuilder {
   TreeWorkspace workspace_;
   Command* root_command_;
   GpuTreeRound* async_round_;
-  Buffer precomputed_root_;
+  Buffer precomputed_root_, gradient_codes_;
   std::vector<int> monotone_;
   std::vector<std::vector<u32>> interactions_;
   std::vector<std::set<u32>> paths_;
@@ -2100,7 +2310,7 @@ class TreeBuilder {
 
 Tree Learner::grow(Matrix& data, Buffer const& gradient, Buffer const& scales, u32 group, float eta,
                    bool compact, u32 targets, u32 outputs, Command* root_command, GpuTreeRound* async_round,
-                   Buffer const& precomputed_root, int workspace_slot) {
+                   Buffer const& precomputed_root, int workspace_slot, Buffer const& gradient_codes) {
   bool persistent = integer("metal_tree_workspace", 1) && integer("metal_tree_persistent_workspace", 1);
   std::vector<Buffer> temporary;
   std::vector<std::vector<std::uint8_t>> temporary_inputs;
@@ -2125,7 +2335,7 @@ Tree Learner::grow(Matrix& data, Buffer const& gradient, Buffer const& scales, u
     }
   }
   return TreeBuilder(*this, data, gradient, scales, rng_, group, eta, compact, targets, outputs, *ws_ptr,
-                     *in_ptr, root_command, async_round, precomputed_root).grow();
+                     *in_ptr, root_command, async_round, precomputed_root, gradient_codes).grow();
 }
 
 Tree replay_gpu_tree(GpuTreeRound const& round, u32& evaluated_levels) {

@@ -54,15 +54,13 @@ inline void evaluate_parallel_subtracted_feature(
     parent[0] = as_type<uint>(w);
     parent[1] = as_type<uint>(cox_float_result(total.x));
     parent[2] = as_type<uint>(cox_float_result(total.y));
-    parent[3] = as_type<uint>(scalar_gain_fast(total, w, p));
+    uint2 gain = as_type<uint2>(hist_parent_gain(total, w, bounds[node], p));
+    parent[3] = gain.x;
+    parent[4] = gain.y;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  long2 preceding = 0, present = 0;
-  for (uint g = 0; g < 8; ++g) {
-    long2 sum = group_sums[g];
-    present += sum;
-    if (g < group) preceding += sum;
-  }
+  long2 present;
+  long2 preceding = histogram_group_scan(group_sums, group, lane, present);
   long2 left = preceding + prefix;
   long2 missing = total_int - present;
   float w = as_type<float>(parent[0]);
@@ -70,7 +68,7 @@ inline void evaluate_parallel_subtracted_feature(
   best.parent_weight = w;
   uint order = 0xffffffffu;
   if (tid < count && allowed[index]) {
-    float parent_gain = as_type<float>(parent[3]);
+    ulong parent_gain = as_type<ulong>(uint2(parent[3], parent[4]));
     if (!SkipEmptyBins || tid == 0 || value.x != 0 || value.y != 0) {
       float previous = best.gain;
       if (FastStats) consider_split_stats_fast<false, true>(best, left, total_int - left, scale,
@@ -128,14 +126,14 @@ inline void evaluate_parallel_subtracted_feature(
 
 kernel void evaluate_splits_parallel_subtracted_gain(PARALLEL_SPLIT_ARGUMENTS) {
   threadgroup long2 sums[8];
-  threadgroup uint choices[25], parent[4];
+  threadgroup uint choices[25], parent[5];
   evaluate_parallel_subtracted_feature<false>(histogram, scales, cuts, counts, minima, monotone,
       bounds, allowed, output, node_sums, p, parent_histogram, subtraction, id, tid, sums, choices, parent);
 }
 
 kernel void evaluate_splits_parallel_sparse_subtracted_gain(PARALLEL_SPLIT_ARGUMENTS) {
   threadgroup long2 sums[8];
-  threadgroup uint choices[25], parent[4];
+  threadgroup uint choices[25], parent[5];
   evaluate_parallel_subtracted_feature<true>(histogram, scales, cuts, counts, minima, monotone,
       bounds, allowed, output, node_sums, p, parent_histogram, subtraction, id, tid, sums, choices, parent);
 }
@@ -143,42 +141,42 @@ kernel void evaluate_splits_parallel_sparse_subtracted_gain(PARALLEL_SPLIT_ARGUM
 
 kernel void evaluate_splits_parallel_subtracted_gain_stats(PARALLEL_SPLIT_ARGUMENTS) {
   threadgroup long2 sums[8];
-  threadgroup uint choices[25], parent[4];
+  threadgroup uint choices[25], parent[5];
   evaluate_parallel_subtracted_feature<false, true>(histogram, scales, cuts, counts, minima, monotone,
       bounds, allowed, output, node_sums, p, parent_histogram, subtraction, id, tid, sums, choices, parent);
 }
 
 kernel void evaluate_splits_parallel_sparse_subtracted_gain_stats(PARALLEL_SPLIT_ARGUMENTS) {
   threadgroup long2 sums[8];
-  threadgroup uint choices[25], parent[4];
+  threadgroup uint choices[25], parent[5];
   evaluate_parallel_subtracted_feature<true, true>(histogram, scales, cuts, counts, minima, monotone,
       bounds, allowed, output, node_sums, p, parent_histogram, subtraction, id, tid, sums, choices, parent);
 }
 
 kernel void evaluate_splits_parallel_terminal_gain(PARALLEL_SPLIT_ARGUMENTS) {
   threadgroup long2 sums[8];
-  threadgroup uint choices[25], parent[4];
+  threadgroup uint choices[25], parent[5];
   evaluate_parallel_subtracted_feature<false, false, false>(histogram, scales, cuts, counts, minima, monotone,
       bounds, allowed, output, node_sums, p, parent_histogram, subtraction, id, tid, sums, choices, parent);
 }
 
 kernel void evaluate_splits_parallel_terminal_gain_stats(PARALLEL_SPLIT_ARGUMENTS) {
   threadgroup long2 sums[8];
-  threadgroup uint choices[25], parent[4];
+  threadgroup uint choices[25], parent[5];
   evaluate_parallel_subtracted_feature<false, true, false>(histogram, scales, cuts, counts, minima, monotone,
       bounds, allowed, output, node_sums, p, parent_histogram, subtraction, id, tid, sums, choices, parent);
 }
 
 kernel void evaluate_splits_parallel_sparse_terminal_gain(PARALLEL_SPLIT_ARGUMENTS) {
   threadgroup long2 sums[8];
-  threadgroup uint choices[25], parent[4];
+  threadgroup uint choices[25], parent[5];
   evaluate_parallel_subtracted_feature<true, false, false>(histogram, scales, cuts, counts, minima, monotone,
       bounds, allowed, output, node_sums, p, parent_histogram, subtraction, id, tid, sums, choices, parent);
 }
 
 kernel void evaluate_splits_parallel_sparse_terminal_gain_stats(PARALLEL_SPLIT_ARGUMENTS) {
   threadgroup long2 sums[8];
-  threadgroup uint choices[25], parent[4];
+  threadgroup uint choices[25], parent[5];
   evaluate_parallel_subtracted_feature<true, true, false>(histogram, scales, cuts, counts, minima, monotone,
       bounds, allowed, output, node_sums, p, parent_histogram, subtraction, id, tid, sums, choices, parent);
 }

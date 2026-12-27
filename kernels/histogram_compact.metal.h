@@ -153,10 +153,11 @@ kernel void fill_histogram_built(device uint4* histogram [[buffer(0)]],
 kernel void fill_histogram_built_list(device uint4* histogram [[buffer(0)]],
                                       device const uint* fill_nodes [[buffer(1)]],
                                       constant HistParams& p [[buffer(2)]],
-                                      uint2 block [[threadgroup_position_in_grid]],
+                                      uint3 block [[threadgroup_position_in_grid]],
                                       uint tid [[thread_index_in_threadgroup]]) {
   if (block.x >= p.cols) return;
   uint node = fill_nodes[block.y];
-  ulong offset = (ulong(node) * p.cols + block.x) * (p.bins + 1);
+  if (p.tasks & kHistogramPairSlots) node >>= 1;
+  ulong offset = ((ulong(node) * max(p.padding1, 1u) + block.z) * p.cols + block.x) * (p.bins + 1);
   for (uint bin = tid; bin <= p.bins; bin += 256) histogram[offset + bin] = uint4(0);
 }

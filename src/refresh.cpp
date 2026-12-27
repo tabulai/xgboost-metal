@@ -30,22 +30,26 @@ void Learner::configure_tree() {
   }
   auto process = str("process_type", "default");
   require(process == "default" || process == "update", "process_type must be default or update.");
-  std::istringstream sequence(str("updater", "grow_metal_hist"));
-  std::vector<std::string> updaters;
-  for (std::string name; std::getline(sequence, name, ',');) {
-    if (name == "grow_quantile_histmaker" || name == "grow_gpu_hist") name = "grow_metal_hist";
-    require(name == "grow_metal_hist" || name == "refresh" || name == "prune",
-            "Unknown or unsupported Metal tree updater: " + name);
-    require(name != "grow_metal_hist" || updaters.empty(), "The grow updater must be first in the updater sequence.");
-    updaters.push_back(std::move(name));
-  }
-  require(!updaters.empty(), "The tree updater sequence must not be empty.");
-  tree_updaters_ = std::move(updaters);
-  if (params.contains("updater")) {
+  // Prediction also calls configure(). Avoid rebuilding a string
+  // stream and updater sequence for the default tree method.
+  if (auto it = params.find("updater"); it != params.end()) {
+    std::istringstream sequence(it->second);
+    std::vector<std::string> updaters;
+    for (std::string name; std::getline(sequence, name, ',');) {
+      if (name == "grow_quantile_histmaker" || name == "grow_gpu_hist") name = "grow_metal_hist";
+      require(name == "grow_metal_hist" || name == "refresh" || name == "prune",
+              "Unknown or unsupported Metal tree updater: " + name);
+      require(name != "grow_metal_hist" || updaters.empty(), "The grow updater must be first in the updater sequence.");
+      updaters.push_back(std::move(name));
+    }
+    require(!updaters.empty(), "The tree updater sequence must not be empty.");
+    tree_updaters_ = std::move(updaters);
     static std::once_flag warned;
     std::call_once(warned, [this] {
       if (integer("verbosity", 1)) warning("You have manually specified the `updater` parameter. The `tree_method` parameter will be ignored. Incorrect sequence of updaters will produce undefined behavior. For common uses, we recommend using `tree_method` parameter instead.");
     });
+  } else if (tree_updaters_.size() != 1 || tree_updaters_.front() != "grow_metal_hist") {
+    tree_updaters_ = {"grow_metal_hist"};
   }
   (void)boolean("refresh_leaf", true);
   if (process == "update" && trees_to_update_.empty()) {
@@ -89,7 +93,7 @@ Buffer Learner::refresh_buffer(std::string key, std::size_t bytes) {
 }
 
 void Learner::modify_tree(Tree& tree, Matrix const& data, Buffer const& gradient, float eta,
-                          std::string_view updater, bool compact) {
+                          std::string_view updater, bool compact, Command* prologue, bool prune_after) {
   require(tree.outputs == 1, std::string(updater) + " is not supported with multi-target trees by the reference updater.");
   struct Level { u32 begin, count; };
   std::vector<Level> levels;
@@ -121,27 +125,30 @@ void Learner::modify_tree(Tree& tree, Matrix const& data, Buffer const& gradient
                    0, static_cast<u32>(tree.nodes.size()), 0, 0,
                    eta, number("reg_alpha", 0), number("reg_lambda", 1), number("max_delta_step", 0),
                    number("min_split_loss", 0), integer("max_depth", 6), boolean("refresh_leaf", true), 0};
-  Command command(updater, integer("metal_coalesce_encoders", 0), integer("metal_compute_fill", 0));
+  std::optional<Command> owned;
+  if (!prologue) owned.emplace(updater, integer("metal_coalesce_encoders", 0), integer("metal_compute_fill", 0));
+  auto& command = prologue ? *prologue : *owned;
   Buffer transposed_source;
-  if (updater == "prune") {
+  auto prune = [&](Command& target) {
     for (std::size_t depth = levels.size(); depth-- > 0;) {
       p.begin = levels[depth].begin; p.count = levels[depth].count; p.depth = depth;
-      command.dispatch("prune_level", {parent_ids, nodes, weights}, p, {div_up(p.count, 64), 1, 1}, {64, 1, 1});
+      target.dispatch("prune_level", {parent_ids, nodes, weights}, p, {div_up(p.count, 64), 1, 1}, {64, 1, 1});
     }
+  };
+  if (updater == "prune") {
+    prune(command);
   } else {
     auto row_bytes = checked_product(data.rows, sizeof(u32));
     auto node_bytes = checked_product(tree.nodes.size(), sizeof(u32));
-    auto rows = refresh_buffer("rows", row_bytes), scratch = refresh_buffer("scratch", row_bytes);
+    auto rows = refresh_buffer("rows", row_bytes);
     auto ranks = refresh_buffer("ranks", row_bytes);
     auto counts = refresh_buffer("counts", node_bytes), offsets = refresh_buffer("offsets", node_bytes);
     auto capacity = std::max(div_up(data.rows, 256) + max_parents,
                              div_up(data.rows, kRefreshRowsPerTile) + leaves.size());
     require(capacity <= UINT32_MAX, "Refresh task count exceeds the dispatch index range.");
     auto tasks = refresh_buffer("tasks", checked_product(capacity, sizeof(PartitionTask)));
-    auto segments = refresh_buffer("segments", checked_product(max_parents, sizeof(PartitionSegment)));
-    auto block_counts = refresh_buffer("block_counts", checked_product(capacity, sizeof(u32)));
-    auto arguments = refresh_buffer("arguments", 3 * sizeof(u32));
-    std::array<u32, 3> initial_arguments{0, 1, 1};
+    auto arguments = refresh_buffer("arguments", 4 * sizeof(u32));
+    std::array<u32, 4> initial_arguments{0, 1, 1, 0};
     std::memcpy(arguments.data(), initial_arguments.data(), sizeof(initial_arguments));
     auto category_buffer = copy("categories", tree.categories);
     // Like histogram growth, refresh traverses the matrix's stored category
@@ -159,21 +166,37 @@ void Learner::modify_tree(Tree& tree, Matrix const& data, Buffer const& gradient
       input = columns;
     }
     active_tuning["refresh_columns"] = p.column_major;
-    command.dispatch("refresh_rows", {rows, counts, offsets}, p, {div_up(std::max(p.rows, p.nodes), 256), 1, 1});
-    for (auto level : levels) {
-      if (!level.count) continue;
-      p.begin = level.begin; p.count = level.count;
-      command.zero(arguments.prefix(sizeof(u32)));
-      command.dispatch("refresh_partition_plan", {parent_ids, nodes, counts, offsets, tasks, segments, arguments},
-                       p, {div_up(p.count, 64), 1, 1}, {64, 1, 1});
-      PartitionParams pp{data.rows, data.cols, 2 * p.count, 0};
-      command.dispatch_indirect("refresh_partition_flags", {input, rows, nodes, tasks, ranks, block_counts, category_buffer}, p, arguments);
-      command.dispatch("partition_segment_scan", {segments, block_counts, counts, offsets}, pp, {div_up(p.count, 64), 1, 1}, {64, 1, 1});
-      command.dispatch_indirect("partition_segment_scatter", {rows, tasks, segments, ranks, block_counts, offsets, scratch}, pp, arguments);
-      // Completed leaves retain their disjoint segments while deeper parents
-      // continue partitioning, just as deferred leaves do in loss-guided growth.
-      command.dispatch_indirect("partition_segment_copy", {scratch, tasks, rows}, pp, arguments);
+    Buffer spine;
+    if (p.rows && !parents.empty() && leaves.size() <= 256 && boolean("metal_refresh_radix", true)) {
+      p.tiles = static_cast<u32>(div_up(p.rows, 256));
+      p.count = static_cast<u32>(leaves.size());
+      auto codes = refresh_buffer("leaf_codes", node_bytes);
+      for (u32 i = 0; i < p.count; ++i) codes.as<u32>()[leaves[i]] = i;
+      spine = refresh_buffer("spine", checked_product(checked_product(p.tiles, p.count), sizeof(u32)));
+      command.dispatch("refresh_route", {input, nodes, category_buffer, codes, ranks, spine}, p, {p.tiles, 1, 1});
+      RadixParams rp{p.rows, 1, p.tiles, 0};
+      command.dispatch("radix_scan_spine", {spine, counts}, rp, {p.count, 1, 1});
+    } else {
+      auto scratch = refresh_buffer("scratch", row_bytes);
+      auto segments = refresh_buffer("segments", checked_product(max_parents, sizeof(PartitionSegment)));
+      auto block_counts = refresh_buffer("block_counts", checked_product(capacity, sizeof(u32)));
+      command.dispatch("refresh_rows", {rows, counts, offsets}, p, {div_up(std::max(p.rows, p.nodes), 256), 1, 1});
+      for (auto level : levels) {
+        if (!level.count) continue;
+        p.begin = level.begin; p.count = level.count;
+        command.zero(arguments.prefix(sizeof(u32)));
+        command.dispatch("refresh_partition_plan", {parent_ids, nodes, counts, offsets, tasks, segments, arguments},
+                         p, {div_up(p.count, 64), 1, 1}, {64, 1, 1});
+        PartitionParams pp{data.rows, data.cols, 2 * p.count, 0};
+        command.dispatch_indirect("refresh_partition_flags", {input, rows, nodes, tasks, ranks, block_counts, category_buffer}, p, arguments);
+        command.dispatch("partition_segment_scan", {segments, block_counts, counts, offsets}, pp, {div_up(p.count, 64), 1, 1}, {64, 1, 1});
+        command.dispatch_indirect("partition_segment_scatter", {rows, tasks, segments, ranks, block_counts, offsets, scratch}, pp, arguments);
+        // Completed leaves retain their disjoint segments while deeper parents
+        // continue partitioning, just as deferred leaves do in loss-guided growth.
+        command.dispatch_indirect("partition_segment_copy", {scratch, tasks, rows}, pp, arguments);
+      }
     }
+    active_tuning["refresh_radix"] = p.tiles != 0;
     auto leaf_ids = copy("leaves", leaves), live_ids = copy("live", live);
     auto ranges = refresh_buffer("ranges", checked_product(leaves.size(), 2 * sizeof(u32)));
     auto partial = refresh_buffer("partial", checked_product(capacity, kSurvivalSumBytes));
@@ -181,6 +204,8 @@ void Learner::modify_tree(Tree& tree, Matrix const& data, Buffer const& gradient
     p.count = leaves.size();
     command.zero(arguments.prefix(sizeof(u32)));
     command.dispatch("refresh_sum_plan", {leaf_ids, counts, offsets, tasks, ranges, arguments}, p, {div_up(p.count, 64), 1, 1}, {64, 1, 1});
+    if (p.tiles)
+      command.dispatch("refresh_scatter", {ranks, spine, offsets, rows}, p, {p.tiles, 1, 1});
     command.dispatch_indirect("refresh_partial", {gradient, rows, tasks, partial}, p, arguments);
     command.dispatch("refresh_leaf_sums", {partial, ranges, leaf_ids, sums}, p, {p.count, 1, 1});
     for (auto it = levels.rbegin(); it != levels.rend(); ++it) {
@@ -190,7 +215,19 @@ void Learner::modify_tree(Tree& tree, Matrix const& data, Buffer const& gradient
     p.count = live.size();
     command.dispatch("refresh_apply", {live_ids, nodes, sums, weights}, p, {div_up(p.count, 64), 1, 1}, {64, 1, 1});
   }
-  record(std::string(updater), command.wait());
+  if (prune_after) {
+    // Refresh changes statistics but preserves topology. Reuse its nodes,
+    // weights and level indices directly. Separate buffers on the same
+    // command queue retain both profiler intervals without a host readback.
+    Command next("prune", integer("metal_coalesce_encoders", 0), integer("metal_compute_fill", 0));
+    prune(next);
+    command.commit();
+    auto seconds = next.wait();
+    record("refresh", command.wait());
+    record("prune", seconds);
+  } else {
+    record(std::string(updater), command.wait());
+  }
   if (transposed_source) { refresh_source_ = transposed_source; refresh_matrix_ = data.weak_from_this(); }
   std::memcpy(tree.nodes.data(), nodes.data(), nodes.size());
   std::memcpy(tree.base_weights.data(), weights.data(), weights.size());

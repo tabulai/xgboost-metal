@@ -55,28 +55,30 @@ kernel void gradient_scales(device const uint* partial [[buffer(0)]],
                              constant GradientParams& p [[buffer(2)]],
                              uint2 block [[threadgroup_position_in_grid]],
                              uint lane [[thread_index_in_threadgroup]]) {
-  threadgroup uint sums[256 * kObjectiveMassWords];
+  // Distribute limbs across the eight SIMD groups, then propagate
+  // carries once. At 512 rows per tile there are at most 2^23 tiles.
+  // Each limb sum is below 2^55, so both parts of the SIMD sum fit uint.
+  threadgroup ulong sums[kObjectiveMassWords];
   ulong tiles = (ulong(p.rows) + kGradientRowsPerTile - 1) / kGradientRowsPerTile;
-  auto total = mass_zero();
-  for (ulong tile = lane; tile < tiles; tile += 256) {
-    ulong offset = ((ulong(block.y) * tiles + tile) * 2 + block.x) * kObjectiveMassWords;
-    total = mass_sum(total, mass_load(partial + offset));
-  }
-  for (uint word = 0; word < kObjectiveMassWords; ++word)
-    sums[lane * kObjectiveMassWords + word] = total.word[word];
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint delta = 128; delta; delta >>= 1) {
-    if (lane < delta) {
-      ObjectiveMass other;
-      for (uint word = 0; word < kObjectiveMassWords; ++word)
-        other.word[word] = sums[(lane + delta) * kObjectiveMassWords + word];
-      total = mass_sum(total, other);
-      for (uint word = 0; word < kObjectiveMassWords; ++word)
-        sums[lane * kObjectiveMassWords + word] = total.word[word];
+  for (uint word = lane / 32; word < kObjectiveMassWords; word += 8) {
+    ulong sum = 0;
+    for (ulong tile = lane & 31u; tile < tiles; tile += 32) {
+      ulong offset = ((ulong(block.y) * tiles + tile) * 2 + block.x) * kObjectiveMassWords;
+      sum += partial[offset + word];
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint low = simd_sum(uint(sum) & 0x07ffffffu);
+    uint high = simd_sum(uint(sum >> 27));
+    if (simd_is_first()) sums[word] = (ulong(high) << 27) + low;
   }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   if (!lane) {
+    ObjectiveMass total;
+    ulong carry = 0;
+    for (uint word = 0; word < kObjectiveMassWords; ++word) {
+      ulong v = sums[word] + carry;
+      total.word[word] = uint(v);
+      carry = v >> 32;
+    }
     int exponent = 0;
     for (uint word = kObjectiveMassWords; word-- > 0;) if (total.word[word]) {
       // Strict next power, as in CUDA CreateRoundingFactor; retain a minimum
@@ -90,6 +92,6 @@ kernel void gradient_scales(device const uint* partial [[buffer(0)]],
         as_type<float>(uint(62 - exponent + 127) << 23);
     if (block.x == 0)
       reinterpret_cast<device GradCert*>(scales + p.groups)[block.y] =
-          GradCert{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+          GradCert{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, uint(bool(p.flags & kGradientRoundedPlane)), 0, 0, 0, 0, 0};
   }
 }

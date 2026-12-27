@@ -196,6 +196,9 @@ Counts check_candidates(std::size_t cases, std::mt19937_64& rng) {
       check(e[4 * i + 1] == gain && e[4 * i + 2] == gain, "Exact scorer families disagree:" + describe());
       check(q[4 * i + 1] == q[4 * i] && q[4 * i + 2] == q[4 * i], "Exact parent gains disagree:" + describe());
       auto r = screened.as<u32>() + 4 * i;
+      check(r[3] != 2, "Quotient digit mismatch" + describe());
+      check(r[3] != 3, "Minimum Hessian mismatch" + describe());
+      check(r[3] != 4, "Histogram prefix mismatch" + describe());
       check(r[3] == 1, "Screened binary64 score differs:" + describe());
       check(r[0] == gain, "Screened split gain differs:" + describe());
       check(!r[1] && !r[2], "Screened leaf weights differ:" + describe());
@@ -519,6 +522,143 @@ void check_features(FeatureCounts& totals, std::mt19937_64& rng) {
     }
   }
 }
+// Exercise every output bin, including bins that never win a split. Each
+// column has a different tail length and the four groups take different
+// certificate paths. The oracle reads the original binary32 pairs.
+void check_root_histograms(std::mt19937_64& rng) {
+  constexpr u32 rows = 4117, groups = 4, bins = 256;
+  constexpr std::array<u32, 8> counts{1, 2, 9, 31, 64, 211, 255, 256};
+  constexpr u32 cols = counts.size();
+  std::vector<Pair> gradients(rows * groups);
+  for (u32 r = 0; r < rows; ++r) {
+    float g = std::ldexp(float(rng() & 0xffffff), int(rng() % 23));
+    if (r == 0) g = 0x1.fffffep60f;
+    if (r == 1) g = -0x1.fffffep59f;
+    if (r & 2u) g = -g;
+    std::fill_n(gradients.begin() + r * groups, groups, Pair{g, std::abs(g)});
+    if (r % 7 == 3) gradients[r * groups + 1] = {float(int(r % 1023) - 511), 511};
+  }
+  gradients[rows * groups - 2] = {511, 512};
+  gradients[rows * groups - 1] = {-17, 2};
+  std::vector<IntPair> expected(groups * cols * (bins + 1));
+  std::array<u32, cols + 1> offsets{};
+  std::vector<u32> entries;
+  for (u32 f = 0; f < cols; ++f) {
+    for (u32 r = 0; r < rows; ++r) {
+      u32 bin = r % (f + 2) ? rng() % counts[f] : 0;
+      if (bin) entries.push_back((r << 8) | bin);
+      for (u32 k = 0; k < groups; ++k) {
+        auto& pair = expected[(k * cols + f) * (bins + 1) + bin];
+        auto value = gradients[r * groups + k];
+        pair.g += static_cast<i64>(value.g);
+        pair.h += static_cast<i64>(value.h);
+      }
+    }
+    offsets[f + 1] = entries.size();
+  }
+  Buffer input(gradients.data(), gradients.size() * sizeof(Pair));
+  Buffer scales(groups * (sizeof(Pair) + sizeof(GradCert))), quantized(rows * groups * sizeof(IntPair));
+  Buffer codes(rows * groups * sizeof(u32)), output(expected.size() * sizeof(IntPair));
+  Buffer ptr(offsets.data(), sizeof(offsets)), list(entries.data(), entries.size() * sizeof(u32));
+  Buffer cuts(counts.data(), sizeof(counts));
+  scales.zero();
+  std::fill_n(scales.as<Pair>(), groups, Pair{1, 1});
+  GradientParams qp{rows, groups};
+  HistParams hp{rows, cols, bins, groups, 0, kHistogramGradientCodes, 0, 1};
+  Command command("quantized root histogram");
+  command.dispatch("quantize_gradients", {input, scales, quantized}, qp, {div_up(rows, 256), groups, 1});
+  command.dispatch("pack_root_gradients", {quantized, scales, codes}, hp, {div_up(rows, 256), groups, 1});
+  command.dispatch("histogram_root_csc_multiclass", {ptr, list, quantized, scales, cuts, output, codes},
+                   hp, {cols, groups, 1});
+  command.wait();
+  auto certs = reinterpret_cast<GradCert const*>(scales.as<Pair>() + groups);
+  check(!certs[0].abs_mismatch && certs[1].abs_mismatch == 1 &&
+        certs[2].abs_mismatch > 1 && certs[3].abs_mismatch > 1, "Root gradient certificate mismatch");
+  check(!std::memcmp(output.data(), expected.data(), output.size()), "Root histogram mismatch");
+}
+
+// A full 4096-row tile needs 13 count bits. With nine trailing zeros,
+// shifting by four is safe for |G| < 2^47. Exercise both sides of that
+// limit with one hot bin, plus signed cancellation and partial tiles.
+void check_histogram_counts(std::mt19937_64& rng) {
+  constexpr u32 tile = 4096, cols = 16, bins = 256;
+  for (bool missing : {false, true}) {
+    for (u32 mode = 0; mode < (missing ? 6u : 19u); ++mode) {
+      bool pair = mode >= 6 && mode < 16;
+      u32 rows = tile + (mode == 3 || mode == 12 || mode == 18 ? 17u : 0u);
+      u32 zeros = mode == 0 ? 13u : 9u;
+      i64 step = i64{1} << zeros;
+      i64 magnitude = (i64{1} << 47) + (mode == 2 ? step : -step);
+      i64 unit = (i64{1} << 42) + (mode == 4);
+      // Exercise the four-word layout with independent low-word carries,
+      // negative high words and cancellation in either channel.
+      if (pair) {
+        magnitude = ((i64{1} << 35) + (mode == 14 ? 1 : -1)) << (mode % 12);
+        unit = ((i64{1} << 35) + (mode == 15 ? 1 : -1)) << ((mode + 7) % 12);
+      }
+      std::vector<u32> words(rows * 4 + (rows + 1) / 2);
+      std::vector<IntPair> values(rows), expected(cols * (bins + 1));
+      GradCert cert{};
+      for (u32 row = 0; row < rows; ++row) {
+        i64 g = (mode == 3 && row % 2) ? magnitude : -magnitude;
+        // Mix a few unaligned rows with large aligned gradients,
+        // force a carry out of the low word, and cover both tile modes.
+        if (mode >= 16) {
+          g = ((mode == 16 && row) || row % 251 == 1) ? -1 : (i64{1} << 47);
+          if (mode == 17 && (row & 1u)) g = -g;
+        }
+        i64 h = unit + (mode == 5 && row + 1 == rows);
+        if (pair) {
+          if (mode == 11 || (mode == 12 && row % 3) || (mode == 13 && (rng() & 1))) g = -g;
+          if (mode == 8 || mode == 11 || (mode == 12 && row % 2) || (mode == 13 && (rng() & 1))) h = -h;
+          if (mode == 9) g = row % 2 ? magnitude : -magnitude;
+          if (mode == 10) h = row % 2 ? unit : -unit;
+        }
+        values[row] = IntPair{g, h};
+        cert.max_g_lo = std::max(cert.max_g_lo, u32(std::abs(g)));
+        cert.max_g_hi = std::max(cert.max_g_hi, u32(std::abs(g) >> 32));
+        cert.or_g_lo |= u32(g);
+        cert.or_g_hi |= u32(g >> 32);
+        cert.max_h_lo = std::max(cert.max_h_lo, u32(std::abs(h)));
+        cert.max_h_hi = std::max(cert.max_h_hi, u32(std::abs(h) >> 32));
+        cert.or_h_lo |= u32(h);
+        cert.or_h_hi |= u32(h >> 32);
+        cert.unit_mismatch |= h != unit;
+        for (u32 f = 0; f < cols; ++f) {
+          u32 bin = f == 0 ? 255u : rng() % bins;
+          words[row * 4 + f / 4] |= bin << (8 * (f % 4));
+          if (missing && (f == 1 || (f > 1 && (rng() & 7) == 0))) {
+            words[rows * 4 + row / 2] |= 1u << (16 * (row % 2) + f);
+            bin = bins;
+          }
+          auto& sum = expected[f * (bins + 1) + bin];
+          sum.g += g;
+          sum.h += h;
+        }
+      }
+      cert.abs_mismatch = 3;
+      Buffer packed(words.data(), words.size() * sizeof(u32)), unused(0);
+      Buffer gradients(values.data(), values.size() * sizeof(IntPair));
+      Buffer scales(sizeof(Pair) + sizeof(GradCert)), output(expected.size() * sizeof(IntPair));
+      *scales.as<Pair>() = {1, 1};
+      *reinterpret_cast<GradCert*>(scales.as<Pair>() + 1) = cert;
+      u32 flags = kHistogramTileRecords | kHistogramTileMajor | kHistogramDirectRoot |
+                  kHistogramCertI32 | (4u << kHistogramPackedShift);
+      HistParams hp{rows, cols, bins, 1, 0, flags, missing || pair ? 4u : 8u, tile};
+      std::string kernel = pair ? "histogram_tiled_dense_w4_packed" :
+                           missing ? "histogram_tiled_missing_w4_packed_mask_unit" :
+                                     "histogram_tiled_dense_w8_packed_unit";
+      if (!Runtime::get().fits_threadgroup_memory(kernel)) kernel += "_small";
+      std::memset(output.data(), rows == tile ? 0x88 : 0, output.size());
+      Command cmd("check packed histogram counts");
+      cmd.dispatch(kernel, {packed, unused, gradients, scales, unused, output, unused}, hp,
+                   {div_up(rows, tile) * (cols / hp.padding0), 1, 1}, {384, 1, 1});
+      cmd.wait();
+      check(!std::memcmp(output.data(), expected.data(), output.size()),
+            kernel + " failed count packing test " + std::to_string(mode));
+    }
+  }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -538,6 +678,8 @@ int main(int argc, char** argv) {
               << features.overflow << " overflowing groups, " << features.cut_records
               << " node-cut records\n";
     check(features.overflow > 0 && features.cut_records > 0, "Insufficient feature coverage");
+    check_root_histograms(rng);
+    check_histogram_counts(rng);
     std::cout << "OK\n";
     return 0;
   } catch (std::exception const& error) {

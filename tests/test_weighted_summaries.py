@@ -101,3 +101,22 @@ def test_weighted_dispatch_metadata_follows_materialized_cuts(monkeypatch, quant
         data.set_weight(np.array([], np.float32))
         unweighted = snapshot(data, dict(max_bin=65, max_depth=2, base_score=0))
         assert_stages(unweighted, False)
+
+
+@pytest.mark.parametrize("ties", [2, 3, 4])
+@pytest.mark.parametrize("wide", [False, True])
+def test_weighted_ties_and_rank_arithmetic(monkeypatch, ties, wide):
+    rng = np.random.default_rng(1824)
+    rows = 4099
+    X = np.arange(rows * 4, dtype=np.float32).reshape(rows, 4)
+    for c, start in enumerate([0, 255, 511, rows - ties]):
+        X[start:start + ties, c] = X[start, c]
+    permutation = rng.permutation(rows)
+    X = X[permutation]
+    weight = np.resize(np.array([1, 0.5, 2**-24, 2**-23, 2**-29], np.float32), rows)
+    if wide:
+        weight[::127] = np.nextafter(np.float32(0), np.float32(1))
+        weight[::129] = 2**41
+    y = rng.standard_normal(rows, dtype=np.float32)
+    result = compare(monkeypatch, X, y, 65, True, weight=weight)
+    assert_stages(result, True)

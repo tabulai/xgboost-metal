@@ -1,14 +1,27 @@
 #include "metalgb/engine.hpp"
 #include <algorithm>
+#include <bit>
+#include <charconv>
+#include <cstring>
 #include <functional>
-#include <iomanip>
 #include <numeric>
 #include <sstream>
+#include <type_traits>
 
 namespace metalgb {
 namespace {
 u32 string_uint(Json const& value) { return value.is_string() ? static_cast<u32>(std::stoul(value.get<std::string>())) : value.get<u32>(); }
 std::string json_string(Json const& value) { return value.is_string() ? value.get<std::string>() : value.dump(); }
+// Both the saved model and the configuration carry this small object.
+// Asking for a configuration must not materialize the forest's node arrays.
+Json model_parameters(Learner const& learner) {
+  return {{"base_score", Json(learner.base_score).dump()},
+          {"boost_from_average", learner.str("boost_from_average",
+                                             learner.params.contains("base_score") ? "0" : "1")},
+          {"num_class", std::to_string(learner.num_class)},
+          {"num_feature", std::to_string(learner.num_feature)},
+          {"num_target", std::to_string(learner.num_target)}};
+}
 Json objective_config(Learner const& learner) {
   Json out{{"name", learner.str("objective", "reg:squarederror")}};
   auto objective = learner.objective();
@@ -24,54 +37,287 @@ Json objective_config(Learner const& learner) {
       {"aft_loss_distribution_scale", learner.str("aft_loss_distribution_scale", "1")}};
   return out;
 }
+
+// Build each array in its final object. Reserving once also lets the node
+// loop append to the columns without looking their field names up again.
+Json& model_array(Json& object, char const* name, std::size_t count = 0) {
+  auto& array = object[name];
+  array = Json::array();
+  array.get_ref<Json::array_t&>().reserve(count);
+  return array;
 }
+
+// Keep the tree schema in one place. JSON uses ordered object keys. Visit
+// them in the same order for the binary writer so previously saved models
+// and checkpoints keep exactly the same byte representation.
+template <class Writer>
+void write_tree(Writer& out, Tree const& tree, u32 index, u32 features) {
+  std::size_t deleted = 0;
+  std::vector<u32> categories, nodes, sizes;
+  std::vector<std::size_t> segments;
+  categories.reserve(tree.categories.size());
+  for (std::size_t i = 0; i < tree.nodes.size(); ++i) {
+    auto const& n = tree.nodes[i];
+    deleted += n.feature == INT32_MAX && n.default_left;
+    if (!n.split_type) continue;
+    nodes.push_back(static_cast<u32>(i));
+    segments.push_back(categories.size());
+    sizes.push_back(n.category_count);
+    for (u32 j = 0; j < n.category_count; ++j)
+      categories.push_back(tree.categories.at(std::size_t(n.category_begin) + j));
+  }
+  auto column = [&](char const* name, auto get) { out.column(name, tree.nodes, get); };
+  out.column("base_weights", tree.base_weights);
+  out.column("categories", categories);
+  out.column("categories_nodes", nodes);
+  out.column("categories_segments", segments);
+  out.column("categories_sizes", sizes);
+  column("default_left", [](Node const& n) { return n.default_left; });
+  out.field("id", index);
+  if (tree.outputs > 1) out.column("leaf_weights", tree.leaf_weights);
+  column("left_children", [](Node const& n) { return n.left; });
+  column("loss_changes", [](Node const& n) { return n.gain; });
+  column("parents", [&](Node const& n) { return n.parent < 0 && tree.outputs == 1 ? INT32_MAX : n.parent; });
+  column("right_children", [](Node const& n) { return n.right; });
+  column("split_conditions", [&](Node const& n) { return n.left < 0 && tree.outputs == 1 ? n.leaf : n.threshold; });
+  column("split_indices", [](Node const& n) { return n.feature < 0 ? 0 : n.feature; });
+  column("split_type", [](Node const& n) { return n.split_type; });
+  column("sum_hessian", [](Node const& n) { return n.cover; });
+  out.field("tree_param", {{"num_deleted", std::to_string(deleted)}, {"num_feature", std::to_string(features)},
+                           {"num_nodes", std::to_string(tree.nodes.size())}, {"size_leaf_vector", std::to_string(tree.outputs)}});
+}
+
+struct JsonTree {
+  Json value;
+  void field(char const* name, Json item) { value[name] = std::move(item); }
+  template <class T, class Get = std::identity>
+  void column(char const* name, std::vector<T> const& source, Get get = {}) {
+    auto& array = model_array(value, name, source.size());
+    for (auto const& item : source) array.emplace_back(get(item));
+  }
+};
+
+// Stream the large numeric arrays in both formats. XGBoost UBJSON uses
+// big-endian int64 lengths and integers, and float32 model values. For
+// text use the bundled JSON formatter, including its float promotion.
+template <bool Binary>
+struct ModelWriter {
+  std::vector<std::uint8_t>& out;
+  Learner const& model;
+  Json const& payload;
+
+  template <class T>
+  static void put(std::uint8_t* dst, char tag, T value) {
+    static_assert(sizeof(T) == 4 || sizeof(T) == 8);
+    if constexpr (std::endian::native == std::endian::little) {
+      if constexpr (sizeof(T) == 4) value = __builtin_bswap32(value);
+      else value = __builtin_bswap64(value);
+    }
+    dst[0] = tag;
+    std::memcpy(dst + 1, &value, sizeof(T));
+  }
+  template <class T>
+  void number(char tag, T value) {
+    std::array<std::uint8_t, 1 + sizeof(T)> bytes;
+    put(bytes.data(), tag, value);
+    out.insert(out.end(), bytes.begin(), bytes.end());
+  }
+  void string(std::string_view value) {
+    number('L', std::uint64_t(value.size()));
+    out.insert(out.end(), value.begin(), value.end());
+  }
+  void array(std::size_t count) {
+    out.push_back('[');
+    if constexpr (Binary) {
+      out.push_back('#');
+      number('L', std::uint64_t(count));
+    }
+  }
+  void append(std::string_view text) {
+    out.insert(out.end(), text.begin(), text.end());
+  }
+  void key(std::string_view name, bool literal) {
+    if constexpr (Binary) string(name);
+    else {
+      if (out.back() != '{') out.push_back(',');
+      // Tree keys are ASCII literals. Metadata may contain arbitrary
+      // user keys, including quotes, control bytes and UTF-8.
+      if (literal || std::all_of(name.begin(), name.end(), [](unsigned char c) {
+            return c >= 0x20 && c < 0x7f && c != '"' && c != '\\';
+          })) {
+        out.push_back('"');
+        append(name);
+        out.push_back('"');
+      } else append(Json(name).dump());
+      out.push_back(':');
+    }
+  }
+  void field(char const* name, Json const& value) {
+    key(name, true);
+    if constexpr (Binary) write(value);
+    else append(dump_json(value));
+  }
+  template <class T, class Get = std::identity>
+  void column(char const* name, std::vector<T> const& source, Get get = {}) {
+    key(name, true);
+    values(source, get);
+  }
+  template <class T, class Get = std::identity>
+  void values(std::vector<T> const& source, Get get = {}) {
+    array(source.size());
+    using Value = std::remove_cvref_t<decltype(get(source.front()))>;
+    static_assert(std::is_integral_v<Value> || std::is_same_v<Value, float>);
+    constexpr bool floating = std::is_same_v<Value, float>;
+    if constexpr (Binary) {
+      if (source.empty()) return;
+      constexpr std::size_t stride = floating ? 5 : 9;
+      auto begin = out.size();
+      require(source.size() <= (out.max_size() - begin) / stride, "Model buffer is too large.");
+      out.resize(begin + stride * source.size());
+      auto dst = out.data() + begin;
+      for (auto const& item : source) {
+        if constexpr (floating) put(dst, 'd', std::bit_cast<std::uint32_t>(get(item)));
+        else put(dst, 'L', static_cast<std::uint64_t>(get(item)));
+        dst += stride;
+      }
+    } else {
+      // Flush a bounded piece at a time, avoiding both reallocation
+      // per number and a worst-case reservation for the whole column.
+      char text[4096];
+      auto pos = text;
+      auto flush = [&] {
+        out.insert(out.end(), text, pos);
+        pos = text;
+      };
+      bool first = true;
+      for (auto const& item : source) {
+        if (!first) *pos++ = ',';
+        first = false;
+        auto value = get(item);
+        if constexpr (floating) {
+          if (std::isfinite(value)) {
+            pos = nlohmann::detail::to_chars(pos, pos + 64, Json::number_float_t(value));
+          } else {
+            flush();
+            append(dump_json(value));
+          }
+        } else pos = std::to_chars(pos, pos + 64, value).ptr;
+        if (pos >= text + sizeof(text) - 65) flush();
+      }
+      flush();
+      out.push_back(']');
+    }
+  }
+  void write(Json const& value) {
+    if (&value == &payload) {
+      if (model.is_linear()) {
+        values(model.linear_weights);
+        return;
+      }
+      array(model.trees.size());
+      for (std::size_t i = 0; i < model.trees.size(); ++i) {
+        if (!Binary && i) out.push_back(',');
+        out.push_back('{');
+        write_tree(*this, model.trees[i], static_cast<u32>(i), model.num_feature);
+        out.push_back('}');
+      }
+      if constexpr (!Binary) out.push_back(']');
+    } else if (value.is_object()) {
+      out.push_back('{');
+      for (auto const& [name, child] : value.get_ref<Json::object_t const&>()) {
+        key(name, false);
+        write(child);
+      }
+      out.push_back('}');
+    } else if constexpr (!Binary) {
+      append(dump_json(value));
+    } else if (value.is_array()) {
+      array(value.size());
+      for (auto const& child : value.get_ref<Json::array_t const&>()) write(child);
+    } else if (value.is_string()) {
+      out.push_back('S');
+      string(value.get_ref<std::string const&>());
+    } else if (value.is_boolean()) out.push_back(value.get<bool>() ? 'T' : 'F');
+    else if (value.is_null()) out.push_back('Z');
+    else if (value.is_number_float()) number('d', std::bit_cast<std::uint32_t>(value.get<float>()));
+    else number('L', std::uint64_t(value.get<std::int64_t>()));
+  }
+};
+}  // namespace
+
 Json Learner::model() {
+  auto document = model_metadata(true);
+  if (is_linear()) {
+    document.at("learner").at("gradient_booster").at("model").at("weights") = linear_weights;
+    return document;
+  }
+  auto& forest = document.at("learner").at("gradient_booster").at("model").at("trees");
+  forest.get_ref<Json::array_t&>().reserve(trees.size());
+  for (std::size_t i = 0; i < trees.size(); ++i) {
+    JsonTree tree;
+    write_tree(tree, trees[i], static_cast<u32>(i), num_feature);
+    forest.push_back(std::move(tree.value));
+  }
+  return document;
+}
+
+void Learner::save_model(std::vector<std::uint8_t>& out, std::string_view format, bool with_config) {
+  require(format == "json" || format == "ubj", "Model format must be json or ubj.");
+  Json state;
+  auto& document = with_config ? state["Model"] : state;
+  document = model_metadata(true);
+  if (with_config) state["Config"] = config();
+  // Select the deferred array by identity. User attributes can also
+  // be named "trees" or "weights".
+  auto& booster = document.at("learner").at("gradient_booster").at("model");
+  auto& payload = booster.at(is_linear() ? "weights" : "trees");
+  out.clear();
+  if (format == "json") ModelWriter<false>{out, *this, payload}.write(state);
+  else ModelWriter<true>{out, *this, payload}.write(state);
+}
+
+Json Learner::model_metadata(bool include_trees) {
   drain();
   configure();
   require(tree_weights_.size() <= trees.size(), "Tree weights cannot exceed the number of active trees.");
-  Json serialized = Json::array(), tree_info = Json::array(), iteration_ptr = Json::array();
-  for (u32 t = 0; t < trees.size(); ++t) {
-    auto const& tree = trees[t];
-    auto deleted = std::count_if(tree.nodes.begin(), tree.nodes.end(), [](auto const& node) {
-      return node.feature == INT32_MAX && node.default_left;
-    });
-    Json value{{"id", t}, {"tree_param", {{"num_deleted", std::to_string(deleted)}, {"num_feature", std::to_string(num_feature)},
-                 {"num_nodes", std::to_string(tree.nodes.size())}, {"size_leaf_vector", std::to_string(tree.outputs)}}}};
-    for (auto name : {"base_weights", "categories", "categories_nodes", "categories_segments", "categories_sizes", "default_left", "left_children", "right_children", "loss_changes", "parents", "split_conditions", "split_indices", "split_type", "sum_hessian"}) value[name] = Json::array();
-    for (u32 id = 0; id < tree.nodes.size(); ++id) {
-      auto const& n = tree.nodes[id];
-      value["default_left"].push_back(n.default_left);
-      value["left_children"].push_back(n.left); value["right_children"].push_back(n.right);
-      value["loss_changes"].push_back(n.gain); value["parents"].push_back(n.parent < 0 && tree.outputs == 1 ? 2147483647 : n.parent);
-      value["split_conditions"].push_back(n.left < 0 && tree.outputs == 1 ? n.leaf : n.threshold);
-      value["split_indices"].push_back(n.feature < 0 ? 0 : n.feature);
-      value["split_type"].push_back(n.split_type); value["sum_hessian"].push_back(n.cover);
-      if (n.split_type) {
-        value["categories_nodes"].push_back(id);
-        value["categories_segments"].push_back(value["categories"].size());
-        value["categories_sizes"].push_back(n.category_count);
-        for (u32 i = 0; i < n.category_count; ++i) value["categories"].push_back(tree.categories.at(n.category_begin + i));
-      }
-    }
-    value["base_weights"] = tree.base_weights;
-    if (tree.outputs > 1) value["leaf_weights"] = tree.leaf_weights;
-    serialized.push_back(std::move(value)); tree_info.push_back(tree.group);
+  // Assemble the envelope first. Nested JSON initializer lists would
+  // otherwise copy all of the node arrays at each enclosing level.
+  Json document;
+  document["version"] = {3, 6, 0};
+  auto& learner = document["learner"];
+  learner["attributes"] = attributes;
+  learner["feature_names"] = feature_names;
+  learner["feature_types"] = feature_types;
+  learner["learner_model_param"] = model_parameters(*this);
+  learner["objective"] = objective_config(*this);
+  auto& booster = learner["gradient_booster"];
+  booster["name"] = is_linear() ? "gblinear" : "gbtree";
+  auto& model = booster["model"];
+  if (is_linear()) {
+    // Copies need the values here. Writers read the native array.
+    if (include_trees) model["weights"] = Json::array();
+    else model["weights"] = linear_weights;
+    model["boosted_rounds"] = rounds;
+    return document;
   }
+  // Copies and slices use the ordinary metadata loader but already
+  // have validated native trees. Give it an empty forest in that case.
+  auto count = include_trees ? trees.size() : 0;
+  auto iterations = include_trees ? rounds : 0u;
+  model["trees"] = Json::array();
+  auto& info = model_array(model, "tree_info", count);
+  auto& ptr = model_array(model, "iteration_indptr", std::size_t(iterations) + 1);
+  for (std::size_t t = 0; t < count; ++t) info.emplace_back(trees[t].group);
   std::size_t cursor = 0;
-  for (u32 round = 0; round <= rounds; ++round) {
-    while (cursor < trees.size() && trees[cursor].round < round) ++cursor;
-    iteration_ptr.push_back(cursor);
+  for (u32 round = 0; round <= iterations; ++round) {
+    while (cursor < count && trees[cursor].round < round) ++cursor;
+    ptr.emplace_back(cursor);
   }
-  Json booster_model{{"trees", serialized}, {"tree_info", tree_info}, {"iteration_indptr", iteration_ptr},
-    {"gbtree_model_param", {{"num_parallel_tree", str("num_parallel_tree", "1")}, {"num_trees", std::to_string(trees.size())}}},
-    {"cats", serialize_categories(categories)}};
-  if (!tree_weights_.empty()) booster_model["weight_drop"] = tree_weights_;
-  if (is_linear()) booster_model = {{"weights", linear_weights}, {"boosted_rounds", rounds}};
-  Json learner{{"attributes", attributes}, {"feature_names", feature_names}, {"feature_types", feature_types},
-    {"learner_model_param", {{"base_score", Json(base_score).dump()}, {"boost_from_average", str("boost_from_average", params.contains("base_score") ? "0" : "1")},
-          {"num_class", std::to_string(num_class)}, {"num_feature", std::to_string(num_feature)}, {"num_target", std::to_string(num_target)}}},
-    {"objective", objective_config(*this)}, {"gradient_booster", {{"name", is_linear() ? "gblinear" : "gbtree"}, {"model", booster_model}}}};
-  return {{"version", {3, 6, 0}}, {"learner", learner}};
+  model["gbtree_model_param"] = {{"num_parallel_tree", str("num_parallel_tree", "1")},
+                                 {"num_trees", std::to_string(count)}};
+  model["cats"] = serialize_categories(categories);
+  if (include_trees && !tree_weights_.empty()) model["weight_drop"] = tree_weights_;
+  return document;
 }
 void Learner::load_model(Json const& input) {
   drain();
@@ -123,12 +369,27 @@ void Learner::load_model(Json const& input) {
     for (u32 i = 0; i <= source_trees.size(); i += per_round) round_ptr.push_back(i);
   }
   require(!round_ptr.empty() && round_ptr.front() == 0 && round_ptr.back() == source_trees.size() && std::is_sorted(round_ptr.begin(), round_ptr.end()), "Invalid iteration pointers.");
+  loaded.reserve(source_trees.size());
   for (u32 t = 0; t < source_trees.size(); ++t) {
     auto const& value = source_trees[t];
     auto count = string_uint(value.at("tree_param").at("num_nodes"));
     require(count > 0, "A tree must have a root node.");
-    for (auto field : {"left_children", "right_children", "parents", "split_conditions", "split_indices", "default_left", "sum_hessian", "loss_changes"}) require(value.at(field).size() == count, "Inconsistent node-array length.");
-    if (value.contains("split_type")) require(value["split_type"].size() == count, "Invalid model split-type array.");
+    auto column = [&](char const* name) -> Json const& {
+      auto const& field = value.at(name);
+      require(field.is_array() && field.size() == count, "Inconsistent node-array length.");
+      return field;
+    };
+    auto const& left = column("left_children");
+    auto const& right = column("right_children");
+    auto const& parents = column("parents");
+    auto const& thresholds = column("split_conditions");
+    auto const& indices = column("split_indices");
+    auto const& defaults = column("default_left");
+    auto const& covers = column("sum_hessian");
+    auto const& gains = column("loss_changes");
+    auto const* types = value.contains("split_type") ? &value["split_type"] : nullptr;
+    if (types) require(types->is_array() && types->size() == count, "Invalid model split-type array.");
+    bool has_weights = value.contains("base_weights");
     Tree tree; tree.group = info[t].get<u32>();
     tree.outputs = std::max(1u, string_uint(value.at("tree_param").at("size_leaf_vector")));
     require(tree.outputs == 1 || tree.outputs == new_groups, "Vector leaf width must match model output groups.");
@@ -138,7 +399,7 @@ void Learner::load_model(Json const& input) {
       require(!tree.leaf_weights.empty() && tree.leaf_weights.size() % tree.outputs == 0,
               "Invalid vector leaf-weight array.");
     }
-    if (value.contains("base_weights")) {
+    if (has_weights) {
       tree.base_weights = value["base_weights"].get<std::vector<float>>();
       require(tree.base_weights.size() % count == 0, "Invalid model base-weight array.");
       tree.split_outputs = tree.base_weights.size() / count;
@@ -153,13 +414,13 @@ void Learner::load_model(Json const& input) {
     tree.nodes.resize(count);
     for (u32 i = 0; i < count; ++i) {
       Node& n = tree.nodes[i];
-      n.left = value["left_children"][i].get<i32>(); n.right = value["right_children"][i].get<i32>();
-      n.parent = value["parents"][i].get<i32>(); if (i == 0) n.parent = -1;
-      n.feature = value["split_indices"][i].get<i32>();
-      n.default_left = value["default_left"][i].is_boolean() ? value["default_left"][i].get<bool>() : value["default_left"][i].get<u32>();
-      n.cover = value["sum_hessian"][i].get<float>(); n.gain = value["loss_changes"][i].get<float>();
-      n.threshold = value["split_conditions"][i].get<float>();
-      n.split_type = value.contains("split_type") ? value["split_type"][i].get<u32>() : 0;
+      n.left = left[i].get<i32>(); n.right = right[i].get<i32>();
+      n.parent = parents[i].get<i32>(); if (i == 0) n.parent = -1;
+      n.feature = indices[i].get<i32>();
+      n.default_left = defaults[i].is_boolean() ? defaults[i].get<bool>() : defaults[i].get<u32>();
+      n.cover = covers[i].get<float>(); n.gain = gains[i].get<float>();
+      n.threshold = thresholds[i].get<float>();
+      n.split_type = types ? (*types)[i].get<u32>() : 0;
       require(n.split_type <= 1, "Invalid model split type.");
       if (n.left < 0) {
         if (tree.outputs > 1) {
@@ -173,7 +434,7 @@ void Learner::load_model(Json const& input) {
         } else { require(n.right < 0, "Invalid leaf child."); n.leaf = n.threshold; }
       }
       else require(n.right >= 0 && static_cast<u32>(n.left) < count && static_cast<u32>(n.right) < count && n.feature >= 0 && static_cast<u32>(n.feature) < new_features, "Model contains an out-of-range tree index.");
-      if (!value.contains("base_weights")) tree.base_weights[i] = n.leaf;
+      if (!has_weights) tree.base_weights[i] = n.leaf;
     }
     std::vector<std::uint8_t> categorical_seen(count, 0);
     if (value.contains("categories_nodes")) {
@@ -242,12 +503,10 @@ void Learner::load_model(Json const& input) {
   linear_weights = std::move(loaded_linear);
   rounds = new_rounds; initialized = true; reset();
 }
-Json Learner::config() {
+Json Learner::config(bool include_rng) {
   drain();
   configure();
-  Json train;
-  for (auto const& [key, value] : std::map<std::string, std::string>{{"learning_rate", "0.300000012"}, {"reg_lambda", "1"}, {"reg_alpha", "0"}, {"min_child_weight", "1"}, {"min_split_loss", "0"}, {"multi_projection_ratio", "1"}, {"max_depth", "6"}, {"max_leaves", "0"}, {"max_bin", "256"}, {"subsample", "1"}, {"colsample_bytree", "1"}, {"colsample_bylevel", "1"}, {"colsample_bynode", "1"}, {"max_delta_step", "0"}, {"grow_policy", "depthwise"}, {"sampling_method", "uniform"}, {"monotone_constraints", "()"}, {"interaction_constraints", ""}, {"max_cat_to_onehot", "4294967295"}, {"max_cat_threshold", "64"}, {"refresh_leaf", "1"}, {"sparse_threshold", "0.2"}}) train[key] = str(key, value);
-  train["eta"] = train["learning_rate"]; train["lambda"] = train["reg_lambda"]; train["alpha"] = train["reg_alpha"]; train["gamma"] = train["min_split_loss"];
+  require(tree_weights_.size() <= trees.size(), "Tree weights cannot exceed the number of active trees.");
   Json metric = Json::array();
   for (auto const& m : metrics) {
     Json value{{"name", m}};
@@ -259,30 +518,70 @@ Json Learner::config() {
         {"aft_loss_distribution_scale", str("aft_loss_distribution_scale", "1")}};
     metric.push_back(std::move(value));
   }
-  auto model_params = model()["learner"]["learner_model_param"];
-  std::ostringstream rng_state; rng_state << std::hex << rng_;
-  Json updater_configs = Json::array();
-  std::string updater_sequence;
-  for (auto const& name : tree_updaters_) {
-    if (!updater_sequence.empty()) updater_sequence += ',';
-    updater_sequence += name;
-    Json value{{"name", name}};
-    if (name == "grow_metal_hist") value["hist_train_param"] = {
-      {"max_cached_hist_node", str("max_cached_hist_node", "18446744073709551615")},
-      {"debug_synchronize", boolean("debug_synchronize", false) ? "1" : "0"}};
-    updater_configs.push_back(std::move(value));
+  Json document;
+  document["version"] = {3, 6, 0};
+  auto& learner = document["learner"];
+  auto& generic = learner["generic_param"];
+  generic = {{"device", "metal:0"}, {"nthread", str("nthread", "0")}, {"n_jobs", str("nthread", "0")},
+             {"seed", str("seed", "0")}, {"random_state", str("seed", "0")},
+             {"seed_per_iteration", boolean("seed_per_iteration", false) ? "1" : "0"},
+             {"validate_parameters", "1"}};
+  if (include_rng) {
+    std::ostringstream state;
+    state << std::hex << rng_;
+    generic["rng_state"] = state.str();
   }
-  Json booster = is_linear() ? linear_config() : Json{
-    {"name", "gbtree"}, {"gbtree_model_param", {{"num_trees", std::to_string(trees.size())}, {"num_parallel_tree", str("num_parallel_tree", "1")}}},
-    {"gbtree_train_param", {{"process_type", "default"}, {"tree_method", str("tree_method", "hist")}, {"updater", updater_sequence}, {"updater_seq", updater_sequence}}},
-    {"tree_train_param", train}, {"dart_train_param", dropout_config()},
-    {"specified_updater", params.contains("updater")}, {"updater", updater_configs}};
-  return {{"version", {3, 6, 0}}, {"learner", {
-    {"generic_param", {{"device", "metal:0"}, {"nthread", str("nthread", "0")}, {"n_jobs", str("nthread", "0")}, {"seed", str("seed", "0")}, {"random_state", str("seed", "0")}, {"seed_per_iteration", boolean("seed_per_iteration", false) ? "1" : "0"}, {"validate_parameters", "1"}, {"rng_state", rng_state.str()}}},
-    {"learner_model_param", model_params},
-    {"learner_train_param", {{"booster", is_linear() ? "gblinear" : "gbtree"}, {"objective", str("objective", "reg:squarederror")}, {"multi_strategy", str("multi_strategy", "one_output_per_tree")}, {"disable_default_eval_metric", str("disable_default_eval_metric", "0")}, {"base_score", str("base_score", "[]")}, {"boost_from_average", str("boost_from_average", params.contains("base_score") ? "0" : "1")}, {"num_class", std::to_string(num_class)}, {"num_target", std::to_string(num_target)}}},
-    {"gradient_booster", booster},
-    {"metrics", metric}, {"objective", objective_config(*this)}}}};
+  learner["learner_model_param"] = model_parameters(*this);
+  learner["learner_train_param"] = {
+      {"booster", is_linear() ? "gblinear" : "gbtree"},
+      {"objective", str("objective", "reg:squarederror")},
+      {"multi_strategy", str("multi_strategy", "one_output_per_tree")},
+      {"disable_default_eval_metric", str("disable_default_eval_metric", "0")},
+      {"base_score", str("base_score", "[]")},
+      {"boost_from_average", str("boost_from_average", params.contains("base_score") ? "0" : "1")},
+      {"num_class", std::to_string(num_class)}, {"num_target", std::to_string(num_target)}};
+  auto& booster = learner["gradient_booster"];
+  if (is_linear()) {
+    booster = linear_config();
+  } else {
+    static constexpr std::pair<char const*, char const*> defaults[] = {
+        {"learning_rate", "0.300000012"}, {"reg_lambda", "1"}, {"reg_alpha", "0"},
+        {"min_child_weight", "1"}, {"min_split_loss", "0"}, {"multi_projection_ratio", "1"},
+        {"max_depth", "6"}, {"max_leaves", "0"}, {"max_bin", "256"}, {"subsample", "1"},
+        {"colsample_bytree", "1"}, {"colsample_bylevel", "1"}, {"colsample_bynode", "1"},
+        {"max_delta_step", "0"}, {"grow_policy", "depthwise"}, {"sampling_method", "uniform"},
+        {"monotone_constraints", "()"}, {"interaction_constraints", ""},
+        {"max_cat_to_onehot", "4294967295"}, {"max_cat_threshold", "64"}, {"refresh_leaf", "1"},
+        {"sparse_threshold", "0.2"}};
+    auto& train = booster["tree_train_param"];
+    for (auto const& [key, value] : defaults) train[key] = str(key, value);
+    train["eta"] = train["learning_rate"];
+    train["lambda"] = train["reg_lambda"];
+    train["alpha"] = train["reg_alpha"];
+    train["gamma"] = train["min_split_loss"];
+    Json updater_configs = Json::array();
+    std::string updater_sequence;
+    for (auto const& name : tree_updaters_) {
+      if (!updater_sequence.empty()) updater_sequence += ',';
+      updater_sequence += name;
+      Json value{{"name", name}};
+      if (name == "grow_metal_hist") value["hist_train_param"] = {
+        {"max_cached_hist_node", str("max_cached_hist_node", "18446744073709551615")},
+        {"debug_synchronize", boolean("debug_synchronize", false) ? "1" : "0"}};
+      updater_configs.push_back(std::move(value));
+    }
+    booster["name"] = "gbtree";
+    booster["gbtree_model_param"] = {{"num_trees", std::to_string(trees.size())},
+                                     {"num_parallel_tree", str("num_parallel_tree", "1")}};
+    booster["gbtree_train_param"] = {{"process_type", "default"}, {"tree_method", str("tree_method", "hist")},
+                                     {"updater", updater_sequence}, {"updater_seq", updater_sequence}};
+    booster["dart_train_param"] = dropout_config();
+    booster["specified_updater"] = params.contains("updater");
+    booster["updater"] = std::move(updater_configs);
+  }
+  learner["metrics"] = std::move(metric);
+  learner["objective"] = objective_config(*this);
+  return document;
 }
 void Learner::load_config(Json const& document) {
   drain();
@@ -337,96 +636,190 @@ std::vector<std::string> Learner::dump(std::string_view format, bool stats) {
   if (is_linear()) return dump_linear(format);
   require(format == "text" || format == "json" || format == "dot", "Unknown dump format.");
   std::vector<std::string> result;
+  result.reserve(trees.size());
   auto feature_name = [&](Node const& n) {
     auto name = feature_names.empty() ? "f" + std::to_string(n.feature) : feature_names.at(n.feature);
     if (static_cast<std::size_t>(n.feature) < feature_types.size()) {
       bool categorical = feature_types[n.feature] == "c";
-      require(categorical == static_cast<bool>(n.split_type), name +
+      if (categorical != static_cast<bool>(n.split_type))
+        throw std::invalid_argument(name +
               (categorical ? " in feature map is categorical but the tree node is numerical."
                            : " in feature map is numerical but the tree node is categorical."));
     }
     return name;
   };
+  std::map<u32, std::string> quoted_names;
   for (auto const& tree : trees) {
-    auto leaf_value = [&](Node const& node) -> Json {
-      if (tree.outputs == 1) return node.leaf;
-      Json values = Json::array();
-      for (u32 target = 0; target < tree.outputs; ++target)
-        values.push_back(tree.leaf_weights.at(std::size_t(node.right) * tree.outputs + target));
-      return values;
-    };
-    auto leaf_text = [&](Node const& node) {
-      std::ostringstream out; out << std::setprecision(9);
-      if (tree.outputs == 1) out << node.leaf;
-      else {
-        out << '[';
-        for (u32 target = 0; target < tree.outputs; ++target) {
-          if (target) out << ", ";
-          out << tree.leaf_weights.at(std::size_t(node.right) * tree.outputs + target);
-        }
-        out << ']';
-      }
-      return out.str();
-    };
-    auto selected_categories = [&](Node const& n) {
-      auto begin = tree.categories.begin() + n.category_begin;
-      return std::vector<u32>(begin, begin + n.category_count);
-    };
-    auto condition = [&](Node const& n) {
-      std::ostringstream text; text << std::setprecision(9) << feature_name(n);
-      if (n.split_type) {
-        text << ":{";
-        for (u32 i = 0; i < n.category_count; ++i) { if (i) text << ','; text << tree.categories[n.category_begin + i]; }
-        text << '}';
-      } else text << '<' << n.threshold;
-      return text.str();
-    };
     if (format == "json") {
-      std::function<Json(u32, u32)> node = [&](u32 id, u32 depth) {
-        auto const& n = tree.nodes.at(id); Json out{{"nodeid", id}};
-        if (n.left < 0) out["leaf"] = leaf_value(n);
-        else {
-          out["depth"] = depth; out["split"] = feature_name(n);
-          out["split_condition"] = n.split_type ? Json(selected_categories(n)) : Json(n.threshold);
-          out["yes"] = n.split_type ? n.right : n.left; out["no"] = n.split_type ? n.left : n.right;
-          out["missing"] = n.default_left ? n.left : n.right;
-          if (stats) out["gain"] = n.gain;
-          out["children"] = Json::array({node(n.left, depth + 1), node(n.right, depth + 1)});
+      // A tree is already ordered. Emit the same lexicographic keys,
+      // indentation and scalar JSON as the object serializer without
+      // allocating a map and a child array for every split.
+      auto& out = result.emplace_back();
+      out.reserve(tree.nodes.size() * (stats ? 256 : 192));
+      auto number = [&](float value) {
+        if (!std::isfinite(value)) {
+          out += dump_json(value);
+          return;
         }
-        if (stats) out["cover"] = n.cover;
-        return out;
+        // The bundled JSON writer promotes to number_float_t and uses
+        // Grisu2. Reuse its formatter to retain the same decimal digits,
+        // signed zero and exponent notation without a writer per scalar.
+        char text[64];
+        auto end = nlohmann::detail::to_chars(text, text + sizeof(text), Json::number_float_t(value));
+        out.append(text, end);
       };
-      result.push_back(dump_json(node(0, 0), 2));
+      auto line = [&](u32 level) {
+        out += '\n';
+        out.append(level * 2, ' ');
+      };
+      auto array = [&](u32 level, u32 count, auto append) {
+        out += '[';
+        for (u32 i = 0; i < count; ++i) {
+          if (i) out += ',';
+          line(level + 1);
+          append(i);
+        }
+        if (count) line(level);
+        out += ']';
+      };
+      auto node = [&](auto const& visit, u32 id, u32 depth) -> void {
+        auto const& n = tree.nodes.at(id);
+        u32 level = 2 * depth;
+        auto field = [&](std::string_view name) {
+          if (out.back() != '{') out += ',';
+          line(level + 1);
+          out += '"';
+          out += name;
+          out += "\": ";
+        };
+        out += '{';
+        if (n.left < 0) {
+          if (stats) { field("cover"); number(n.cover); }
+          field("leaf");
+          if (tree.outputs == 1) number(n.leaf);
+          else array(level + 1, tree.outputs, [&](u32 i) {
+            number(tree.leaf_weights.at(std::size_t(n.right) * tree.outputs + i));
+          });
+          field("nodeid"); out += std::to_string(id);
+        } else {
+          auto name = feature_name(n);
+          field("children");
+          array(level + 1, 2, [&](u32 i) { visit(visit, i ? n.right : n.left, depth + 1); });
+          if (stats) { field("cover"); number(n.cover); }
+          field("depth"); out += std::to_string(depth);
+          if (stats) { field("gain"); number(n.gain); }
+          field("missing"); out += std::to_string(n.default_left ? n.left : n.right);
+          field("no"); out += std::to_string(n.split_type ? n.left : n.right);
+          field("nodeid"); out += std::to_string(id);
+          field("split");
+          if (feature_names.empty()) {
+            out += '"';
+            out += name;
+            out += '"';
+          } else {
+            auto [it, inserted] = quoted_names.try_emplace(n.feature);
+            if (inserted) it->second = Json(name).dump();
+            out += it->second;
+          }
+          field("split_condition");
+          if (n.split_type) array(level + 1, n.category_count, [&](u32 i) {
+            out += std::to_string(tree.categories[n.category_begin + i]);
+          });
+          else number(n.threshold);
+          field("yes"); out += std::to_string(n.split_type ? n.right : n.left);
+        }
+        line(level);
+        out += '}';
+      };
+      node(node, 0, 0);
     } else {
-      std::ostringstream out; out << std::setprecision(9);
-      if (format == "dot") out << "digraph {\n    graph [ rankdir=TB ]\n";
+      // Write the same nine significant digits directly into one
+      // string per tree. Text and DOT share the node labels.
+      bool dot = format == "dot";
+      auto& out = result.emplace_back();
+      out.reserve(tree.nodes.size() * (dot ? 96 : 40));
+      if (dot) out += "digraph {\n    graph [ rankdir=TB ]\n";
+      auto number = [&](float value) {
+        char text[32];
+        auto [end, error] = std::to_chars(text, text + sizeof(text), value, std::chars_format::general, 9);
+        if (error != std::errc{}) throw std::runtime_error("Cannot format tree value.");
+        out.append(text, end);
+      };
       std::function<void(u32, u32)> node = [&](u32 id, u32 depth) {
         auto const& n = tree.nodes.at(id);
-        if (format == "dot") {
-          out << "    " << id << " [ label=\"";
-          if (n.left < 0) out << "leaf=" << leaf_text(n);
-          else out << condition(n);
-          if (stats) out << "\\ncover=" << n.cover;
-          out << "\" ]\n";
-          if (n.left >= 0) {
-            out << "    " << id << " -> " << n.left << " [ label=\"" << (n.split_type ? "no" : "yes") << (n.default_left ? ", missing" : "") << "\" ]\n";
-            out << "    " << id << " -> " << n.right << " [ label=\"" << (n.split_type ? "yes" : "no") << (!n.default_left ? ", missing" : "") << "\" ]\n";
+        bool leaf = n.left < 0;
+        auto name = std::to_string(id);
+        out.append(dot ? 4 : depth, dot ? ' ' : '\t');
+        out += name;
+        out += dot ? " [ label=\"" : ":";
+        if (leaf) {
+          out += "leaf=";
+          if (tree.outputs == 1) number(n.leaf);
+          else {
+            out += '[';
+            for (u32 target = 0; target < tree.outputs; ++target) {
+              if (target) out += ", ";
+              number(tree.leaf_weights.at(std::size_t(n.right) * tree.outputs + target));
+            }
+            out += ']';
           }
         } else {
-          out << std::string(depth, '\t') << id << ':';
-          if (n.left < 0) out << "leaf=" << leaf_text(n);
-          else out << '[' << condition(n) << "] yes=" << (n.split_type ? n.right : n.left) << ",no=" << (n.split_type ? n.left : n.right) << ",missing=" << (n.default_left ? n.left : n.right);
-          if (stats) { if (n.left >= 0) out << ",gain=" << n.gain; out << ",cover=" << n.cover; }
-          out << '\n';
+          if (!dot) out += '[';
+          out += feature_name(n);
+          if (n.split_type) {
+            out += ":{";
+            for (u32 i = 0; i < n.category_count; ++i) {
+              if (i) out += ',';
+              out += std::to_string(tree.categories[n.category_begin + i]);
+            }
+            out += '}';
+          } else { out += '<'; number(n.threshold); }
+          if (!dot) {
+            out += "] yes=";
+            out += std::to_string(n.split_type ? n.right : n.left);
+            out += ",no=";
+            out += std::to_string(n.split_type ? n.left : n.right);
+            out += ",missing=";
+            out += std::to_string(n.default_left ? n.left : n.right);
+            if (stats) { out += ",gain="; number(n.gain); }
+          }
         }
-        if (n.left >= 0) { node(n.left, depth + 1); node(n.right, depth + 1); }
+        if (stats) { out += dot ? "\\ncover=" : ",cover="; number(n.cover); }
+        out += dot ? "\" ]\n" : "\n";
+        if (leaf) return;
+        if (dot) {
+          auto edge = [&](i32 child, bool yes, bool missing) {
+            out += "    "; out += name; out += " -> "; out += std::to_string(child);
+            out += yes ? " [ label=\"yes" : " [ label=\"no";
+            out += missing ? ", missing\" ]\n" : "\" ]\n";
+          };
+          edge(n.left, !n.split_type, n.default_left);
+          edge(n.right, n.split_type, !n.default_left);
+        }
+        node(n.left, depth + 1);
+        node(n.right, depth + 1);
       };
-      node(0, 0); if (format == "dot") out << "}\n";
-      result.push_back(out.str());
+      node(0, 0);
+      if (dot) out += "}\n";
     }
   }
   return result;
 }
+// Match a model + configuration snapshot, including the RNG and
+// objective state. Copy the trees directly without serializing node
+// arrays or sharing the source's GPU caches and training workspace.
+void Learner::copy_from(Learner& source) {
+  load_model(source.model_metadata(false));
+  require(source.tree_weights_.empty() || source.tree_weights_.size() == source.trees.size(),
+          "Tree weights must have one entry per tree.");
+  trees = source.trees;
+  tree_weights_ = source.tree_weights_;
+  rounds = source.rounds;
+  // Preserve the exact state without formatting and parsing 624 integers.
+  load_config(source.config(false));
+  rng_ = source.rng_;
+}
+
 std::unique_ptr<Learner> Learner::slice(int begin, int end, int step) {
   drain();
   configure();
@@ -436,18 +829,24 @@ std::unique_ptr<Learner> Learner::slice(int begin, int end, int step) {
   require(step > 0 && begin >= 0, "Invalid model slice.");
   if (!end) end = rounds;
   require(end <= static_cast<int>(rounds) && begin < end, "Model slice index out of range.");
-  auto result = std::make_unique<Learner>(); result->load_model(model());
-  result->params = params; result->metrics = metrics; result->trees.clear(); result->rounds = 0;
-  result->tree_weights_.clear();
+  require(tree_weights_.empty() || tree_weights_.size() == trees.size(), "Tree weights must have one entry per tree.");
+  auto result = std::make_unique<Learner>();
+  result->load_model(model_metadata(false));
+  result->params = params; result->metrics = metrics;
   result->rng_ = rng_; result->rng_seed_ = rng_seed_;
   result->ranking_metric_configs_ = ranking_metric_configs_;
   result->attributes.erase("best_iteration"); result->attributes.erase("best_score");
-  for (int r = begin; r < end; r += step) {
-    for (std::size_t t = 0; t < trees.size(); ++t) if (trees[t].round == static_cast<u32>(r)) {
-      auto copy = trees[t]; copy.round = result->rounds; result->trees.push_back(std::move(copy));
-      if (!tree_weights_.empty()) result->tree_weights_.push_back(tree_weights_[t]);
-    }
-    ++result->rounds;
+  // Tree order is already round-major. Renumber once, preserving
+  // empty rounds and the order of output groups within each round.
+  result->rounds = 1 + (end - 1 - begin) / step;
+  auto first = std::lower_bound(trees.begin(), trees.end(), static_cast<u32>(begin),
+                                [](Tree const& tree, u32 round) { return tree.round < round; });
+  for (std::size_t t = first - trees.begin(); t < trees.size() && trees[t].round < static_cast<u32>(end); ++t) {
+    auto offset = trees[t].round - static_cast<u32>(begin);
+    if (offset % step) continue;
+    result->trees.push_back(trees[t]);
+    result->trees.back().round = offset / step;
+    if (!tree_weights_.empty()) result->tree_weights_.push_back(tree_weights_[t]);
   }
   result->reset(); return result;
 }

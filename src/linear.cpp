@@ -45,7 +45,22 @@ Buffer Learner::linear_buffer(std::string key, std::size_t bytes) {
   if (!buffer || buffer.size() < bytes) buffer = Buffer(bytes);
   return buffer.prefix(bytes);
 }
-void Learner::update_linear(Matrix const& data, Buffer const& gradient) {
+void Learner::encode_linear_prediction(Command& command, Matrix const& data,
+                                       PredictParams const& p, Buffer const& output) {
+  if (data.is_sparse())
+    command.dispatch("linear_predict_csr",
+                     {data.sparse_->csr_row_ptr, data.sparse_->csr_col_idx, data.sparse_->csr_val,
+                      linear_model_, base_buffer_, data.margins, output},
+                     p, {div_up(data.rows, 256), groups, 1});
+  else if (p.type < 2 && groups == 1 && p.cols >= 4 && integer("metal_linear_packed", 1))
+    command.dispatch("linear_predict_packed", {data.data, linear_model_, base_buffer_, data.margins, output},
+                     p, {div_up(data.rows, 256), 1, 1});
+  else
+    command.dispatch("linear_predict", {data.data, linear_model_, base_buffer_, data.margins, output},
+                     p, {div_up(data.rows, 256), groups, 1});
+}
+
+void Learner::update_linear(Matrix const& data, Buffer const& gradient, std::unique_ptr<Command> command) {
   upload_linear();
   bool fused_enabled = integer("metal_linear_fused", 1) != 0;
   u32 tile_rows = (fused_enabled && data.rows > 1024)
@@ -83,7 +98,7 @@ void Learner::update_linear(Matrix const& data, Buffer const& gradient) {
     auto const* cp = data.sparse_->csc_col_ptr.as<u32>();
     for (u32 c = 0; c < num_feature; ++c) max_col_nnz = std::max(max_col_nnz, cp[c + 1] - cp[c]);
   }
-  auto command = std::make_unique<Command>("linear coordinate descent", true);
+  if (!command) command = std::make_unique<Command>("linear coordinate descent", true);
   Buffer columns;
   if (!sparse_csc) {
     columns = linear_buffer("columns", checked_product(checked_product(data.rows, data.cols), sizeof(float)));
@@ -113,7 +128,7 @@ void Learner::update_linear(Matrix const& data, Buffer const& gradient) {
                         ps, {ps.tiles, features, 1});
       command->dispatch("linear_reduce", {partial, linear_model_, linear_mass_, deltas, scores, update, order_buf}, ps, {features, 1, 1});
     } else {
-      command->dispatch("linear_partial", {columns, gradient, partial, order_buf}, p, {p.tiles, features, 1});
+      command->dispatch("linear_partial", {columns, gradient, partial, order_buf, update}, p, {p.tiles, features, 1});
       command->dispatch("linear_reduce", {partial, linear_model_, linear_mass_, deltas, scores, update, order_buf}, p, {features, 1, 1});
     }
   };
@@ -188,6 +203,11 @@ void Learner::update_linear(Matrix const& data, Buffer const& gradient) {
                           pf, {groups, 1, 1});
     }
   } else {
+    // Each dense coordinate owns all rows of its output group. Fold the
+    // preceding residual update into the next read of those same rows.
+    // Greedy scores multiple columns against one residual, and sparse
+    // coordinates can touch different rows, so both retain separate passes.
+    bool carry_residual = fused_enabled && !sparse_csc && selector != "greedy";
     for (p.group = 0; p.group < groups; ++p.group) for (u32 step = 0; step < steps; ++step) {
       if (selector == "greedy") {
         p.all_features = 1;
@@ -201,15 +221,17 @@ void Learner::update_linear(Matrix const& data, Buffer const& gradient) {
                     selector == "thrifty" ? ranked_order[static_cast<std::size_t>(p.group) * num_feature + step] % num_feature
                                           : step;
       }
+      if (carry_residual && step) p.all_features |= 4u;
       sums();
       if (p.all_features & 1u) command->dispatch("linear_pick", {deltas, scores, linear_model_, update}, p, {1, 1, 1});
-      residual();
+      // The last residual of each group has no consumer.
+      if (!carry_residual) residual();
     }
   }
   record("linear", command->wait());
   std::copy_n(linear_model_.as<float>(), linear_weights.size(), linear_weights.begin());
   active_tuning["linear_coordinate_steps"] = steps;
-  active_tuning["linear_rows_per_tile"] = kLinearRowsPerTile;
+  active_tuning["linear_rows_per_tile"] = tile_rows;
   active_tuning["linear_fused"] = use_fused;
 }
 Prediction Learner::predict_linear(Matrix const& data, Json const& config) {
@@ -232,36 +254,51 @@ Prediction Learner::predict_linear(Matrix const& data, Json const& config) {
   auto elements = checked_product(data.rows, groups);
   if (type >= 2) elements = checked_product(elements, columns);
   if (type >= 4) elements = checked_product(elements, columns);
-  Prediction result{Buffer(checked_product(elements, sizeof(float))), {data.rows}};
+  bool evaluation = config.value("eval", false);
+  bool classes = type == 0 && p.objective == 4 && !evaluation && !proba;
+  Prediction result{{}, {data.rows}};
+  if (binary_proba) result.shape.push_back(2);
+  else if (classes) {
+    if (strict) result.shape.push_back(1);
+  } else if (strict || groups > 1 || proba) result.shape.push_back(groups);
+  if (type >= 2) result.shape.push_back(columns);
+  if (type >= 4) result.shape.push_back(columns);
+
+  // Linear updates change every coefficient. Reuse only the exact output
+  // requested for this round, never an incremental tree margin.
+  auto* cached = type < 2 && margins.empty() && !evaluation && !config.value("training", false) ?
+                 &prediction_cache(data) : nullptr;
+  u32 kind = (p.objective << 2) | (u32(proba) << 1) | type;
+  if (cached && cached->rounds == rounds && cached->transformed && cached->transform_kind == kind) {
+    result.values = cached->transformed;
+    return result;
+  }
+  result.values = Buffer::for_overwrite(checked_product(elements, sizeof(float)));
   Command command("linear predict", true);
   if (type >= 4) command.zero(result.values);
-  else if (data.is_sparse())
-    command.dispatch("linear_predict_csr",
-                     {data.sparse_->csr_row_ptr, data.sparse_->csr_col_idx, data.sparse_->csr_val,
-                      linear_model_, base_buffer_, data.margins, result.values},
-                     p, {div_up(data.rows, 256), groups, 1});
-  else command.dispatch("linear_predict", {data.data, linear_model_, base_buffer_, data.margins, result.values}, p, {div_up(data.rows, 256), groups, 1});
+  else encode_linear_prediction(command, data, p, result.values);
   if (binary_proba) {
-    Buffer expanded(checked_product(data.rows, 2 * sizeof(float)));
+    auto expanded = Buffer::for_overwrite(checked_product(data.rows, 2 * sizeof(float)));
     if (data.rows) command.dispatch("expand_binary_proba", {result.values, expanded}, p, {div_up(data.rows, 256), 1, 1});
     result.values = expanded;
-    result.shape.push_back(2);
   } else {
-    if (type == 0 && (!(objective() == 15 && config.value("eval", false)) || logitraw_multilabel_proba)) {
+    if (type == 0 && (needs_prediction_transform(p.objective, groups, evaluation) || logitraw_multilabel_proba)) {
       PredictParams p_tx = p;
       if (logitraw_multilabel_proba) p_tx.objective = 1;
       command.dispatch("transform", {result.values}, p_tx, {div_up(data.rows, 256), 1, 1});
     }
-    if (type == 0 && objective() == 4 && !config.value("eval", false) && !proba) {
-      Buffer classes(data.rows * sizeof(float));
-      command.dispatch("argmax", {result.values, classes}, p, {div_up(data.rows, 256), 1, 1});
-      result.values = classes;
-      if (strict) result.shape.push_back(1);
-    } else if (strict || groups > 1 || proba) result.shape.push_back(groups);
+    if (classes) {
+      auto output = Buffer::for_overwrite(data.rows * sizeof(float));
+      command.dispatch("argmax", {result.values, output}, p, {div_up(data.rows, 256), 1, 1});
+      result.values = output;
+    }
   }
-  if (type >= 2) result.shape.push_back(columns);
-  if (type >= 4) result.shape.push_back(columns);
   record(type >= 2 ? "shap" : "predict", command.wait());
+  if (cached && result.values.size() <= (8u << 20)) {
+    cached->set_margins({}, rounds);
+    cached->transformed = result.values;
+    cached->transform_kind = kind;
+  }
   return result;
 }
 Json Learner::linear_config() const {

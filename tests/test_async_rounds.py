@@ -75,6 +75,76 @@ def test_scalar_objectives_preserve_rounding(objective):
     compare(params={"objective": objective, "reg_alpha": 0.01, "reg_lambda": 0.3, "max_delta_step": 0.5})
 
 
+@pytest.mark.parametrize("objective,extra", [
+    ("reg:absoluteerror", {}), ("reg:quantileerror", {"quantile_alpha": 0.7}),
+    ("reg:expectileerror", {"expectile_alpha": 0.4}), ("survival:aft", {}),
+    ("survival:cox", {}), ("rank:ndcg", {}), ("rank:map", {}),
+    ("rank:pairwise", {"lambdarank_pair_method": "mean"}),
+    ("rank:ndcg", {"lambdarank_unbiased": True}),
+])
+@pytest.mark.parametrize("fraction", [1.0, 0.75])
+def test_extended_objectives_reuse_only_initialized_state(objective, extra, fraction):
+    X, y, meta, _ = inputs("missing", rows=8224)
+    if objective.startswith("rank:"):
+        y = (y > 0).astype(np.float32)
+        meta["group"] = [32] * 257
+    if objective.startswith("survival:"):
+        y = np.exp(y * 0.05)
+        if objective == "survival:aft":
+            meta.update(label_lower_bound=y, label_upper_bound=np.where(np.arange(len(y)) % 3, y, np.inf))
+        else:
+            y[::3] *= -1
+    results = []
+    for depth in [0, 3]:
+        params = dict(objective=objective, max_depth=4, max_bin=64, seed=123, subsample=fraction,
+                      base_score=0.5, metal_async_rounds=depth, **extra)
+        data = xgb.DMatrix(X, label=y, **meta)
+        model = xgb.Booster(params, [data])
+        for iteration in range(6):
+            if iteration == 3 and objective == "survival:cox":
+                # Changing labels invalidates the cached time order even when
+                # the preceding round has not been retired on the host.
+                data.set_label(np.roll(y, 7))
+            model.update(data, iteration)
+        tuning = profile(model)["tuning"]
+        assert tuning["async_rounds"] == (0 if extra.get("lambdarank_unbiased") else depth)
+        results.append(snapshot(model, [data, xgb.DMatrix(X)]))
+    assert_identical(*results)
+
+
+@pytest.mark.parametrize("method", ["uniform", "gradient_based"])
+@pytest.mark.parametrize("fraction,case", [(0.0, "regression"), (0.63, "missing"), (0.91, "bytree")])
+def test_sampled_rounds_reuse_the_gpu_workspace(method, fraction, case):
+    options = dict(sampling_method=method, subsample=fraction, seed_per_iteration=case == "missing")
+    control, results = compare(case, options, rounds=7, depths=(1, 4))
+    assert control["tuning"]["sampling_fused"] == 0
+    for stats in results:
+        assert stats["tuning"]["sampling_fused"] == 1
+        assert stats["tuning"]["async_rounds"] > 0
+        assert stats["tuning"]["prediction_cache_consumed"] == 1
+        assert stats["tuning"]["sampling_budget"] == int(np.float32(fraction) * 513)
+        assert control["command_buffers"] - stats["command_buffers"] == 7 * 3
+
+
+@pytest.mark.parametrize("method", ["uniform", "gradient_based"])
+def test_sampled_rounds_transition_to_synchronous_updates(method):
+    def fit(enabled):
+        options = dict(sampling_method=method, subsample=0.71, colsample_bytree=0.8,
+                       objective="binary:logistic", max_depth=5, max_bin=256)
+        model, data, fresh = setup(enabled, "weighted", options, rows=16409)
+        for iteration in range(10):
+            if iteration == 3:
+                model.set_param({"subsample": 1, "max_depth": 1})
+            if iteration == 5:
+                model.set_param({"subsample": 0.57, "max_depth": 4, "metal_async_rounds": 0})
+            if iteration == 7:
+                model.set_param({"metal_async_rounds": enabled, "metal_round_buffers": 0})
+            model.update(data, iteration)
+        return snapshot(model, [data, fresh])
+
+    assert_identical(fit(0), fit(3))
+
+
 def test_subnormal_leaves_are_scaled_exactly_on_the_gpu():
     X = np.arange(64, dtype=np.float32)[:, None]
     y = np.where(X[:, 0] < 32, -0.25, 0.25).astype(np.float32)

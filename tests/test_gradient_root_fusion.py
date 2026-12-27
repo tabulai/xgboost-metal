@@ -38,7 +38,7 @@ CASES = [
     ("ranking", {"objective": "rank:ndcg", "lambdarank_unbiased": True}, False),
     ("linear", {"booster": "gblinear"}, False),
     ("refresh", {"updater": "grow_metal_hist,refresh"}, False),
-    ("update", {}, False),
+    ("update", {}, True),
 ]
 
 
@@ -118,7 +118,14 @@ def test_fusion_preserves_models_and_expected_fallbacks(case, params, fused):
     compare(expected, actual)
     assert expected[3]["command_buffers"] - actual[3]["command_buffers"] == (4 if fused else 0)
     timings = actual[3]["gpu_seconds"]
-    assert (timings.get("gradient_root", 0) + timings.get("gradient_tree", 0) > 0) == fused
+    if case == "update":
+        # No root is grown. The first refresh consumes the gradients in
+        # the same command and owns the combined timing.
+        assert "gradients" in expected[3]["gpu_seconds"]
+        assert "gradients" not in timings
+        assert timings["refresh"] > 0
+    fused_growth = timings.get("gradient_root", 0) + timings.get("gradient_tree", 0) > 0
+    assert fused_growth == (fused and case != "update")
 
 
 @pytest.mark.parametrize("coalesce,fill", list(itertools.product([0, 1], repeat=2)))

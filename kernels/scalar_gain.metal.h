@@ -7,7 +7,7 @@ inline ulong2 scalar_histogram_sum(long2 value, float2 scale) {
 // For a normalized N/D, retain p <= 23 fraction bits and remainder R. A float32
 // midpoint has an even binary64 significand; its complete binary64 rounding
 // cell is abs(2R-D) <= floor(D / 2^(52-p)). Treat that cell as a float32 tie.
-// This preserves double rounding with at most 23 restoring steps instead of 55.
+// Two radix-2048 digits and a final bit cover the normal binary32 case.
 inline bool scalar_divide_float(ulong a, ulong b, thread float& result) {
   uint ae = uint((a >> 52) & 2047), be = uint((b >> 52) & 2047);
   if (ae == 2047 || be == 2047 || !(a & ~kCoxSign) || !(b & ~kCoxSign)) return false;
@@ -28,8 +28,12 @@ inline bool scalar_divide_float(ulong a, ulong b, thread float& result) {
   uint precision = uint(min(23, exponent + 149));
   ulong remainder = numerator - denominator;
   uint quotient = 1;
-  #pragma clang loop unroll_count(4)
-  for (uint bit = 0; bit < precision; ++bit) {
+  uint consumed = 0;
+  if (precision == 23) {
+    quotient = (1u << 22) | uint(quotient_digits<2>(denominator, remainder));
+    consumed = 22;
+  }
+  for (uint bit = consumed; bit < precision; ++bit) {
     remainder <<= 1;
     bool selected = remainder >= denominator;
     if (selected) remainder -= denominator;
@@ -110,7 +114,7 @@ inline ulong hist_gain_bits(ulong2 sum, float leaf, bool constrained, constant S
   ulong w, square;
   if (constrained) {
     w = cox_float_bits(leaf);
-    square = cox_float_bits(cox_float_result(cox_multiply_bits(w, w)));
+    square = scalar_square_fast_bits(leaf, w);
   } else {
     ulong g = sum.x & ~kCoxSign;
     if (g <= alpha) return 0;
@@ -122,6 +126,9 @@ inline ulong hist_gain_bits(ulong2 sum, float leaf, bool constrained, constant S
     square = cox_multiply_bits(w, w);
   }
   ulong cost = cox_fma_bits(cox_add_bits(sum.x, sum.x), w, cox_multiply_bits(curvature, square));
+  // The fused add of +0 preserves a finite cost except for the sign of -0.
+  if (!alpha && ((w >> 52) & 2047) != 2047 && ((cost >> 52) & 2047) != 2047)
+    return ((cost & ~kCoxSign) ? cost : 0ul) ^ kCoxSign;
   return cox_fma_bits(cox_add_bits(alpha, alpha), w & ~kCoxSign, cost) ^ kCoxSign;
 }
 
@@ -133,13 +140,17 @@ inline float hist_rounded_loss_change(ulong before, ulong after) {
   return gain > 0 && cox_float_bits(gain) <= cox_scale_bits(before & ~kCoxSign, -52) ? 0 : gain;
 }
 
-inline float hist_loss_change(ulong2 left, ulong2 right, long2 total, float2 scale,
+// Every candidate partitions the same integer total. Share its exact
+// binary64 gain, including the rounded and bounded weight for monotone
+// trees. Converting this gain to float before subtraction can change ties.
+inline ulong hist_parent_gain(ulong2 total, float weight, float2 bounds, constant SplitParams& p) {
+  return hist_gain_bits(total, weight, isfinite(bounds.x) || isfinite(bounds.y), p);
+}
+
+inline float hist_loss_change(ulong2 left, ulong2 right, ulong before,
                               float lw, float rw, float2 bounds, constant SplitParams& p) {
   bool constrained = isfinite(bounds.x) || isfinite(bounds.y);
   if (constrained && lw == rw) return -INFINITY;
-  auto parent = scalar_histogram_sum(total, scale);
-  float pw = constrained ? scalar_weight(parent, p, bounds) : 0;
-  ulong before = hist_gain_bits(parent, pw, constrained, p);
   ulong after = cox_add_bits(hist_gain_bits(left, lw, constrained, p),
                             hist_gain_bits(right, rw, constrained, p));
   return hist_rounded_loss_change(before, after);

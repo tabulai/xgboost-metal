@@ -53,18 +53,84 @@ kernel void refresh_partition_flags(device const float* data [[buffer(0)]], devi
   if (tid == 255) counts[block] = prefix + uint(left);
 }
 
+// With at most 256 leaves a single radix digit identifies the entire
+// path. Walk each row once, retaining its rank among equal digits in
+// this tile. Adding the exclusive prefix of earlier tile counts gives
+// exactly the row order of repeatedly stable-partitioning the tree.
+kernel void refresh_route(device const float* data [[buffer(0)]],
+                           device const Node* nodes [[buffer(1)]],
+                           device const uint* categories [[buffer(2)]],
+                           device const uint* leaf_codes [[buffer(3)]],
+                           device uint* ranks [[buffer(4)]],
+                           device uint* spine [[buffer(5)]],
+                           constant RefreshParams& p [[buffer(6)]],
+                           uint tile [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]]) {
+  uint row = tile * 256u + tid;
+  uint digit = 0;
+  if (row < p.rows) {
+    uint id = 0;
+    for (;;) {
+      auto node = nodes[id];
+      if (node.left < 0) break;
+      ulong address = p.column_major ? ulong(node.feature) * p.rows + row
+                                     : ulong(row) * p.cols + uint(node.feature);
+      bool left = split_left(data[address], node.threshold, node.default_left, node.split_type,
+                             node.category_begin, node.category_count, categories);
+      id = left ? node.left : node.right;
+    }
+    digit = leaf_codes[id];
+  }
+  uint rank, count, warp = tid >> 5;
+  radix_multisplit_8bit(row < p.rows, digit, tid & 31u, rank, count);
+  threadgroup uint counts[8][257];
+  for (uint w = 0; w < 8; ++w) counts[w][tid] = 0;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (row < p.rows && !rank) counts[warp][digit] = count;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < p.count) {
+    uint total = 0;
+    for (uint w = 0; w < 8; ++w) total += counts[w][tid];
+    spine[ulong(tid) * p.tiles + tile] = total;
+  }
+  if (row < p.rows) {
+    for (uint w = 0; w < warp; ++w) rank += counts[w][digit];
+    ranks[row] = (digit << 8) | rank;
+  }
+}
+
+kernel void refresh_scatter(device const uint* ranks [[buffer(0)]],
+                             device const uint* spine [[buffer(1)]],
+                             device const uint* offsets [[buffer(2)]],
+                             device uint* rows [[buffer(3)]],
+                             constant RefreshParams& p [[buffer(4)]],
+                             uint row [[thread_position_in_grid]]) {
+  if (row >= p.rows) return;
+  uint tag = ranks[row], digit = tag >> 8;
+  uint base = offsets[digit] + spine[ulong(digit) * p.tiles + (row >> 8)];
+  rows[base + (tag & 255u)] = row;
+}
+
 kernel void refresh_sum_plan(device const uint* leaves [[buffer(0)]],
-                              device const uint* counts [[buffer(1)]], device const uint* offsets [[buffer(2)]],
+                              device const uint* counts [[buffer(1)]], device uint* offsets [[buffer(2)]],
                               device PartitionTask* tasks [[buffer(3)]], device uint2* ranges [[buffer(4)]],
                               device atomic_uint* arguments [[buffer(5)]], constant RefreshParams& p [[buffer(6)]],
                               uint id [[thread_position_in_grid]]) {
   if (id >= p.count) return;
-  uint node = leaves[id], count = counts[node];
+  uint node = leaves[id], count = counts[p.tiles ? id : node];
+  // Only order *within* a leaf affects the wide reduction.
+  uint offset;
+  if (p.tiles) {
+    offset = atomic_fetch_add_explicit(arguments + 3, count, memory_order_relaxed);
+    offsets[id] = offset;
+  } else {
+    offset = offsets[node];
+  }
   uint tiles = count / kRefreshRowsPerTile + uint(count % kRefreshRowsPerTile != 0);
   uint first = atomic_fetch_add_explicit(arguments, tiles, memory_order_relaxed);
   ranges[id] = uint2(first, first + tiles);
   for (uint tile = 0; tile < tiles; ++tile) {
-    uint begin = offsets[node] + tile * kRefreshRowsPerTile;
+    uint begin = offset + tile * kRefreshRowsPerTile;
     tasks[first + tile] = PartitionTask{begin, begin + min(kRefreshRowsPerTile, count - tile * kRefreshRowsPerTile), node, id};
   }
 }

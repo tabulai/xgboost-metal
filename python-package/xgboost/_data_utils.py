@@ -491,13 +491,19 @@ def _arrow_string_offsets(lengths: np.ndarray) -> np.ndarray:
 
 
 def pd_cat_inf(  # pylint: disable=too-many-locals
-    cats: "pd.Index", codes: "pd.Series"
+    cats: "pd.Index", codes: Union["pd.Series", np.ndarray]
 ) -> Tuple[Union[StringArray, ArrayInf], ArrayInf, Tuple]:
     """Get the array interface representation of a pandas category index."""
     from pandas.api.types import infer_dtype, is_float_dtype, is_integer_dtype
 
-    # pandas uses -1 to represent missing values for categorical features
-    codes = codes.replace(-1, np.nan)
+    # Keep pandas' integer codes. For missing values Metal accepts
+    # a byte mask, so there is no need to expand every code to a float.
+    code_values = np.asarray(codes)
+    jcodes = array_interface_dict(code_values)
+    valid = None
+    if code_values.size and code_values.min() == -1:
+        valid = code_values != -1
+        jcodes["mask"] = array_interface_dict(valid)
 
     if is_integer_dtype(cats.dtype) or is_float_dtype(cats.dtype):
         # Numeric index type
@@ -515,9 +521,7 @@ def pd_cat_inf(  # pylint: disable=too-many-locals
                 "Category index values must not exceed the signed 64-bit range."
             )
         jarr_values = array_interface_dict(name_values_num)
-        code_values = cast(np.ndarray, codes.values)
-        jarr_codes = array_interface_dict(code_values)
-        return jarr_values, jarr_codes, (name_values_num, code_values)
+        return jarr_values, jcodes, (name_values_num, code_values, valid)
 
     def npstr_to_arrow_strarr(strarr: Any) -> Tuple[np.ndarray, bytes]:
         """Convert a string-like array to an arrow string array."""
@@ -569,14 +573,12 @@ def pd_cat_inf(  # pylint: disable=too-many-locals
     jvalues = array_interface_dict(name_values_np)
     jnames: StringArray = {"offsets": joffsets, "values": jvalues}
 
-    code_values = cast(np.ndarray, codes.values)
-    jcodes = array_interface_dict(code_values)
-
     buf = (
         name_offsets,
         name_values,
         name_values_np,
         code_values,
+        valid,
     )  # store temporary values
     return jnames, jcodes, buf
 

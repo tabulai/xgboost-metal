@@ -59,6 +59,175 @@ Alternate backend order across independent processes and retain every repeat,
 including slow runs. A short warmup compiles pipelines; it does not guarantee a
 fixed GPU frequency.
 
+### Comparing two Metal builds
+
+Build both checkouts in Release mode with an in-tree `lib/libxgboost.dylib`.
+The following command compares all 35 synthetic workloads. Pass a new
+output directory on every run.
+
+```sh
+python3 benchmarks/paired_metal.py \
+  --baseline ../xgboost-metal-before --candidate . \
+  --output benchmark-results/paired --cycles 4 --repeats 3 --rounds 100
+```
+
+Use `--cases dense-d10 multi sparse` to select a subset. Use
+`--images /path/to/datasets` to add MNIST and Fashion-MNIST. The script
+reads `{mnist,fashion-mnist}/{X-train,y-train,X-test,y-test}.npy` from
+that directory. Supply flattened 784-column images and one-dimensional
+labels for the standard 60,000 training and 10,000 test examples. No data
+is downloaded.
+
+For tabular inputs, pass `--cases frame-f32 frame-f64 frame-wide frame-mixed
+frame-nullable frame-integer frame-category frame-arrow`. These optional cases require pandas, plus PyArrow
+for the last case. The source frames contain 65,536 rows and 32 columns,
+except for the wide frame with 4,096 rows and 256 columns. Frame creation is
+outside the timers. The benchmark records the source arrays, package versions
+and hashes of the query matrix values and indices. It checks the feature
+names and types across both builds.
+
+The integer frame mixes nullable Int32 and boolean columns. The
+categorical frame uses 17 string labels in every fourth column and
+reverses the dictionaries for the query. Its `recode` timing covers
+building a second query matrix with the training dictionaries supplied
+explicitly. The script compares its predictions with those from the
+original query.
+
+To measure workloads near the tree driver's scratch limits, pass
+`--cases dense-160-d9 dense-88-d10 missing-88-d10 dense-48-d12 missing-48-d12 sparse-1600`.
+The first five cases use 65,536 training rows, the feature count and
+depth in the name, and 15% missing entries for the two missing-value
+cases. The last uses a 200,000 × 1,600 CSR matrix with 0.2% stored entries
+and depth six. Results depend on the device's recommended working set and
+the selected histogram layout.
+
+To include other deep trees, add `sparse-32-d12 sample-d12 gradient-sample-d11
+multi-d11 forest-d11` to the list. These cover a 200,000 × 32 CSR matrix
+with 10% stored entries, uniform and gradient-based row sampling, five
+classes and three parallel trees per round with 60% column sampling.
+The `sparse-long` and `sparse-long-d8` cases use a 200,000 × 256 CSR
+matrix at 10% density, with about 26 entries per row. They test the
+partition index at depths six and eight.
+
+Each cycle runs a fresh process per build and reverses the order on the
+next cycle. Each process warms up for up to 20 rounds before timing.
+The report times `import xgboost` separately in each process, with NumPy
+and the top-level SciPy package already imported. It includes the
+one-minute system load average before warmup and
+after measurement, plus the peak resident size of each macOS worker in
+bytes. This peak includes Python, input generation and verification. Use
+these figures for context when a pair varies widely. All samples count
+toward the reported medians.
+
+Synthetic timings separate training matrix preparation, `xgb.train`,
+query matrix construction and the first prediction. The end-to-end
+interval includes all four. The cached time is the median of five
+additional calls on the same matrix. Image workloads use
+`XGBClassifier.fit` and `predict_proba` on arrays, so each timing includes
+input handling and repeated calls use the array again.
+
+After prediction, each trial also measures `Booster.save_raw` and
+`Booster(model_file=...)` on in-memory UBJ and JSON buffers. These times
+include the Python buffer copies. The script checks the predictions of both
+reloaded models against the first prediction.
+
+The `dense-d6`, `dense-d10`, `multi`, `vector`, `categorical`, `dart` and
+`linear` cases time `save_config()`, model copies and feature scores (gain
+for trees, weight for linear models). The six tree cases also time slicing
+out the first half of the rounds and producing text and JSON dumps with
+statistics. The optional frame cases time `trees_to_dataframe()`. Hashing
+and checking the results happen outside each timer.
+
+The `slice_rows` timer measures `DMatrix.slice` on a shuffled 80% training
+fold for `dense-d6`, `large-d8`, `weighted`, `vector`, `sparse` and
+`sparse-wide`. The `get_data` timer measures export of the selected rows
+as a CSR matrix. The first export in a process can include importing
+`scipy.sparse`. Each process reports whether this module was already
+loaded. To inspect first-use latency, take the first sample from each
+cycle. The `get_data_repeat` timer repeats the export on the same matrix.
+Index generation and checks of the values, labels and weights are outside
+these timers. The `slice` timer measures model slicing.
+
+Synthetic tree models also run `inplace_predict` on the query array after
+the forest has been uploaded. The `dense-d6`, `large-d8` and `missing-d10`
+cases additionally time refresh, pruning and the two together, each
+starting from the same UBJ buffer. These timings include loading the model
+and updating all rounds with `max_depth=4`. The script compares the updated
+models and their predictions across builds.
+
+The `dense-d6`, `dense-d10`, `missing-d8`, `binary`, `multi`, `sparse`,
+`categorical` and `dart` cases also time leaf indices, approximate
+contributions and exact TreeSHAP contributions on the first 8,192 query
+rows. Each mode runs once to prepare the GPU pipeline and any tables,
+then once more for timing. The script compares shape, dtype and bytes
+between both calls and across builds.
+
+The same cases time pairwise feature interactions on up to 257 rows,
+limited to 1,048,576 matrix entries per output group. GPU threads can
+accumulate the same entry in different orders. The first call supplies
+a common reference in `<case>-interactions.npy`. Both calls in every trial
+must match its shape and dtype. Each value must differ by at most
+`2e-5 + 2e-5 * abs(reference)`. The process record includes the largest
+error divided by this bound. Reference I/O and checks are outside the timer.
+
+`manifest.json` identifies both builds, source files, scripts and host.
+Per-process files retain every measurement, input hash and GPU profile.
+`summary.json` reports samples grouped by cycle, medians, ranges,
+baseline-to-candidate time ratios and paired ratios for each cycle.
+The overall statistics give each workload
+one vote. Only workloads that time a step enter that step's summary.
+The script checks UBJ and JSON model bytes, prediction shape, dtype and
+bytes, evaluation histories and quality metrics across all trials. It stops
+on a mismatch or a build change. Profiling, repeated and in-place predictions,
+model I/O, tree updates and quality checks happen outside the end-to-end interval.
+
+Run `python3 benchmarks/verify_paired_results.py` to recompute the summaries
+in `benchmarks/results/*/paired-*.json` and the medians in each accompanying
+`startup.json`. The startup check compares library hashes with the
+adjacent `paired-100.json`. Pass one or more archive paths to check a
+subset. This only needs Python's standard library. The check uses
+the saved samples to reconstruct each median and speedup, then compares
+the results with the published aggregates. It also checks that the timed
+steps add up to the end-to-end interval for each individual fit.
+Repeating the model and prediction comparisons requires both builds
+and the same input data.
+
+Divide the baseline time by the candidate time to get the speedup. For
+example, 1.5× means the same work takes one third less time. To measure
+the benefit for an application, time its full sequence of calls. Adding
+separate medians can give a different answer from the median elapsed
+time of that sequence.
+
+### Measuring startup
+
+For a cold start, open a fresh Python process per run. Time the import
+and the first useful result together as well as separately. Using the
+core API can avoid loading optional packages, while using the estimator
+API loads scikit-learn when you first request the class. The following
+example includes NumPy import and data generation in the total.
+
+```python
+from time import perf_counter
+
+start = perf_counter()
+import xgboost as xgb
+imported = perf_counter()
+import numpy as np
+
+X = np.arange(4096 * 9, dtype=np.float32).reshape(-1, 9) % 1001
+y = (X[:, 2] > 431).astype(np.float32)
+data = xgb.DMatrix(X, label=y)
+params = {"objective": "binary:logistic", "max_depth": 4, "seed": 3}
+prediction = xgb.train(params, data, 12).predict(data)
+done = perf_counter()
+print("Import (ms)", 1000 * (imported - start))
+print("Through first prediction (ms)", 1000 * (done - start))
+```
+
+To measure estimator startup, replace the three lines starting at
+`data =` with `clf = xgb.XGBClassifier(n_estimators=12, max_depth=4,
+random_state=3).fit(X, y)` and `prediction = clf.predict(X)`.
+
 ### Three-machine regression and thread sweeps
 
 The [controlled comparison runner](../benchmarks/controlled_comparison.py)
@@ -214,15 +383,116 @@ Align samples with timestamps captured inside each fit. Device-wide power-state
 residency is not shader utilization, and normal thermal status does not imply
 constant clocks. Do not use background work to raise clocks in reported timings.
 
+## Matrix construction and row selection
+
+Record the input dtype, strides, missing sentinel and source format
+alongside the dimensions. For sparse input also record the number of
+stored entries, whether indices are sorted and whether the input
+contains duplicates. Stored zeros count as values.
+
+For a contiguous float32 input with no mask, matrix construction can
+copy and validate on the host in one pass. The limit is 18 MiB with
+NaN as the missing value and 8 MiB with an explicit sentinel. In-place
+prediction can already combine conversion and traversal on the GPU.
+Measure both operations when comparing the two input paths.
+
+For pandas frames, record the pandas version, individual column dtypes
+and whether the columns share storage. Homogeneous NumPy-backed frames
+can pass a single array. Short mixed numeric frames can convert together
+up to 8,192 rows and 4,194,304 elements. For longer columns the adapter
+preserves native views and batches the conversion on the GPU. Several
+views can share one mapping when it covers their complete byte ranges.
+For nullable integer and boolean columns, include cases both with and
+without missing values. The latter can expose the original typed array.
+
+For categorical data, measure reference-based construction separately.
+Record the number of distinct categories, their dtype and the order of
+the input and reference dictionaries. A numeric missing sentinel applies
+to the **remapped** category codes, so a permutation can affect which
+input codes become missing.
+
+The library can choose dense storage for a CSR, CSC or COO source.
+With at least 8,192 entries and a dense shape that fits in 32-bit
+indexing, the GPU can scatter supported inputs into a matrix initialized
+with missing values. A collision discards the temporary result. The
+general path preserves duplicate entries for compressed input and sums
+duplicate COO values before filtering missing values.
+
+Time `DMatrix.slice` separately from construction and fitting. Keep the
+index array fixed and include the same labels, weights and base margins
+in both runs. The host validates the indices and computes sparse row
+offsets, then gathers metadata while the GPU copies feature values.
+For cross-validation, check the validation history as well as the
+training history. To verify `get_data()`, compare CSR offsets, column
+indices and value bytes. Converting to a dense array first loses the
+distinction between missing values and explicit zeros.
+
+## Quantile cuts
+
+For numeric data with few distinct values, the GPU can build the full set
+of cuts directly. It skips missing entries and zero-weight rows and sorts
+the remaining distinct values in each column. The sparse path reads CSR
+before constructing a column index. This avoids sorting all observations
+when each column fits within `max_bin`.
+
+The trial uses 512 slots per feature for up to 256 bins, 8,192 to
+16,777,216 rows and up to 8,192 columns. Sparse inputs also need at least
+eight stored entries per column on average. An overfull column, an
+unresolved hash collision or a negative zero among eligible values sends
+the entire matrix through the regular sketch. This preserves the sign of
+ties. The training profile reports `quantile_direct` when the direct cuts
+were used, including when a reference supplied them.
+
+In the regular sketch, a column with implicit unit weights and up to
+2²⁴ observations has exact integer ranks in float32. The GPU can form
+summaries in parallel for these columns. When a sorted batch has only
+distinct, ungrouped values, the kernel can copy all entries or select
+the retained ranks directly from a full batch. It uses the original
+float32 rank calculation. Repeated values still need grouped ranks,
+and mixed signs of zero require ordered handling. With explicit weights,
+larger batches separate tie detection and repair from ordered summation.
+
+Set `METALGB_SERIAL_SUMMARY=1` to compare with serial batch summaries.
+The variable also disables direct cuts, so check `quantile_direct` before
+attributing a difference to batch processing. The profile fields
+`quantile_summary_group` and `quantile_weighted_summary_stages` describe
+which summary kernels ran.
+
+For a control, set `METALGB_SERIAL_SKETCH=1` before constructing the matrix.
+This also changes scheduling within the general sketch. Compare
+`get_quantile_cut()` offsets and float32 value bytes before interpreting
+timings. A `QuantileDMatrix` computes cuts at construction. With an ordinary
+`DMatrix`, the first fit computes them and later fits may reuse them.
+
+## Refresh and pruning
+
+Use `benchmarks/refresh.py` with the same initial model and update data
+in both runs. For trees with up to 256 live leaves the GPU can route each
+row to its leaf once, count rows per tile and scatter them in stable
+order. The sums within each leaf keep their original input order. Larger
+trees use the level-by-level partitioner. Set `metal_refresh_radix=0`
+to force the partitioner. The `refresh_radix` tuning field reports which
+path ran. `metal_refresh_columns=1` separately enables a cached transpose
+for the feature reads.
+
+For eligible built-in objectives the first refresh or prune shares a
+command with gradient calculation. The `update_fused` field reports this
+choice. When active, the updater's GPU interval includes the gradients.
+Set `metal_gradient_root_fusion=0` for separate commands.
+When pruning immediately follows refresh, both commands use the same
+nodes, weights and level indices. Refresh preserves the tree topology,
+so the host can wait for pruning before copying the updated tree back.
+The profiler still records a separate interval for each updater.
+
 ## Tree scheduling and scratch storage
 
-Eligible built-in objectives encode gradients, gradient quantization, and the
-first tree's root split into one serial command buffer. With the GPU tree
-driver below, that command also contains the rest of the first tree. This removes one GPU
-submission and completion wait per round. Custom gradients, row sampling,
-refresh/update paths, linear models, Cox, and ranking retain their existing
-synchronization boundaries. Set `metal_gradient_root_fusion=0` for a control.
-This changes neither kernel arithmetic nor the order of prediction additions.
+Eligible built-in objectives encode gradients, gradient quantization and the
+first root split together. The GPU tree driver can finish the tree in the
+same command. Set `metal_gradient_root_fusion=0` for a control. Custom
+gradients retain a separate step. The single-tree
+pipeline also supports row sampling and, on larger inputs, additional
+objectives such as Cox after its label order is cached. Unbiased ranking
+retains a synchronization point for its bias estimates.
 
 The default `metal_defer_prediction=1` path also combines the previous round's
 training-margin update with the next gradient/tree command. It retains the
@@ -235,30 +505,27 @@ maximum depth two through six. Earlier prediction/gradient encoders retain
 their boundaries. Other depths, missing-containing inputs and CPU-tree
 fallbacks retain separate encoders. Explicit `metal_coalesce_encoders=0` or `1`
 overrides this selection; one also coalesces the earlier prediction/gradients.
-Independently of this setting, a GPU-driven tree encodes its initialization
-dispatches (row identities, the unit-Hessian flag clear and check, the
-node-cutoff clear and driver initialization) in one serial encoder;
-`coalesced_encoders` reports only the selection above. Per-dispatch profiling
+The driver can encode initialization of the row identities, split cutoffs
+and tree state together. Gradient quantization checks the Hessians.
+`coalesced_encoders` reports the tree setting above. Per-dispatch profiling
 still gives every dispatch its own encoder.
 
-New deferred updates require an ordinary `DMatrix`, one scalar output, one tree
-per round, gradient/root fusion, and an eligible GPU-driven tree. Squared error,
-logistic/logitraw, Poisson, squared log error, gamma, Tweedie, pseudo-Huber and
-hinge objectives are supported. Custom gradients, sampling, base margins,
-dropout, multiclass/vector/parallel trees, refresh/update, linear models, and
-`QuantileDMatrix` retain eager updates. Quantile matrices are excluded because
-feature-type changes can rewrite their decoded storage in place. Existing
-GPU-tree eligibility and scratch-budget guards still apply. A previously
-deferred update may be consumed by a subsequent CPU-driven tree's fused root,
-but that tree does not create a new deferred update.
+A deferred update requires gradient/root fusion, an eligible GPU-driven
+tree, scalar leaves and one tree per output per round. Dropout, explicit
+base margins, custom gradients, parallel trees and linear models keep eager
+updates. `QuantileDMatrix` needs at least 16,384 rows. A subsequent host-driven
+tree can consume a pending update in its fused root.
 
-Only an unsubmitted recipe survives an API call; GPU work is complete on return,
-except for the opt-in asynchronous rounds described below.
-Public prediction/evaluation and incompatible updates flush pending recipes.
-Forest upload flushes them before changing shared input buffers. Reset, model
-replacement, expired matrices and cache eviction may discard unused recipes;
-the CPU model is already complete. Cached margins and their round version are
-published only after the consuming command and CPU tree assembly succeed.
+Prediction and incompatible updates flush pending work. With
+`metal_eval_batch=1` (the default), compatible metrics can share a command
+with the pending margin update and objective transform. A validation matrix
+whose cache is current through the preceding round can use the same new
+trees with its own features and margins. Set `metal_eval_batch=0` to compare
+separate submissions. Both paths preserve the metric order and values.
+
+Forest upload flushes pending predictions before changing shared buffers.
+Reset, model replacement, expiry of a matrix or cache eviction can discard
+unsubmitted updates. Submitted rounds retire in order as described below.
 
 The profile fields `prediction_cache_deferred` and `prediction_cache_consumed`
 describe the last update's path, not currently pending work. `gradient_tree`
@@ -274,38 +541,95 @@ and evaluation cadence. Fewer submissions do not imply fixed GPU frequency or
 elimination of scheduling-related slow runs; retain all observations and report
 both process medians and individual-fit tails.
 
-The existing tree workspace also retains four setup buffers: monotonic
-constraints, row IDs, row scratch, and partition ranks. Each tree reinitializes
-its constraints and row IDs; partition kernels initialize scratch before use.
-These slots remain distinct from per-level scratch storage, and cached
-histograms retain their existing ownership. Set `metal_tree_fixed_workspace=0`
-for a control. Existing workspace/persistence switches and booster reset still
-release or disable retained storage. The additional retained capacity is
-approximately three row-index arrays plus one constraint array at peak sizes.
+The tree workspace retains monotonic constraints, row IDs, row scratch and
+partition ranks. Set `metal_tree_fixed_workspace=0` for a control. A direct
+root can use the original row order and derive IDs during its first
+partition. Other paths initialize the row IDs explicitly.
 
-The default `metal_gpu_tree=1` path moves depthwise expansion decisions and work
-planning onto the GPU for eligible scalar-leaf numeric trees. It pre-encodes the
-bounded depth loop, then GPU kernels compact accepted parents in node-ID order,
-retain inherited integer sums, and generate partition/histogram/split dispatch
-sizes. Split and partition arithmetic remain unchanged. There is one completion wait
-per tree, followed by model assembly through the original CPU assignments;
-keeping leaf scaling on the CPU preserves its handling of subnormal values.
-Empty frontiers issue no histogram or split work, and histogram clearing touches
-only the active prefix. Set `metal_gpu_tree=0` to use the previous driver.
+The Metal runtime also reuses memory across matrices and boosters. Shared
+buffers that will be completely overwritten can use a tracked heap. The
+heap grows on demand up to 320 MiB or 1/64 of the recommended working set,
+whichever is smaller. Individual requests below 64 KiB or above 256 MiB
+use separate buffers. Requests that do not fit also use separate buffers.
+For example, two 128.5 MiB histogram banks can share the heap, while a
+large temporary sketch allocation leaves it available for later queries.
+Metal recycles storage only after the last GPU use of a buffer. The heap
+can stay allocated after a booster reset, so report both peak memory
+and memory retained between fits.
 
-This path requires depth 2–10, at most 256 histogram bins, no leaf-count limit,
-no monotone or interaction constraints, and no level/node column sampling.
-Tree-level column sampling retains the existing host RNG and feature mask.
-Categorical/vector trees, loss-guided growth, compact sampled gradients,
-disabled partition/subtraction modes, and insufficient histogram-cache budgets
-retain the previous path. The GPU path uses two histogram banks and separate
-control buffers; a 256 MiB estimate of requested scratch storage bounds its
-selection. Buffer allocation minimums and previously retained peak capacities
-can make actual allocation larger. Workspace controls and reset still apply.
-At depth ten, every nonterminal expansion fits the reference driver's
-256-parent batch. The final level may expand 512 parents, but only creates
-terminal children; applying them in increasing node order preserves the two
-reference batches' model layout. Deeper trees still use the original driver.
+The default `metal_gpu_tree=1` moves eligible depthwise expansion and work
+planning to the GPU. It compacts accepted parents in node-ID order, retains
+integer sums and creates indirect dispatches for the next level. Host replay
+assembles the model. Empty frontiers issue no histogram or split work. Set
+`metal_gpu_tree=0` for the host-driven builder.
+
+The GPU driver requires scalar numeric trees, at most 256 histogram bins,
+a single split tile, no leaf-count limit or interaction constraints, and
+sufficient histogram cache and scratch space. It supports monotone
+constraints. Level and node column sampling require a synchronous round,
+at most 2,048 features and no feature weights. Categorical and vector trees
+use the host-driven builder.
+
+| Maximum depth | Additional requirements | Estimated scratch limit |
+| --- | --- | --- |
+| 2–10 | Enough histogram cache for the depth. Sparse input requires parallel split evaluation. | 256 MiB |
+| 11–12 | The 2,048-parent host batch requires at least 4,096 rows and cache entries, with no level or node column sampling. Sparse input requires parallel split evaluation. | Smaller of 512 MiB and 1/64 of the recommended working set |
+
+The wider batch lets the full deepest frontier expand in the same order as
+the reference. A depth-`d` tree can have up to `2**(d-1)` nodes at the
+last level that evaluates splits. The preceding level needs at most half
+that many histogram slots. When the terminal level shares one slot per
+sibling pair, both banks can use that smaller size. The driver checks
+the selected layout and any screening queues against the budget before
+starting GPU growth. Allocation minimums and retained workspace can
+increase actual memory use.
+
+The following controls isolate parts of GPU tree construction.
+
+| Setting | Default behavior on eligible inputs |
+| --- | --- |
+| `metal_histogram_direct_root` | Use the known root row range to avoid a separate task-planning pass. |
+| `metal_partition_inline` | Plan small frontiers during split selection when bins are sorted and the matrix has at least 8,192 rows. |
+| `metal_partition_plan_fusion` | Prepare histogram tasks during partitioning on compatible dense and CSR inputs. |
+| `metal_csr_row_histogram` | Assign one thread per row when the average row contains at most 32 stored values. |
+| `metal_csr_partition_index` | Index sorted CSR columns for repeated split tests during fused partitioning. |
+| `metal_csr_root_index` | Group CSR rows by column and bin for repeated root histograms. |
+| `metal_csr_implicit_total` | Derive missing-bin statistics from exact node totals on screened CSR levels. |
+| `metal_root_gradient_codes` | Store lossless gradient codes for eligible multiclass sparse root lists, up to 64 MiB. |
+| `metal_fused_gradient_codes` | Reuse those codes during fused histogram construction and screening. |
+
+Set a switch to zero for its control path. The code and count shortcuts
+require a per-output check on the quantized statistics. Other gradients
+retain the general integer accumulation path.
+
+The CSR partition index stores a row offset per 128 columns and a bit
+per column, rounded up to 32-bit words. A set bit identifies a present
+value. Counting the earlier set bits in that block gives its position.
+Construction requires at least 8,192 rows and an average of 16 stored
+values per row. The index is limited to 32 MiB and two bytes per stored
+entry. It stays with the matrix, so include the first fit on each new
+matrix when comparing the two paths.
+
+The separate CSR root index groups row IDs by feature and quantized
+bin. Starting with the second eligible root, it can sum gradients
+directly from those rows. The first 256 entries in each bin use one
+group of lanes. Larger bins split the remaining entries into chunks of
+up to 256 so common values do not serialize the reduction. The sums use
+the same fixed-point arithmetic as the original CSR histogram. The
+`csr_root_lanes` and `csr_root_chunks` profile fields report the group
+width and the number of additional chunks.
+
+The root index requires implicit totals, at least 8,192 rows and at
+least 32,768 stored entries. Its storage cannot exceed the size of the
+CSR column and value arrays or 64 MiB, whichever is smaller. Replacing
+the quantized bins discards the index. Include the setup cost by
+timing a fresh matrix as well as a second fit.
+
+With implicit CSR totals, each candidate assigns a subset of the present
+rows to at least one child. When every quantized Hessian is nonnegative,
+the total present cover bounds that child's cover. The SIMD splitter can
+skip a feature that cannot meet `min_child_weight`, while still writing
+any histogram the next level needs. A negative Hessian disables this check.
 
 The default `metal_fallback_parallel_root=1` path also lets the original
 host-driven builder use the existing 256-thread numeric root splitter. Set it
@@ -475,21 +799,34 @@ quantized. Inputs recoded after a feature-type change keep the float
 comparison. The CPU-driven builder keeps the stable partition. Set these
 options to zero for same-binary controls.
 
-The default `metal_terminal_histogram_elision=1` path omits derived-sibling
-histogram stores and their device barrier at the configured final GPU-tree depth.
-It subtracts the parent and built-sibling bins directly into the unchanged
-integer prefix and split-scoring path. That level only creates terminal leaves;
-earlier levels retain complete histogram materialization. This requires fused
-subtraction and a 256-thread parallel or compact splitter. Other paths are
-unchanged. `terminal_histogram_elision` reports selection, including an empty
-terminal dispatch after pruning. Set it to zero to materialize those final
-histograms as a control. Host-driven trees always materialize their histograms.
+At the last GPU split level, `metal_terminal_histogram_elision=1` lets the
+splitter subtract the smaller sibling's histogram from the parent as it
+scores bins. Earlier levels keep the histograms needed by their children.
+`terminal_histogram_elision` reports selection, including an empty terminal
+dispatch after pruning. Set the option to zero to materialize both final
+histograms. Host-driven trees always materialize their histograms.
+
+`terminal_histogram_pairs=1` in the profile means that the final level
+also allocated just one histogram slot per sibling pair. This requires
+fused partition planning and a compatible screened splitter. Dense and
+missing-value inputs can use tiled histograms, and CSR inputs can use
+implicit totals. In the fused evaluator, if screening needs an exact
+rescan at that level, the derived child can reuse the parent's slot after
+its last read. A shared precomputed root stays read-only.
+
+For binary64 division, the GPU builds the quotient eleven bits at a
+time. A native reciprocal estimates each digit, then integer comparisons
+and corrections give the exact digit and remainder. Five digits and a
+bit indicating a nonzero remainder determine the binary64 result. Scalar
+weights that need only the final binary32 value use two digits and a
+final bit for normal values, with an exact remainder test for ties and
+double rounding.
 
 The optional `metal_fast_weight=1` shortcut changes scalar split-weight division in the fused
 nonroot SIMD kernels. Native float division supplies only a quotient estimate.
 Exact 128-bit integer arithmetic certifies the quotient and remainder, with up
-to four corrections; an uncertified estimate falls back to the existing
-restoring division. The binary64-to-float32 double-rounding rule, subnormal
+to four corrections. An uncertified estimate falls back to the standard
+integer division. The binary64-to-float32 double-rounding rule, subnormal
 handling, clamps, gain arithmetic and candidate order remain unchanged.
 `metal_fast_weight=0` selects the original division and remains the default:
 the certified-estimate implementation did not improve the measured workloads.
@@ -590,6 +927,13 @@ driver's descendant scorers when `fallback_parallel_splits` is selected (see
 its cut-count default above). The host's 32-lane evaluator stays unscreened.
 Without the node cutoff below, each per-feature `Split` is byte-identical to its
 unscreened twin.
+
+For screened CSR levels with implicit totals and more than 64 bins,
+the 32-lane kernel can collect nonempty bins while it computes each
+feature's missing sum. It retains both end bins for the two missing
+directions. When at most 128 bins remain and the reduction saves more
+than 32 bins, the scan uses the retained indices in their original
+order. The complete histogram remains available for later levels.
 
 For surviving candidates, the fast statistics path rounds the gradient
 square and its quotient by the regularized Hessian separately in binary64.
@@ -700,12 +1044,12 @@ and chunk width, and the canonical uint16 bins remain authoritative. It needs
 one, two, four or eight features per group and every bin code within 8 bits,
 so at most 256 bins; larger bin counts keep the uint16 bins. Below 256 bins,
 code 255 marks a missing value. The copy adds one byte per row and padded
-feature. With packing enabled, dense
-numeric scalar inputs with at least 16384 rows also default to four features
-per histogram group, like the existing large-data grouping. This default also
-applies to host-driven depthwise trees, where it measured neutral to slightly
-faster, but not to lossguide trees, whose small per-leaf histograms ran slower
-grouped; `metal_features_per_group` remains an explicit override.
+feature. With packing enabled, dense depthwise inputs with at least
+16,384 rows generally use four features per histogram group. Eligible
+inputs with at least 32 features can use eight when there are at most
+128 bins, or for unweighted squared error with at least 65,536 rows
+and up to 256 bins. The host builder caps grouping at four.
+`metal_features_per_group` remains an explicit override.
 
 With 256 bins and missing values, which the default `max_bin` gives any
 continuous feature, no byte code is free. `metal_histogram_packed_mask=1`
@@ -715,10 +1059,9 @@ zero, and `_packed_mask` twins of the missing-value kernels test the flag
 instead of comparing codes. Present values keep their codes, so every row
 still adds the same integers to the same bins. The plane adds two bytes per
 row and chunk. Kernels for dense input and for fewer than 256 bins are
-unchanged. Set the option to zero to keep the uint16 bins for such input;
-`histogram_packed_mask` reports selection. Default feature grouping is
-unchanged: missing-valued input keeps two features per group below 262144
-rows or 32 columns, where one packed word serves only two features.
+unchanged. Set the option to zero to keep the uint16 bins for such input.
+`histogram_packed_mask` reports selection. Masked depthwise inputs with
+at least 32,768 rows and 16 columns can also use packed feature groups.
 
 On the local M4 Max, fresh processes alternated the previous build with this
 one for three cycles of three 100-round `xgb.train` fits at 256 bins
@@ -778,15 +1121,19 @@ path and its tuning defaults.
 `metal_histogram_unit_hessian` targets unweighted squared error. Every row
 then has the same quantized Hessian, so a bin's Hessian sum is its row count
 times that constant, modulo 2^64. Threadgroups add only gradients plus a 32-bit
-count, then multiply at flush. A GPU check per tree compares every row's
-quantized Hessian with the first row's; on any difference, the tree uses the
-original sums. The check, its flag clear on the GPU and the node-cutoff clear
-share the tree's initialization encoder. Custom objectives that return varying Hessians therefore fall
-back automatically. Because the check reads every row once per tree, the
-default selects counting only when feature groups times maximum depth is at
-least four; one feature group at depth two was 2-3% slower with it. `histogram_unit_hessian` reports whether the counts were
-used after this check; asynchronous rounds, which never carry caller-supplied
-gradients, report the selection.
+count, then multiply at flush. During gradient quantization, the GPU
+compares every row's quantized Hessian with the first row's for that
+output. Any difference selects the general integer sums automatically,
+including for custom objectives. By default the product of feature group
+count and maximum depth must be at least four. The profile field
+`histogram_unit_hessian` reports the result of the check.
+
+For eligible 256-bin inputs, quantization also stores the rounded
+gradient in a contiguous float32 array. This is the value immediately
+before the integer conversion. It lets counted histograms gather four
+bytes per row instead of reading from the interleaved gradient and
+Hessian pairs. The extra storage is four bytes per row, capped at
+64 MiB. Set `metal_histogram_gradient_plane=0` to use the pairs alone.
 
 Setting `METALGB_DISPATCH_PROFILE=<path>` gives every dispatch and buffer fill
 its own encoder with GPU start and end timestamps. Command coalescing is
@@ -826,16 +1173,15 @@ change neither kernel arithmetic, dispatch order nor model bytes.
 - `metal_round_buffers` keeps the gradient pairs, partial sums, scales and
   quantized gradients alive across rounds instead of allocating fresh shared
   buffers. Each is fully overwritten by its producing kernel before any read,
-  and the host never touches them. Custom gradients, linear models and the
-  absolute, quantile, expectile, distribution, survival and ranking objectives
-  keep fresh gradient-pair storage.
+  and the host never touches them. Custom gradients keep separate input
+  storage. Fused linear updates can reuse gradient storage too.
   Training-margin outputs come from a pool: a buffer is reused only when the
   pool holds its sole host reference, so margins returned to a caller,
   retained by a cache or recipe, or read by a round still in flight are never
   rewritten. Reset releases the pool.
-- `metal_gpu_row_init` writes the initial row identities of a GPU-driven tree
-  with one dispatch in the driver's initialization encoder, instead of a host
-  loop over every row. Host-driven trees keep the host loop.
+- `metal_gpu_row_init` initializes row identities in the GPU driver. Direct
+  roots can skip the identity pass entirely. Host-driven trees keep the
+  host loop.
 - `metal_tree_constant_inputs` skips rewriting the retained monotone, feature
   mask and bound slots when their bytes equal the slot's previous host write
   and no other request has used the slot since. These inputs are read-only on
@@ -862,14 +1208,16 @@ stores that asynchronous rounds would otherwise have to avoid.
 
 ## Asynchronous boosting rounds
 
-`metal_async_rounds=K` (default zero) lets up to K eligible rounds remain in
-flight when `Booster.update` returns, in the range one to four. Each round's
+`metal_async_rounds=K` lets up to K eligible rounds remain in flight when
+`Booster.update` returns. K defaults to two for at least 8,192 rows when
+split-screening statistics are disabled, and zero otherwise. Set K to zero
+for a synchronous control, or choose a depth from one to four. Each round's
 command ends with one extra dispatch that emits the host replay's Node table
 for the finished tree. Its leaf values use an exact software binary32
 multiplication with round-to-nearest-even and gradual underflow, because Metal
 arithmetic flushes subnormals. The next round's deferred margin update runs the
-unchanged `predict` kernel over that single-tree table, with the same tree range
-and floating-point additions as the forest recipe. No round therefore waits
+prediction kernel over the emitted trees with the same tree range and
+floating-point additions as the forest recipe. No round therefore waits
 for the host model, and host setup, Python and encoding overlap GPU work.
 
 Rounds retire in order. Retirement waits for the command if needed, replays
@@ -883,8 +1231,10 @@ state used for column sampling is not rolled back, so training resumed after a
 failure with `colsample_*` (and `seed_per_iteration=0`) differs from
 uninterrupted training, as it does after a synchronous failure.
 
-Eligibility is the deferred-prediction eligibility above plus an eligible
-GPU-driven tree. Other updates retire committed rounds first; a tree that turns
+Asynchronous updates require a deferred prediction without level or node
+column sampling. Multiclass training also needs concurrent tree building,
+at least 16,384 rows and a maximum depth of ten for up to 128 columns or
+six for wider inputs. Other updates retire committed rounds first. A tree that turns
 out to need the host driver retires them before its first host workspace
 store. Prediction, evaluation with data, model/config save and load, dumps,
 slicing, feature scores, `XGBoosterBoostedRounds`, `XGBoosterMetalProfile`,
@@ -938,6 +1288,68 @@ optimization changes split arithmetic or the order of prediction additions.
 For this optimization, use direct `Booster.update` calls when measuring retained
 training state: the `xgb.train` convenience function resets internal caches at
 the end. Report fresh-query prediction separately from cached training margins.
+
+### Measuring prediction reuse
+
+Time the first call on a new matrix separately from a second call on that
+matrix. Use a fresh `DMatrix` for each call to measure repeated traversal.
+An identical request on an unchanged matrix may reuse margins or a
+transformed output. The cache holds at most one transformed result per
+entry, up to 8 MiB. Python returns independent arrays in both cases.
+
+Prediction can build a 16-byte-per-node table on demand for up to
+2²² nodes. On small batches, up to 32 GPU lanes traverse consecutive
+rounds for the same row and add the leaf values in model order. For
+forests with a fixed number of trees per round, the direct traversal
+also skips trees outside the requested range and any cached prefix.
+On dense numeric input, a single-output model with parallel trees and
+no dropout weights can use the same compact traversal. The host maps
+the requested rounds to tree indices using the actual round boundaries.
+This preserves addition order even if a reloaded model has different
+numbers of trees per round. The prediction cache still counts rounds.
+A leaf-index query writes adjacent tree results together.
+Sparse prediction stages only a block of rows or uses a small lookup
+table for wide, sparse inputs. The following settings enable comparisons.
+
+- Set `metal_predict_tree_cached=0` to disable compact traversal and the
+  training cache for dropout. This leaves ordinary margin reuse enabled.
+- For in-place prediction on dense or columnar data, the GPU can convert
+  the input and compute values or margins in one command buffer. Category
+  recoding can require an intermediate wait. Compare
+  with `metal_predict_ingest=0` to measure the cost of waiting for
+  conversion separately. Both paths validate the input before returning.
+- `metal_predict_lanes` accepts 1, 4, 8, 16 or 32 for dense traversal. The
+  compact CSR kernels support 4, 8 or 16. For eligible numeric forests,
+  `metal_predict_csr_table=0` stages dense rows, `1` uses a small hash
+  table with direct lookup for long rows, and `2` uses a bitmap for up to
+  4,096 columns. The bitmap stores 16 presence bits and a starting offset
+  per word. By default it is used at 256 through 1,024 columns and up to
+  4,096 columns when at least 16 rounds are requested (16 trees for leaf
+  queries). Its storage lasts for one threadgroup.
+- `metal_linear_packed=0` disables four-value loads for single-output
+  dense linear prediction. `metal_linear_fused=0` selects separate
+  training steps.
+- `metal_shap_fast=0` selects the general contribution path. Measure
+  exact contributions, approximate contributions and interactions
+  separately because they perform different work.
+- `metal_shap_csr_unpack=0` disables unpacking eligible sparse queries
+  for exact explanations. The GPU can unpack the input once before
+  visiting the trees for up to 1,024 columns and 64 MiB of scratch.
+
+For exact TreeSHAP, separate the first call from subsequent calls.
+The first call prepares a preorder representation of the trees and
+quadrature tables. The traversal follows parent links on ascent and
+tracks whether all earlier splits on a repeated feature passed. The
+number of distinct features on a path determines the quadrature order.
+Two forests with the same depth and number of trees can therefore have
+different explanation costs.
+
+Dropout changes the weights of previously trained trees. Eligible
+training runs retain unweighted leaf values for one matrix and reapply
+the current weights in tree order. This cache uses at most 256 MiB or
+1/64 of the device's recommended working set, whichever is smaller.
+Trees beyond that limit are traversed directly. Changing the training
+matrix, replacing the model or resetting the booster clears this cache.
 
 ## GPU memory bandwidth
 

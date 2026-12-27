@@ -32,14 +32,12 @@ kernel void vector_dense_root_weights(device const uint* histogram [[buffer(0)]]
                                       device const float2* bounds [[buffer(3)]],
                                       device VectorWeight* weights [[buffer(4)]],
                                       constant VectorSplitParams& p [[buffer(5)]],
-                                      uint target [[thread_position_in_grid]]) {
-  if (target >= p.targets) return;
-  auto offset = vector_histogram_offset(0, target, 0, p);
-  ulong2 sum = 0;
-  for (uint bin = 0; bin < counts[0]; ++bin) {
-    auto value = scalar_histogram_sum(load_hist_int(histogram, offset + bin * 4), scales[target]);
-    sum = ulong2(cox_add_bits(sum.x, value.x), cox_add_bits(sum.y, value.y));
-  }
+                                      uint target [[threadgroup_position_in_grid]],
+                                      uint lane [[thread_index_in_simdgroup]]) {
+  ScalarRootRange root{vector_histogram_offset(0, target, 0, p), counts[0], 0};
+  auto proof = scalar_root_reduce(scalar_root_certificate(histogram, root, 0, lane, 32), lane);
+  auto sum = scalar_root_ordered(histogram, root, scales[target], 0, proof, lane).sum;
+  if (lane) return;
   weights[target].parent = scalar_weight(sum, p.split, bounds[target]);
   weights[target].hessian = cox_float_result(sum.y);
 }
@@ -107,7 +105,7 @@ kernel void vector_category_sort(device const uint* histogram [[buffer(0)]],
                                   constant VectorSplitParams& p [[buffer(6)]],
                                   uint2 block [[threadgroup_position_in_grid]],
                                   uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup VectorCategory values[256];
+  threadgroup uint4 values[256];
   uint bin = block.x * 256 + tid, node = block.y / p.split.cols, feature = block.y % p.split.cols;
   auto score = sr(INFINITY);
   if (categorical[feature] && bin < counts[feature]) {
@@ -121,17 +119,15 @@ kernel void vector_category_sort(device const uint* histogram [[buffer(0)]],
       score = score + sr(p.targets == 1 ? cw : pw * cw);
     }
   }
-  values[tid] = VectorCategory{score.significand.x, score.significand.y, score.exponent, bin};
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  VectorCategory value{score.significand.x, score.significand.y, score.exponent, bin};
   for (uint width = 2; width <= 256; width <<= 1) for (uint delta = width >> 1; delta; delta >>= 1) {
-    auto a = values[tid], b = values[tid ^ delta];
+    auto bits = bitonic_peer(uint4(as_type<uint>(value.high), as_type<uint>(value.low),
+                                   as_type<uint>(value.exponent), value.bin), values, tid, delta);
+    VectorCategory peer{as_type<float>(bits.x), as_type<float>(bits.y), as_type<int>(bits.z), bits.w};
     bool ascending = ((tid & width) == 0) == ((tid & delta) == 0);
-    auto next = (ascending ? vector_category_less(b, a) : vector_category_less(a, b)) ? b : a;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    values[tid] = next;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ascending ? vector_category_less(peer, value) : vector_category_less(value, peer)) value = peer;
   }
-  output[ulong(block.y) * p.split.sort_stride + bin] = values[tid];
+  output[ulong(block.y) * p.split.sort_stride + bin] = value;
 }
 kernel void vector_category_merge(device const VectorCategory* source [[buffer(0)]],
                                    device VectorCategory* destination [[buffer(1)]],
@@ -206,7 +202,19 @@ inline void vector_children(long2 parent, long2 scanned, bool categorical, bool 
   left = scanned_right ? parent - scanned : scanned;
   right = scanned_right ? scanned : parent - scanned;
 }
-kernel void evaluate_vector_splits(device const uint* histogram [[buffer(0)]],
+// A nonzero histogram statistic is a scaled int64, with magnitude
+// between 2^-128 and 2^213. For an unclipped, unpenalized gradient
+// and finite nonnegative lambda the square, positive denominator and
+// quotient stay normal in binary64. Retain every two-float rounding
+// point and target addition order without survival range checks.
+inline SurvivalReal vector_l2_gain(SurvivalSum value, SurvivalReal lambda) {
+  if (!(value.weight.significand.x > 0)) return sr(0);
+  return extended_divide(extended_multiply(value.value, value.value),
+                         extended_add(value.weight, lambda));
+}
+
+template <bool L2>
+kernel void score_vector_splits(device const uint* histogram [[buffer(0)]],
                                     device const float2* scales [[buffer(1)]],
                                     device const uint* counts [[buffer(2)]],
                                     device const uchar* categorical [[buffer(3)]],
@@ -218,7 +226,10 @@ kernel void evaluate_vector_splits(device const uint* histogram [[buffer(0)]],
                                     device VectorSplitChoice* output [[buffer(9)]],
                                     constant VectorSplitParams& p [[buffer(10)]],
                                     uint3 block [[threadgroup_position_in_grid]],
-                                    uint lane [[thread_index_in_simdgroup]]) {
+                                    uint tid [[thread_index_in_threadgroup]],
+                                    uint3 dimensions [[threads_per_threadgroup]]) {
+  uint threads = dimensions.x;
+  uint lane = tid & 31u;
   uint feature = block.x, node = block.y, count = counts[feature];
   bool cat = categorical[feature], onehot = cat && count < p.split.max_cat_to_onehot;
   uint limit = cat && !onehot ? min(count, p.split.max_cat_threshold) - uint(count != 0) : count;
@@ -227,27 +238,35 @@ kernel void evaluate_vector_splits(device const uint* histogram [[buffer(0)]],
   auto destination = (ulong(node) * p.split.cols + feature) * max(p.bin_tiles, 1u) + block.z;
   VectorSplitChoice best{-INFINITY, 0, 0, 0};
   if (begin >= end || !allowed[ulong(node) * p.split.cols + feature]) {
-    if (!lane) output[destination] = best;
+    if (!tid) output[destination] = best;
     return;
   }
   bool missing = false;
+  auto lambda = sr(p.split.reg_lambda);
   auto parent_gain = sr(0);
   for (uint target = 0; target < p.targets; ++target) {
     auto index = ulong(node) * p.targets + target;
     auto parent = histogram_sum(totals[index], scales[target]);
-    float weight = vector_weight(parent, p.split, bounds[index]);
-    parent_gain = parent_gain + (p.has_monotone ? vector_gain_given_weight(parent, weight, p.split)
-                                                 : vector_optimal_gain(parent, p.split));
+    if (L2) {
+      parent_gain = extended_add(parent_gain, vector_l2_gain(parent, lambda));
+    } else if (p.has_monotone) {
+      float weight = vector_weight(parent, p.split, bounds[index]);
+      parent_gain = parent_gain + vector_gain_given_weight(parent, weight, p.split);
+    } else {
+      parent_gain = parent_gain + vector_optimal_gain(parent, p.split);
+    }
     if (!cat) {
       auto present = count ? scans[vector_scan_offset(node, feature, 0, count - 1, p) + target] : long2(0);
       auto absent = totals[index] - present;
       missing = missing || absent.x != 0 || absent.y != 0;
     }
   }
+  auto targets = ranking_integer(long(p.targets));
+  float epsilon = fabs(extended_result(parent_gain)) * p.targets * 0x1p-52f;
   uint order = 0xffffffffu;
   for (uint reverse = 0; reverse < 2; ++reverse) {
     if (reverse && !cat && !missing) continue;
-    for (uint step = begin + lane; step < end; step += 32) {
+    for (uint step = begin + tid; step < end; step += threads) {
       auto gain = sr(0), left_h = sr(0), right_h = sr(0);
       auto scan = vector_scan_offset(node, feature, reverse, step, p);
       for (uint target = 0; target < p.targets; ++target) {
@@ -255,6 +274,13 @@ kernel void evaluate_vector_splits(device const uint* histogram [[buffer(0)]],
         long2 li, ri;
         vector_children(totals[index], scans[scan + target], cat, onehot, reverse, li, ri);
         auto left = histogram_sum(li, scales[target]), right = histogram_sum(ri, scales[target]);
+        if (L2) {
+          left_h = extended_add(left_h, left.weight);
+          right_h = extended_add(right_h, right.weight);
+          gain = extended_add(gain, vector_l2_gain(left, lambda));
+          gain = extended_add(gain, vector_l2_gain(right, lambda));
+          continue;
+        }
         left_h = left_h + left.weight; right_h = right_h + right.weight;
         if (p.has_monotone) {
           auto weight = vector_split_weights(left, right, bounds[index], monotone[feature], p.split);
@@ -265,12 +291,11 @@ kernel void evaluate_vector_splits(device const uint* histogram [[buffer(0)]],
           gain = gain + vector_optimal_gain(right, p.split);
         }
       }
-      auto targets = ranking_integer(long(p.targets));
       if (!survival_less(sr(0), left_h) || !survival_less(sr(0), right_h) ||
           survival_less(left_h / targets, sr(p.split.min_child_weight)) ||
           survival_less(right_h / targets, sr(p.split.min_child_weight))) continue;
       float score = extended_result(gain - parent_gain);
-      if (score <= fabs(extended_result(parent_gain)) * p.targets * 0x1p-52f) continue;
+      if (score <= epsilon) continue;
       uint position = onehot ? step * 2 + reverse : reverse * count + step;
       if (isfinite(score) && (score > best.gain || (score == best.gain && position < order))) {
         best = VectorSplitChoice{score, step, reverse, 1}; order = position;
@@ -280,8 +305,30 @@ kernel void evaluate_vector_splits(device const uint* histogram [[buffer(0)]],
   float maximum = simd_max(best.gain);
   uint first = simd_min(best.gain == maximum ? order : 0xffffffffu);
   uint winner = simd_min(best.gain == maximum && order == first ? lane : 0xffffffffu);
+  // Retain the exact serial tie order when scoring wide tiles with
+  // several independent SIMD groups. One record per group is sufficient.
+  threadgroup VectorSplitChoice group_best[4];
+  if (threads > 32) {
+    if (lane == winner) group_best[tid / 32] = best;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid >= 32) return;
+    best = lane < threads / 32 ? group_best[lane] : VectorSplitChoice{-INFINITY, 0, 0, 0};
+    order = onehot ? best.bin * 2 + best.reverse : best.reverse * count + best.bin;
+    maximum = simd_max(best.gain);
+    first = simd_min(best.gain == maximum ? order : 0xffffffffu);
+    winner = simd_min(best.gain == maximum && order == first ? lane : 0xffffffffu);
+  }
   if (lane == winner) output[destination] = best;
 }
+
+template [[host_name("evaluate_vector_splits")]] kernel void score_vector_splits<false>(
+    device const uint*, device const float2*, device const uint*, device const uchar*,
+    device const int*, device const float2*, device const uchar*, device const long2*,
+    device const long2*, device VectorSplitChoice*, constant VectorSplitParams&, uint3, uint, uint3);
+template [[host_name("evaluate_vector_splits_l2")]] kernel void score_vector_splits<true>(
+    device const uint*, device const float2*, device const uint*, device const uchar*,
+    device const int*, device const float2*, device const uchar*, device const long2*,
+    device const long2*, device VectorSplitChoice*, constant VectorSplitParams&, uint3, uint, uint3);
 
 // Tiles score the existing integer scans independently. Reduce using the same
 // forward/reverse candidate order as the untiled feature evaluator.

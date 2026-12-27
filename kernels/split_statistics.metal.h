@@ -1,6 +1,5 @@
-// Scalar ApplyTreeSplit recomputes its stored parent weight from the two
-// selected child statistics. Convert each child to binary64 before adding.
-// The original parent weight still governs unsplit leaves and split scoring.
+// Applied cover is computed by adding the two child Hessians in binary64.
+// The original parent weight governs split scoring and the stored model.
 inline ulong split_stat_integer_bits(long value) {
   if (!value) return 0;
   ulong bits = as_type<ulong>(value);
@@ -14,9 +13,9 @@ inline ulong split_stat_value_bits(long value, float scale) {
   int exponent = power ? int(power) - 127 : 31 - int(clz(bits & 0x7fffffu)) - 149;
   return cox_scale_bits(split_stat_integer_bits(value), -exponent);
 }
-inline ulong2 split_parent_sums(long2 left, long2 right, float2 scale) {
-  return ulong2(cox_add_bits(split_stat_value_bits(left.x, scale.x), split_stat_value_bits(right.x, scale.x)),
-                cox_add_bits(split_stat_value_bits(left.y, scale.y), split_stat_value_bits(right.y, scale.y)));
+inline float split_parent_cover(Split split, float scale) {
+  return cox_float_result(cox_add_bits(split_stat_value_bits(split.left_sum.h, scale),
+                                       split_stat_value_bits(split.right_sum.h, scale)));
 }
 inline float split_parent_weight(ulong2 sums, float reg_alpha, float reg_lambda,
                                   float max_delta_step, float2 bounds) {

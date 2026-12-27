@@ -100,6 +100,31 @@ def test_gpu_tree_colsample_bylevel_bynode_exact_mt19937_parity(cols, bylevel, b
     assert all(s["tuning"]["gpu_tree"] == 1 for s in profiles[1])
 
 
+@pytest.mark.parametrize("cols,bytree", [(32, 1.0), (33, 1.0), (127, 0.67), (2048, 0.96)])
+def test_column_draws_after_empty_frontiers(cols, bytree):
+    # Start with a stump, then grow irregular trees with the very next
+    # seeds. Speculative shuffles for unevaluated nodes must consume none.
+    rng = np.random.default_rng(817)
+    X = rng.normal(size=(257, cols)).astype(np.float32)
+    y = (X[:, -1] + X[:, 0] * X[:, cols // 2]).astype(np.float32)
+    params = dict(max_depth=5, max_bin=16, seed=197, base_score=0,
+                  colsample_bytree=bytree, colsample_bylevel=0.81,
+                  colsample_bynode=0.87, min_child_weight=9)
+    results = []
+    for enabled in (0, 1):
+        dtrain = xgb.DMatrix(X, label=np.zeros_like(y))
+        model = xgb.Booster({**params, "metal_gpu_tree": enabled}, [dtrain])
+        model.update(dtrain, 0)
+        assert profile(model)["tuning"]["gpu_tree"] == enabled
+        stump = snapshot(model, [dtrain])
+        dtrain.set_label(y)
+        for iteration in (1, 2):
+            model.update(dtrain, iteration)
+        results.append((stump, snapshot(model, [dtrain])))
+    for expected, actual in zip(*results):
+        assert_identical(expected, actual)
+
+
 @pytest.mark.parametrize("num_class,parallel,fusion", [
     (4, 1, 1),
     (4, 1, 0),

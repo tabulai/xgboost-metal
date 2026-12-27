@@ -67,6 +67,27 @@ def compare(X, y, *, params=None, expected_active=1, allow_root_only=False, **kw
 
 
 @pytest.mark.parametrize("missing", [False, True])
+@pytest.mark.parametrize("bins", [32, 201, 256])
+def test_reused_multi_tile_histograms_clear_every_feature(bins, missing):
+    # The final columns carry all the signal. A shorter dispatch based on
+    # total bin count leaves those columns dirty when a histogram is reused.
+    rng = np.random.default_rng(945)
+    X = rng.standard_normal((8193, 13), dtype=np.float32)
+    y = X[:, -1] - X[:, -2] * 2 + X[:, -3] * X[:, -4]
+    if missing:
+        X[::13, -3:] = np.nan
+    params = dict(max_depth=5, metal_gpu_tree=0, metal_features_per_group=4,
+                  metal_histogram_rows=512, metal_fallback_parallel_splits=1)
+    results = []
+    for width in [0, 16]:
+        result, stats = fit(X, y, 1, bins=bins, rounds=5,
+                            params=dict(**params, metal_histogram_packed_bins=width))
+        assert all(item["tuning"]["fallback_parallel_splits"] for item in stats)
+        results.append(result)
+    assert_identical(*results)
+
+
+@pytest.mark.parametrize("missing", [False, True])
 def test_default_matches_explicit_descendant_controls(missing):
     X, y = inputs(rows=513, density=0.6)
     if not missing:

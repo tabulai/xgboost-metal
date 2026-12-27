@@ -2,12 +2,10 @@
 #include "metalgb/engine.hpp"
 #include <algorithm>
 #include <atomic>
-#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
 #include <numeric>
 #include <sstream>
 #include <unistd.h>
@@ -69,49 +67,77 @@ int sparse_mode_from_config(Json const& config) {
   if (char const* env = std::getenv("XGBOOST_METAL_SPARSE_MODE"); env && *env) return std::atoi(env);
   return -1;
 }
+// The DOM reader grows each node array geometrically even when UBJSON
+// supplied its length. Preserve nlohmann's decoding and error handling,
+// and reserve array storage while building the model document.
+struct ModelSax {
+  // The parser calls key() immediately before each object value.
+  // Array elements append directly to the active array. A parent's
+  // storage cannot move until its child container has finished.
+  explicit ModelSax(std::size_t bytes) : reserve_left(bytes / 4) {}
+
+  std::size_t reserve_left;
+  Json root;
+  std::vector<Json*> parents;
+  Json* next = &root;
+  Json::array_t* array = nullptr;
+
+  template <class T>
+  Json& put(T&& value) {
+    if (array) return array->emplace_back(std::forward<T>(value));
+    return *next = std::forward<T>(value);
+  }
+
+  bool null() { put(nullptr); return true; }
+  bool boolean(bool v) { put(v); return true; }
+  bool number_integer(Json::number_integer_t v) { put(v); return true; }
+  bool number_unsigned(Json::number_unsigned_t v) { put(v); return true; }
+  bool number_float(Json::number_float_t v, Json::string_t const&) { put(v); return true; }
+  bool string(Json::string_t& v) { put(std::move(v)); return true; }
+  bool binary(Json::binary_t& v) { put(std::move(v)); return true; }
+
+  bool start_object(std::size_t n) {
+    parents.push_back(&put(Json::value_t::object));
+    array = nullptr;
+    return n == SIZE_MAX || n <= parents.back()->max_size();
+  }
+  bool key(Json::string_t& s) {
+    next = &(*parents.back())[std::move(s)];
+    return true;
+  }
+  bool start_array(std::size_t n) {
+    parents.push_back(&put(Json::value_t::array));
+    array = parents.back()->get_ptr<Json::array_t*>();
+    // Limit both one reservation and the aggregate allocation for
+    // untrusted length markers. Longer arrays still grow normally.
+    if (n <= 65536 && n <= reserve_left) {
+      reserve_left -= n;
+      array->reserve(n);
+    }
+    return n == SIZE_MAX || n <= array->max_size();
+  }
+  bool end_array() {
+    parents.pop_back();
+    array = parents.empty() ? nullptr : parents.back()->get_ptr<Json::array_t*>();
+    return true;
+  }
+  bool end_object() { return end_array(); }
+
+  template <class Error>
+  bool parse_error(std::size_t, std::string const&, Error const& error) { throw error; }
+};
+
 Json decode(void const* data, std::size_t size) {
   require(data && size >= 2, "Invalid empty model buffer.");
   auto p = static_cast<std::uint8_t const*>(data);
   if (p[0] == '{' && (p[1] == '"' || p[1] == '\n' || p[1] == ' ')) return parse_json(std::string_view(reinterpret_cast<char const*>(p), size), true);
-  return Json::from_ubjson(p, p + size);
+  ModelSax builder(size);
+  require(Json::sax_parse(p, p + size, &builder, Json::input_format_t::ubjson), "Invalid UBJSON model.");
+  return std::move(builder.root);
 }
-void ubj_integer(std::vector<std::uint8_t>& out, std::uint64_t value, unsigned bytes = 8) {
-  for (unsigned i = bytes; i-- > 0;) out.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
-}
-void ubj_string(std::vector<std::uint8_t>& out, std::string const& value) {
-  out.push_back('L'); ubj_integer(out, value.size());
-  out.insert(out.end(), value.begin(), value.end());
-}
-void ubj_write(Json const& value, std::vector<std::uint8_t>& out) {
-  // XGBoost's UBJSON reader requires int64 lengths even for short strings.
-  // Model floats must use the float32 marker, not the float64 JSON default.
-  if (value.is_object()) {
-    out.push_back('{');
-    for (auto const& [key, child] : value.items()) { ubj_string(out, key); ubj_write(child, out); }
-    out.push_back('}');
-  } else if (value.is_array()) {
-    out.push_back('['); out.push_back('#'); out.push_back('L'); ubj_integer(out, value.size());
-    for (auto const& child : value) ubj_write(child, out);
-  } else if (value.is_string()) {
-    out.push_back('S'); ubj_string(out, value.get<std::string>());
-  } else if (value.is_boolean()) out.push_back(value.get<bool>() ? 'T' : 'F');
-  else if (value.is_null()) out.push_back('Z');
-  else if (value.is_number_float()) {
-    out.push_back('d'); ubj_integer(out, std::bit_cast<std::uint32_t>(value.get<float>()), 4);
-  } else {
-    out.push_back('L'); ubj_integer(out, value.get<std::int64_t>());
-  }
-}
-void encode(Json const& model, std::string const& format) {
-  require(format == "json" || format == "ubj", "Model format must be json or ubj.");
-  if (format == "json") {
-    auto text = dump_json(model);
-    result.bytes.assign(text.begin(), text.end());
-  }
-  else { result.bytes.clear(); ubj_write(model, result.bytes); }
-}
-void predict_output(Learner& b, Matrix& m, Json const& config, bst_ulong const** shape, bst_ulong* ndim, float const** values) {
-  auto output = b.predict(m, config); result.prediction = output.values;
+void predict_output(Learner& b, Matrix& m, Json const& config, bst_ulong const** shape, bst_ulong* ndim,
+                    float const** values, DenseIngest* pending = nullptr) {
+  auto output = b.predict(m, config, pending); result.prediction = output.values;
   result.shape.assign(output.shape.begin(), output.shape.end());
   *shape = result.shape.data(); *ndim = result.shape.size(); *values = result.prediction.as<float>();
 }
@@ -120,6 +146,25 @@ void copy_proxy_metadata(Matrix& m, DMatrixHandle proxy) {
     auto const& p = *matrix(proxy); m.info = p.info; m.label_cols = p.label_cols; m.group_ptr = p.group_ptr; m.refresh_metadata();
     m.label_shape = p.label_shape; m.margin_shape = p.margin_shape;
   }
+}
+template <typename Make>
+void predict_from_array(Learner& b, Json const& config, DMatrixHandle proxy, bst_ulong const** shape,
+                        bst_ulong* ndim, float const** values, Make make) {
+  // Ordinary in-place values and margins read the input only on the GPU.
+  // Training, contribution and leaf requests retain eager input validation.
+  std::optional<DenseIngest> ingest;
+  bool fuse = config.value("type", 0u) < 2 && !config.value("training", false) &&
+              b.boolean("metal_predict_ingest", true);
+  auto pending = fuse ? &ingest.emplace() : nullptr;
+  auto m = make(missing_value(config), pending);
+  // A change of category dictionaries may require a separate recoding
+  // pass. Complete and validate the source before that pass can read it.
+  if (pending && !m->categories.empty() && !b.categories.empty() && m->categories != b.categories) {
+    pending->wait();
+    pending = nullptr;
+  }
+  copy_proxy_metadata(*m, proxy);
+  predict_output(b, *m, config, shape, ndim, values, pending);
 }
 void prepare_parameters(Learner& b, std::string_view next_booster, std::string_view next_objective) {
   b.prepare_objective(next_objective);
@@ -153,6 +198,7 @@ std::shared_ptr<Matrix> from_iterator(DataIterHandle iter, DMatrixHandle proxy, 
   }
   reset(iter);
   require(combined->cols > 0, "The iterator produced no feature data.");
+  combined->finish_batches();
   return combined;
 }
 void category_output(Json const& categories, CategoriesHandle* out, char const** exported = nullptr) {
@@ -328,12 +374,12 @@ int XGDMatrixGetDataAsCSR(DMatrixHandle h, char const*, bst_ulong* indptr, unsig
       auto const* ci = m.sparse_->csr_col_idx.as<u32>();
       if (!m.is_quantile) {
         auto const* cv = m.sparse_->csr_val.as<float>();
-        for (u32 r = 0; r <= m.rows; ++r) indptr[r] = rp[r];
+        for (std::size_t r = 0; r <= m.rows; ++r) indptr[r] = rp[r];
         std::copy_n(ci, m.sparse_->nnz, indices);
         std::copy_n(cv, m.sparse_->nnz, values);
         return;
       }
-      Buffer rep_val(checked_product(m.sparse_->nnz, sizeof(float)));
+      auto rep_val = Buffer::for_overwrite(checked_product(m.sparse_->nnz, sizeof(float)));
       m.decode_quantiles(rep_val, true);
       auto const* rv = rep_val.as<float>();
       bst_ulong count = 0;
@@ -346,12 +392,32 @@ int XGDMatrixGetDataAsCSR(DMatrixHandle h, char const*, bst_ulong* indptr, unsig
       }
       return;
     }
-    auto data = m.export_data(); bst_ulong count = 0; indptr[0] = 0;
+    auto data = m.export_data();
     auto input = data.as<float>();
+    bst_ulong count = 0;
+    indptr[0] = 0;
     for (u32 r = 0; r < m.rows; ++r) {
-      for (u32 c = 0; c < m.cols; ++c) {
-        float x = input[static_cast<std::size_t>(r) * m.cols + c];
-        if (!std::isnan(x)) { indices[count] = c; values[count++] = x; }
+      auto row = input + static_cast<std::size_t>(r) * m.cols;
+      // Checking a complete row lets the compiler vectorize both
+      // outputs. On very narrow rows just compact directly.
+      unsigned missing = m.cols < 16;
+      if (!missing)
+        for (u32 c = 0; c < m.cols; ++c) missing |= std::isnan(row[c]);
+      if (!missing) {
+        for (u32 c = 0; c < m.cols; ++c) {
+          indices[count] = c;
+          values[count++] = row[c];
+        }
+      } else {
+        // Skip the trailing NaNs first. Every store below then has a
+        // remaining valid output slot, even in the last nonempty row.
+        auto end = m.cols;
+        while (end && std::isnan(row[end - 1])) --end;
+        for (u32 c = 0; c < end; ++c) {
+          indices[count] = c;
+          values[count] = row[c];
+          count += !std::isnan(row[c]);
+        }
       }
       indptr[r + 1] = count;
     }
@@ -453,6 +519,15 @@ int XGBoosterCreate(DMatrixHandle const dmats[], bst_ulong len, BoosterHandle* o
   });
 }
 int XGBoosterFree(BoosterHandle h) { return api([&] { delete static_cast<Learner*>(h); }); }
+int XGBoosterMetalCopy(BoosterHandle source, BoosterHandle destination) {
+  return api([&] {
+    require(source != destination, "Cannot copy a booster onto itself.");
+    auto& from = learner(source);
+    auto& to = learner(destination);
+    std::scoped_lock lock(from.mutex, to.mutex);
+    to.copy_from(from);
+  });
+}
 int XGBoosterReset(BoosterHandle h) {
   return booster_api(h, [](Learner& b) {
     b.configure();
@@ -510,10 +585,20 @@ int XGBoosterPredictFromDMatrix(BoosterHandle h, DMatrixHandle d, char const* co
   return booster_api(h, [&](Learner& b) { predict_output(b, *matrix(d), parse_json(config), shape, ndim, values); });
 }
 int XGBoosterPredictFromDense(BoosterHandle h, char const* input, char const* config, DMatrixHandle proxy, bst_ulong const** shape, bst_ulong* ndim, float const** values) {
-  return booster_api(h, [&](Learner& b) { require(!b.is_linear(), "Inplace predict is not supported by the current booster."); auto c = parse_json(config); auto m = Matrix::dense(parse_json(input), missing_value(c)); copy_proxy_metadata(*m, proxy); predict_output(b, *m, c, shape, ndim, values); });
+  return booster_api(h, [&](Learner& b) {
+    require(!b.is_linear(), "Inplace predict is not supported by the current booster.");
+    predict_from_array(b, parse_json(config), proxy, shape, ndim, values, [&](float missing, DenseIngest* pending) {
+      return Matrix::dense(parse_json(input), missing, pending);
+    });
+  });
 }
 int XGBoosterPredictFromColumnar(BoosterHandle h, char const* input, char const* config, DMatrixHandle proxy, bst_ulong const** shape, bst_ulong* ndim, float const** values) {
-  return booster_api(h, [&](Learner& b) { require(!b.is_linear(), "Inplace predict is not supported by the current booster."); auto c = parse_json(config); auto m = Matrix::columnar(parse_json(input), missing_value(c)); copy_proxy_metadata(*m, proxy); predict_output(b, *m, c, shape, ndim, values); });
+  return booster_api(h, [&](Learner& b) {
+    require(!b.is_linear(), "Inplace predict is not supported by the current booster.");
+    predict_from_array(b, parse_json(config), proxy, shape, ndim, values, [&](float missing, DenseIngest* pending) {
+      return Matrix::columnar(parse_json(input), missing, pending);
+    });
+  });
 }
 int XGBoosterPredictFromCSR(BoosterHandle h, char const* ip, char const* ix, char const* input, bst_ulong columns, char const* config, DMatrixHandle proxy, bst_ulong const** shape, bst_ulong* ndim, float const** values) {
   return booster_api(h, [&](Learner& b) { require(!b.is_linear(), "Inplace predict is not supported by the current booster."); auto c = parse_json(config); auto m = Matrix::sparse(parse_json(ip), parse_json(ix), parse_json(input), columns, false, missing_value(c)); copy_proxy_metadata(*m, proxy); predict_output(b, *m, c, shape, ndim, values); });
@@ -521,12 +606,12 @@ int XGBoosterPredictFromCSR(BoosterHandle h, char const* ip, char const* ix, cha
 int XGBoosterPredictFromCudaArray(BoosterHandle, char const*, char const*, DMatrixHandle, bst_ulong const**, bst_ulong*, float const**) { return cuda_error(); }
 int XGBoosterPredictFromCudaColumnar(BoosterHandle, char const*, char const*, DMatrixHandle, bst_ulong const**, bst_ulong*, float const**) { return cuda_error(); }
 int XGBoosterSaveModelToBuffer(BoosterHandle h, char const* config, bst_ulong* len, char const** out) {
-  return booster_api(h, [&](Learner& b) { encode(b.model(), parse_json(config).value("format", "ubj")); *len = result.bytes.size(); *out = reinterpret_cast<char const*>(result.bytes.data()); });
+  return booster_api(h, [&](Learner& b) { b.save_model(result.bytes, parse_json(config).value("format", "ubj")); *len = result.bytes.size(); *out = reinterpret_cast<char const*>(result.bytes.data()); });
 }
 int XGBoosterLoadModelFromBuffer(BoosterHandle h, void const* input, bst_ulong len) { return booster_api(h, [&](Learner& b) { b.load_model(decode(input, len)); }); }
 int XGBoosterSaveModel(BoosterHandle h, char const* filename) {
   return booster_api(h, [&](Learner& b) {
-    std::filesystem::path path(filename); encode(b.model(), path.extension() == ".json" ? "json" : "ubj");
+    std::filesystem::path path(filename); b.save_model(result.bytes, path.extension() == ".json" ? "json" : "ubj");
     std::ofstream file(path, std::ios::binary); require(file.good(), "Cannot write model: " + path.string());
     file.write(reinterpret_cast<char const*>(result.bytes.data()), result.bytes.size()); require(file.good(), "Failed to write model.");
   });
@@ -534,14 +619,22 @@ int XGBoosterSaveModel(BoosterHandle h, char const* filename) {
 int XGBoosterLoadModel(BoosterHandle h, char const* filename) {
   return booster_api(h, [&](Learner& b) {
     std::ifstream file(filename, std::ios::binary); require(file.good(), "Cannot read model file.");
-    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    std::vector<std::uint8_t> bytes;
+    std::array<char, 16384> chunk;
+    while (file.read(chunk.data(), chunk.size()) || file.gcount())
+      bytes.insert(bytes.end(), chunk.data(), chunk.data() + file.gcount());
+    require(file.eof() && !file.bad(), "Failed to read model file.");
     b.load_model(decode(bytes.data(), bytes.size()));
   });
 }
 int XGBoosterSaveJsonConfig(BoosterHandle h, bst_ulong* len, char const** out) { return booster_api(h, [&](Learner& b) { result.text = b.config().dump(); *len = result.text.size(); *out = result.text.c_str(); }); }
 int XGBoosterLoadJsonConfig(BoosterHandle h, char const* json) { return booster_api(h, [&](Learner& b) { b.load_config(parse_json(json)); }); }
 int XGBoosterSerializeToBuffer(BoosterHandle h, bst_ulong* len, char const** out) {
-  return booster_api(h, [&](Learner& b) { encode({{"Model", b.model()}, {"Config", b.config()}}, "ubj"); *len = result.bytes.size(); *out = reinterpret_cast<char const*>(result.bytes.data()); });
+  return booster_api(h, [&](Learner& b) {
+    b.save_model(result.bytes, "ubj", true);
+    *len = result.bytes.size();
+    *out = reinterpret_cast<char const*>(result.bytes.data());
+  });
 }
 int XGBoosterUnserializeFromBuffer(BoosterHandle h, void const* input, bst_ulong len) {
   return booster_api(h, [&](Learner& b) { auto state = decode(input, len); b.load_model(state.at("Model")); b.load_config(state.at("Config")); });
@@ -552,6 +645,13 @@ int XGBoosterGetAttr(BoosterHandle h, char const* key, char const** out, int* su
 int XGBoosterSetAttr(BoosterHandle h, char const* key, char const* value) { return booster_api(h, [&](Learner& b) { if (value) b.attributes[key] = value; else b.attributes.erase(key); }); }
 int XGBoosterGetAttrNames(BoosterHandle h, bst_ulong* len, char const*** out) { return booster_api(h, [&](Learner& b) { std::vector<std::string> names; for (auto const& [key, value] : b.attributes) names.push_back(key); string_output(std::move(names), len, out); }); }
 int XGBoosterSetStrFeatureInfo(BoosterHandle h, char const* field, char const** values, bst_ulong len) { return booster_api(h, [&](Learner& b) { set_feature_info(feature_info(b, field), values, len, b.num_feature, std::string_view(field) == "feature_type"); }); }
+int XGBoosterMetalFeatureNamesMatch(BoosterHandle h, DMatrixHandle d, int* match) {
+  return booster_api(h, [&](Learner& b) {
+    require(match, "Null feature comparison output.");
+    auto const& names = matrix(d)->feature_names;
+    *match = b.feature_names.empty() || b.feature_names == names;
+  });
+}
 int XGBoosterGetStrFeatureInfo(BoosterHandle h, char const* field, bst_ulong* len, char const*** out) { return booster_api(h, [&](Learner& b) { string_output(feature_info(b, field), len, out); }); }
 int XGBoosterGetCategories(BoosterHandle h, char const*, CategoriesHandle* out) { return booster_api(h, [&](Learner& b) { category_output(b.categories, out); }); }
 int XGBoosterGetCategoriesExportToArrow(BoosterHandle h, char const*, CategoriesHandle* out, char const** exported) {
@@ -589,12 +689,24 @@ int XGBoosterFeatureScore(BoosterHandle h, char const* config, bst_ulong* nfeatu
       return;
     }
     require(kind == "weight" || kind == "gain" || kind == "cover" || kind == "total_gain" || kind == "total_cover", "Unknown importance type.");
-    std::vector<double> total(b.num_feature, 0); std::vector<u32> count(b.num_feature, 0);
-    for (auto const& tree : b.trees) for (auto const& node : tree.nodes) if (node.left >= 0) { ++count[node.feature]; total[node.feature] += kind == "weight" ? 1 : (kind == "gain" || kind == "total_gain" ? node.gain : node.cover); }
-    auto features = c.contains("feature_names") && !c["feature_names"].is_null() ? c["feature_names"].get<std::vector<std::string>>() : b.feature_names;
+    bool frequency = kind == "weight";
+    bool gain = kind == "gain" || kind == "total_gain";
+    bool average = kind == "gain" || kind == "cover";
+    bool supplied = c.contains("feature_names") && !c["feature_names"].is_null();
+    std::vector<std::string> custom;
+    if (supplied) c["feature_names"].get_to(custom);
+    auto const& features = supplied ? custom : b.feature_names;
     require(features.empty() || features.size() == b.num_feature, "Feature name length is invalid.");
-    std::vector<std::string> used; result.floats.clear();
-    for (u32 f = 0; f < b.num_feature; ++f) if (count[f]) { used.push_back(features.empty() ? "f" + std::to_string(f) : features[f]); result.floats.push_back(total[f] / ((kind == "gain" || kind == "cover") ? count[f] : 1)); }
+    auto stats = b.feature_scores();
+    std::vector<std::string> used;
+    result.floats.clear();
+    for (u32 f = 0; f < b.num_feature; ++f) {
+      auto const& score = stats[f];
+      if (!score.count) continue;
+      used.push_back(features.empty() ? "f" + std::to_string(f) : features[f]);
+      auto total = gain ? score.gain : score.cover;
+      result.floats.push_back(frequency ? score.count : total / (average ? score.count : 1));
+    }
     string_output(std::move(used), nfeatures, names); result.shape = {*nfeatures}; *ndim = 1; *shape = result.shape.data(); *scores = result.floats.data();
   });
 }
@@ -993,9 +1105,9 @@ int XGBoosterPredictFromBufferDescriptor(BoosterHandle h, XGBufferDescriptor con
     require(!b.is_linear(), "Inplace predict is not supported by the current booster.");
     auto c = parse_json(config);
     auto spec = spec_from_descriptor(*desc, true);
-    auto m = Matrix::from_ingest_2d(spec, missing_value(c));
-    copy_proxy_metadata(*m, proxy);
-    predict_output(b, *m, c, shape, ndim, values);
+    predict_from_array(b, c, proxy, shape, ndim, values, [&](float missing, DenseIngest* pending) {
+      return Matrix::from_ingest_2d(spec, missing, pending);
+    });
   });
 }
 

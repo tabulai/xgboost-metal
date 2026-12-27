@@ -37,12 +37,50 @@ struct ShapPath {
   u32 category_begin{0}, category_count{0}, category_mode{0};
 };
 struct ShapLeaf { u32 begin, count, group, round; float value, expectation; u32 tree, padding; };
+enum : u32 {
+  kShapFlagRightChild   = 1u << 6,
+  kShapFlagDefaultLeft  = 1u << 8,
+  kShapFlagCategorical  = 1u << 9,
+  kShapFlagCatMask      = 1u << 10,
+  kShapFlagSubnormalCmp = 1u << 11,
+  kShapFlagLeftLeaf     = 1u << 12,
+  kShapFlagRightLeaf    = 1u << 13,
+  kShapFlagRepeat       = 1u << 14,
+  kShapFlagQuad         = 1u << 15,
+  kShapFlagTwigMask     = kShapFlagLeftLeaf | kShapFlagRightLeaf
+};
+enum : u32 {
+  kShapTreeHasCat       = 1u << 0,
+  kShapTreeHasRepeat    = 1u << 1,
+  kShapTreeHasSubnormal = 1u << 2,
+  kShapTreeVectorLeaf   = 1u << 3
+};
+struct ShapTreeNode {
+  u32 feature;
+  float threshold;
+  // Bits 0..5 select the last test of this feature in the rolling path
+  // (or its sentinel). Bits 6..15 are flags, 16..31 hold the parent index.
+  u32 flags_parent;
+  u32 table_idx;
+  float a, b, c, d;
+};
+struct ShapTreeMeta {
+  u32 node_begin, node_count, group, round;
+  u32 tree_id, leaf_begin, outputs, flags_depth;
+};
+struct ShapCatNode { u32 lo, hi; };
+struct ShapTreeParams {
+  u32 rows, cols, groups, trees;
+  u32 begin, end, has_margin, has_tree_weights;
+  u32 stride, flags, active_cols, padding;
+};
 struct MatrixParams { u32 rows, cols, stride, bins, numeric_bins; };
-struct CategoryRecodeParams { u32 rows, cols, column_major; };
+struct CategoryRecodeParams { u32 rows, cols, normalize; float missing; };
 struct QuantileValueParams { u32 rows, cols, bins, representative, numeric_only; };
 struct PackBinsParams { u32 rows, cols, bins, chunk, mask; };
 struct NormalizeParams { u32 rows, cols; float missing; u32 block_stride; };
 struct SortParams { u32 rows, cols, stride, width; };
+struct DistinctCutParams { u32 rows, cols, bins, weighted; };
 struct SketchStats { u32 nonmissing, elements, runs, summary; };
 struct SketchInputParams { u32 rows, cols, stride, unit_weights; };
 struct SketchInputBlock {
@@ -50,6 +88,8 @@ struct SketchInputBlock {
   float first, last;
   u32 run_offset, continued;
 };
+struct CscSortTile { u32 begin, len, scratch, offset; };
+enum : u32 { kSketchMergeItems = 4, kDirectCutSlots = 512 };
 struct SketchBatch { u64 input, offset; u32 size, stride, limit, reserved; };
 struct SketchFeature {
   u64 level_offset, work_offset;
@@ -57,9 +97,10 @@ struct SketchFeature {
 };
 struct SketchParams { u32 tasks, width, features, reserved; };
 struct SketchCutParams { MatrixParams matrix; u32 tiles, capacity, padding; };
+enum : u32 { kGradientRoundedPlane = 2 };
 struct GradientParams {
   u32 rows, groups, label_cols, objective;
-  u32 has_weight, seed, iteration, reserved;
+  u32 has_weight, seed, iteration, flags;
   float scale_pos_weight, subsample, parameter, padding;
 };
 struct SamplingParams {
@@ -68,7 +109,7 @@ struct SamplingParams {
   float subsample, padding1, padding2, padding3;
 };
 enum : u32 { kObjectiveMassWords = 10, kObjectiveRowsPerTile = 4096 };
-enum : u32 { kGradientPartialWords = 2 * kObjectiveMassWords, kGradientRowsPerTile = 4096 };
+enum : u32 { kGradientPartialWords = 2 * kObjectiveMassWords, kGradientRowsPerTile = 512 };
 enum : u32 { kProductMassWords = 20, kVarianceMassWords = 28 };
 struct InitialMean { float value; u32 valid; };
 struct SurvivalParams {
@@ -94,6 +135,7 @@ struct RankingStats { float norm; i32 grad_shift, hess_shift, cost_shift; };
 enum : u32 { kRankingPartialBytes = 48, kRankingRealBytes = 16 };
 struct QuantileParams { u32 rows, label_cols, outputs, alphas, pass, padding; };
 struct QuantileState { u32 prefix, valid; u32 rank[kObjectiveMassWords]; };
+enum : u32 { kCsrRootChunk = 256 };
 struct HistTask { u32 begin, end, node, feature; };
 struct HistSubtract { u32 parent, built, other, padding; };
 struct HistParams { u32 rows, cols, bins, groups, group, tasks, padding0, padding1; };
@@ -105,8 +147,9 @@ struct HistogramPlanParams { u32 nodes, cols, features, rows_per_tile, subtract,
 // A tagged HistTask.node is the only task building that histogram slice.
 enum : u32 {
   kHistogramTileRecords = 1, kHistogramTileMajor = 2, kHistogramCertI32 = 4,
-  kHistogramRootDepth = 8,
-  kHistogramPackedShift = 16,
+  kHistogramRootDepth = 8, kHistogramDirectRoot = 16, kHistogramImplicitTotal = 32,
+  kHistogramGradientCodes = 64, kHistogramOrderedCodes = 128,
+  kHistogramPairSlots = 256, kHistogramPackedShift = 16,
   kHistogramPlanTiles = 1, kHistogramPlanSingleOwner = 2,
   kHistogramSingleOwnerTag = 0x80000000u,
   kHistogramFirstTileTag = 0x40000000u,
@@ -115,7 +158,9 @@ enum : u32 {
 struct GradCert {
   u32 max_g_lo, max_g_hi, or_g_lo, or_g_hi;
   u32 max_h_lo, max_h_hi, or_h_lo, or_h_hi;
-  u32 abs_mismatch, unit_mismatch, pad0, pad1;
+  // 0 if H == |G|, 1 if every mismatch satisfies |G| < H <= 511,
+  // and 3 for unrestricted pairs.
+  u32 abs_mismatch, unit_mismatch, has_rounded_plane, pad1;
   u32 root_g_lo, root_g_hi, root_h_lo, root_h_hi;
 };
 struct SplitParams {
@@ -126,15 +171,22 @@ struct SplitParams {
 };
 // Certified split screening: cut_offset selects this level's node-cutoff
 // cells, node_cut enables them, statistics enables candidate counters and
-// inherit takes nonroot parent statistics from the parent's selected split.
+// inherit bit 0 takes statistics from the parent's selected split, bit 1
+// transposes the dispatch, bit 2 derives CSR missing sums during screening.
+enum : u32 { kScreenCsrMissing = 4, kScreenPairSlots = 8 };
 struct ScreenParams { u32 cut_offset{0}, node_cut{0}, statistics{0}, inherit{0}; };
+struct ScreenInterval { float lo, hi; };
+struct FusedHistTask {
+  u32 begin, end, parent, built;
+  ScreenInterval gain[2];  // Parent gain for the built and derived split searches.
+};
 struct FusedHistEvalParams { HistParams hp; ScreenParams scr; u32 surv_cap, scored_cap, fused_max_rows, pad1; };
 struct ScreenSurvivor { u32 node, feature, bin; float hi; IntPair left; };
 struct ScreenExactPair { u32 node, feature; };
 struct Split {
-  // Applied scalar statistics are filled only after the winning feature is
-  // selected. parent_weight/total_h retain the original node statistics.
-  float gain, threshold, applied_parent_weight, left_h, applied_parent_hessian, right_h;
+  // Applied cover is filled only for the winning feature. Keep the word
+  // offsets used by tree_emit_nodes, including the reserved third word.
+  float gain, threshold, reserved, left_h, applied_parent_hessian, right_h;
   i32 feature;
   u32 default_left;
   float left_weight, right_weight, total_g, total_h;
@@ -150,8 +202,12 @@ struct VectorSplitChoice { float gain; u32 bin, reverse, valid; };
 struct VectorWeight { float parent, left, right, hessian; IntPair left_sum{}, right_sum{}; };
 struct VectorLeafParams { SplitParams split; u32 rows, targets; float eta; u32 padding; };
 struct PartitionParams { u32 rows, cols, nodes, padding; };
+enum : u32 { kPartitionIdentityRows = 2, kPartitionImplicitTiles = 4, kPartitionCsrIndex = 8 };
 struct PartitionTask { u32 begin, end, node, segment; };
 struct PartitionSegment { u32 begin, end, task_begin, task_end, left, right; };
+// In the fused partition planner the left cursor also counts reservations.
+// At most 4095 tiles of 256 rows fit in its two fields without a carry.
+enum : u32 { kPartitionTileStep = 1u << 20, kPartitionPlanRows = kPartitionTileStep - 256u };
 // GPU depthwise control records tree history without materializing model
 // floating-point values. The host replays the existing ApplyTreeSplit path
 // after the single tree completion wait.
@@ -175,12 +231,12 @@ enum : u32 { kTreeDriverCapacityError = 1, kTreeDriverNodeError = 2 };
 enum : u32 {
   kTreeDriverParallelSelect = 1, kTreeDriverParallelPlan = 2, kTreeDriverDenseRoot = 4,
   kTreeDriverSampledRows = 8, kTreeDriverMonotone = 16, kTreeDriverFillBuiltList = 32,
-  kTreeDriverFusedEval = 64
+  kTreeDriverFusedEval = 64, kTreeDriverPlanPartitions = 128, kTreeDriverPreselected = 256
 };
-enum : u32 { kTreeDriverSlots = 512 };
+enum : u32 { kTreeDriverSlots = 2048, kTreeSelectSlots = 32 };
 struct TreeSampleParams {
   u32 cols, tree_features, level_features, node_features;
-  u32 bylevel, bynode, padding0, padding1;
+  u32 bylevel, bynode, draws, depth;
 };
 // Node-table emission for asynchronous GPU-driven rounds.
 struct TreeEmitParams { float eta; u32 group, round, node_capacity; };
@@ -190,14 +246,19 @@ struct RefreshParams {
   u32 count, nodes, begin, depth;
   float learning_rate, reg_alpha, reg_lambda, max_delta_step;
   float min_split_loss;
-  u32 max_depth, refresh_leaf, column_major;
+  u32 max_depth, refresh_leaf, column_major, tiles{0};
 };
 enum : u32 { kRefreshRowsPerTile = 4096 };
+enum : u32 { kPredictCsrEntries = 4096 };
 struct PredictParams {
   u32 rows, cols, groups, trees;
   u32 begin, end, objective, type;
   u32 has_margin, margin_groups, has_tree_weights, bin_partition;
   u32 tree_begin{0};
+};
+struct DropoutPrediction {
+  PredictParams p;
+  u32 cached, capacity, sparse;
 };
 struct MetricParams {
   u32 rows, groups, label_cols, type;
@@ -218,6 +279,7 @@ struct AucTilePrefix {
   u64 carry_tp, carry_fp;
 };
 struct SliceParams { u32 slice_rows, parent_rows, cols, bins; };
+enum : u32 { kSparseParallelRows = 2, kSparseTranspose = 4, kSparseCoordinate = 8 };
 struct SparseParams {
   u32 rows, cols, nnz, bins;
   float missing;
@@ -252,6 +314,7 @@ static_assert(sizeof(IntPair) == 16);
 static_assert(sizeof(SplitParams) == 64);
 static_assert(sizeof(Split) == 96);
 static_assert(sizeof(ScreenParams) == 16);
+static_assert(sizeof(FusedHistTask) == 32);
 static_assert(sizeof(FusedHistEvalParams) == 64);
 static_assert(sizeof(ScreenSurvivor) == 32);
 static_assert(sizeof(ScreenExactPair) == 8);
@@ -263,6 +326,10 @@ static_assert(sizeof(VectorWeight) == 48);
 static_assert(sizeof(VectorLeafParams) == 80);
 static_assert(sizeof(ShapPath) == 32);
 static_assert(sizeof(ShapLeaf) == 32);
+static_assert(sizeof(ShapTreeNode) == 32);
+static_assert(sizeof(ShapTreeMeta) == 32);
+static_assert(sizeof(ShapCatNode) == 8);
+static_assert(sizeof(ShapTreeParams) == 48);
 static_assert(sizeof(QuantileState) == 48);
 static_assert(sizeof(QuantileValueParams) == 20);
 static_assert(sizeof(SketchCutParams) == 32);
@@ -279,7 +346,7 @@ static_assert(sizeof(CoxScanParams) == 16);
 static_assert(sizeof(RankingParams) == 96);
 static_assert(sizeof(RankingTile) == 16);
 static_assert(sizeof(RankingStats) == 16);
-static_assert(sizeof(RefreshParams) == 64);
+static_assert(sizeof(RefreshParams) == 68);
 static_assert(sizeof(SamplingParams) == 48);
 static_assert(sizeof(TreeDriverState) == 16);
 static_assert(sizeof(TreeDriverParams) == 136);
