@@ -7,7 +7,10 @@ imply compatibility with every upstream feature.
 
 ## Changes for 3.6
 
-xgboost-metal 0.1.3 and 0.1.4 target the same XGBoost 3.6.0-dev snapshot.
+xgboost-metal 0.1.3 through 0.1.5 target the same XGBoost 3.6.0-dev snapshot.
+Version 0.1.5 improves training, prediction, data ingestion and model I/O.
+It also defers loading optional dependencies until needed, so the first
+CSR export from a dense matrix can include the cost of importing SciPy.
 Version 0.1.4 speeds up histogram split scoring while preserving the 3.6
 rounding rules. Version 0.1.2 used the 3.5.0-dev baseline.
 
