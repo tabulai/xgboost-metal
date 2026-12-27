@@ -11,6 +11,14 @@ extern "C" {
  */
 XGB_DLL int XGBoosterMetalProfile(BoosterHandle handle, char const** out);
 
+/* Compare feature names in order, without copying names across the ABI.
+ * A model trained without feature names accepts any input names.
+ */
+XGB_DLL int XGBoosterMetalFeatureNamesMatch(BoosterHandle handle, DMatrixHandle data, int* match);
+
+/* Copy a model and its configuration into a separate booster. */
+XGB_DLL int XGBoosterMetalCopy(BoosterHandle source, BoosterHandle destination);
+
 /* Adapter-specific symbols outside the upstream public C header.
  * Separate split/leaf gradients are supported; distributed recovery is not.
  */

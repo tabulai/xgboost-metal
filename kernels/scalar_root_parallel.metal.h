@@ -17,29 +17,21 @@ inline void evaluate_parallel_root_feature(
   long2 prefix = histogram_prefix(value, lane);
   if (lane == 31) group_sums[group] = prefix;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  long2 preceding = 0, present = 0;
-  for (uint g = 0; g < 8; ++g) {
-    long2 sum = group_sums[g];
-    present += sum;
-    if (g < group) preceding += sum;
-  }
+  long2 present;
+  long2 preceding = histogram_group_scan(group_sums, group, lane, present);
   long2 left = preceding + prefix;
   long2 missing = load_hist_int(histogram, offset + ulong(p.bins) * 4);
   long2 total_int = present + missing;
   float2 scale = scales[p.group];
   if (tid == 0) {
     auto total = FastStats ? scalar_histogram_sum_fast(total_int, scale) : scalar_histogram_sum(total_int, scale);
-    float2 score;
-    if (FusedScore) score = scalar_weight_gain_fused(total, p, bounds[node]);
-    else {
-      score.x = scalar_weight(total, p, bounds[node]);
-      score.y = scalar_gain_fast(total, score.x, p);
-    }
-    float w = score.x;
+    float w = FusedScore ? scalar_weight_gain_fused(total, p, bounds[node]).x : scalar_weight(total, p, bounds[node]);
     parent[0] = as_type<uint>(w);
     parent[1] = as_type<uint>(cox_float_result(total.x));
     parent[2] = as_type<uint>(cox_float_result(total.y));
-    parent[3] = as_type<uint>(score.y);
+    uint2 gain = as_type<uint2>(hist_parent_gain(total, w, bounds[node], p));
+    parent[3] = gain.x;
+    parent[4] = gain.y;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float w = as_type<float>(parent[0]);
@@ -47,7 +39,7 @@ inline void evaluate_parallel_root_feature(
   best.parent_weight = w;
   uint order = 0xffffffffu;
   if (tid < count && allowed[index]) {
-    float parent_gain = as_type<float>(parent[3]);
+    ulong parent_gain = as_type<ulong>(uint2(parent[3], parent[4]));
     float previous = best.gain;
     if (FusedScore)
       consider_split_score_fused(best, left, total_int - left, scale,
@@ -112,21 +104,21 @@ inline void evaluate_parallel_root_feature(
 
 kernel void evaluate_splits_parallel_root_gain(ROOT_PARALLEL_SPLIT_ARGUMENTS) {
   threadgroup long2 sums[8];
-  threadgroup uint choices[25], parent[4];
+  threadgroup uint choices[25], parent[5];
   evaluate_parallel_root_feature<false>(histogram, scales, cuts, counts, minima, monotone,
       bounds, allowed, output, p, id, tid, sums, choices, parent);
 }
 
 kernel void evaluate_splits_parallel_root_gain_stats(ROOT_PARALLEL_SPLIT_ARGUMENTS) {
   threadgroup long2 sums[8];
-  threadgroup uint choices[25], parent[4];
+  threadgroup uint choices[25], parent[5];
   evaluate_parallel_root_feature<true>(histogram, scales, cuts, counts, minima, monotone,
       bounds, allowed, output, p, id, tid, sums, choices, parent);
 }
 
 kernel void evaluate_splits_parallel_root_gain_stats_score(ROOT_PARALLEL_SPLIT_ARGUMENTS) {
   threadgroup long2 sums[8];
-  threadgroup uint choices[25], parent[4];
+  threadgroup uint choices[25], parent[5];
   evaluate_parallel_root_feature<true, true>(histogram, scales, cuts, counts, minima, monotone,
       bounds, allowed, output, p, id, tid, sums, choices, parent);
 }

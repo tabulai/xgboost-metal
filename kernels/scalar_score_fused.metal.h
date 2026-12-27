@@ -53,7 +53,7 @@ inline float2 scalar_weight_gain_fused(ulong2 sums, constant SplitParams& p, flo
 inline void consider_split_score_fused(thread Split& best, long2 left_int, long2 right_int,
                                        float2 scale, float threshold, uint default_left,
                                        uint feature, int monotone, float2 bounds,
-                                       float parent_gain, constant SplitParams& p) {
+                                       ulong parent_gain, constant SplitParams& p) {
   auto left = scalar_histogram_sum_fast(left_int, scale);
   auto right = scalar_histogram_sum_fast(right_int, scale);
   if (!scalar_valid_hessian(left.y, p.min_child_weight) ||
@@ -63,7 +63,7 @@ inline void consider_split_score_fused(thread Split& best, long2 left_int, long2
   float lw = left_score.x, rw = right_score.x;
   if ((monotone > 0 && !fp32_less_equal(lw, rw)) ||
       (monotone < 0 && !fp32_greater_equal(lw, rw))) return;
-  float gain = hist_loss_change(left, right, left_int + right_int, scale, lw, rw, bounds, p);
+  float gain = hist_loss_change(left, right, parent_gain, lw, rw, bounds, p);
   if (gain > best.gain) {
     best.gain = gain; best.threshold = threshold; best.feature = feature;
     best.default_left = default_left;

@@ -169,7 +169,7 @@ inline bool screen_parent_gain(long2 sums, float2 scale, constant SplitParams& p
 }
 
 // Tight +-2^-22 parent gain enclosure using exact integer-to-fp32 screen_gain
-// (zero binary64). Used once per feature in fused screening to avoid wide +-2^-16
+// (zero binary64). Used in fused screening to avoid wide +-2^-16
 // uncertainty bands when parent_gain >> split_gain.
 inline bool screen_parent_gain_tight(long2 sums, float2 scale, constant SplitParams& p,
                                      thread float& lo, thread float& hi) {
@@ -204,22 +204,18 @@ static uint screen_candidate_tight(long2 left, long2 right, float2 scale, float 
 // - parent_gain)), using monotonicity of each rounding.
 struct ScreenFastScale {
   float inv_g, inv_h;
-  float minimum, min_fast_pass;
-  bool valid, pow2_h;
+  ulong minimum_h;
+  bool valid;
 };
 
 inline ScreenFastScale make_screen_fast_scale(float2 scale, constant SplitParams& p) {
   uint pg = (as_type<uint>(scale.x) >> 23) & 255u;
   uint ph = (as_type<uint>(scale.y) >> 23) & 255u;
   bool valid = pg >= 2u && pg <= 253u && ph >= 2u && ph <= 253u && p.reg_lambda >= 0.0f;
-  float minimum = fabs(p.min_child_weight);
-  float min_fast_pass = minimum == 0.0f ? 0.0f :
-      (minimum >= 0x1p-50f && minimum <= 0x1p28f ? minimum * (1.0f + 0x1p-18f) : INFINITY);
   return ScreenFastScale{
       valid ? as_type<float>((254u - pg) << 23) : INFINITY,
       valid ? as_type<float>((254u - ph) << 23) : INFINITY,
-      minimum, min_fast_pass, valid,
-      (as_type<uint>(scale.y) & 0x007fffffu) == 0u};
+      screen_minimum_hessian(p.min_child_weight, ph), valid};
 }
 
 inline float screen_native_pos(long value, float inv_scale) {
@@ -241,31 +237,11 @@ inline uint screen_candidate_fast(long2 left, long2 right, float2 scale, ScreenF
                                   thread float& lo, thread float& hi) {
   if (left.y <= 0 || right.y <= 0) return kScreenInvalid;
   if (fs.valid) {
+    if (ulong(min(left.y, right.y)) < fs.minimum_h) return kScreenInvalid;
     float2 h(screen_native_pos(left.y, fs.inv_h), screen_native_pos(right.y, fs.inv_h));
     if (all(h >= 0x1p-60f) && all(h <= 0x1p30f)) {
-      float hmin = min(h.x, h.y);
-      bool min_ok = hmin >= fs.min_fast_pass;
-      if (!min_ok) {
-        if (fs.pow2_h &&
-            (clz(ulong(left.y)) + ctz(ulong(left.y)) >= 40u) &&
-            (clz(ulong(right.y)) + ctz(ulong(right.y)) >= 40u)) {
-          if (hmin < fs.minimum) return kScreenInvalid;
-          min_ok = true;
-        } else {
-          if (screen_up_positive(hmin * (1 + 0x1p-19f), 1) < fs.minimum) return kScreenInvalid;
-          min_ok = screen_down_positive(hmin * (1 - 0x1p-19f), 1) >= fs.minimum;
-          if (!min_ok) {
-            float lh_lo, lh_hi, rh_lo, rh_hi;
-            if (screen_statistic(left.y, scale.y, lh_lo, lh_hi) &&
-                screen_statistic(right.y, scale.y, rh_lo, rh_hi)) {
-              if (lh_hi < fs.minimum || rh_hi < fs.minimum) return kScreenInvalid;
-              min_ok = (lh_lo >= fs.minimum && rh_lo >= fs.minimum);
-            }
-          }
-        }
-      }
       float2 d = h + p.reg_lambda;
-      if (min_ok && all(d >= 0x1p-20f) && all(d <= 0x1p20f)) {
+      if (all(d >= 0x1p-20f) && all(d <= 0x1p20f)) {
         float2 g(screen_native_mag(left.x, fs.inv_g), screen_native_mag(right.x, fs.inv_g));
         if (all((g == 0 || g >= 0x1p-20f) && g <= 0x1p20f)) {
           float2 products = (g * g) * d.yx;
@@ -273,10 +249,10 @@ inline uint screen_candidate_fast(long2 left, long2 right, float2 scale, ScreenF
           // A 2^-16 relative allowance covers both input conversions, the
           // products, sum, native division, and exact scorer's roundings.
           if (screen_native_quotient(products.x + products.y, d.x * d.y, gain)) {
-            float sum_lo = gain == 0 ? 0 : screen_down_positive(gain * (1 - 0x1p-16f), 1);
-            float sum_hi = gain == 0 ? 0 : screen_up_positive(gain * (1 + 0x1p-16f), 1);
-            lo = screen_down(sum_lo - parent_hi);
-            hi = screen_up(sum_hi - parent_lo);
+            // FMA rounds each endpoint just once. The outward step also
+            // covers a subnormal difference after cancellation.
+            lo = screen_down(fma(gain, 1 - 0x1p-16f, -parent_hi));
+            hi = screen_up(fma(gain, 1 + 0x1p-16f, -parent_lo));
             return kScreenValid;
           }
         }
@@ -354,22 +330,8 @@ inline ulong screen_score(ulong g, ulong curvature) {
   if (n < d) { n <<= 1; --power; }
 
   // Five base-2048 digits supply 52 fraction bits and three rounding bits.
-  // R < D < 2^53 keeps both R*2048 and digit*D within 64 bits. Use a
-  // native estimate only to seed the digit. The integer corrections
-  // establish 0 <= r < d regardless of the estimate's rounding.
-  // The high word of d lies in [2^20, 2^21), so the estimate is finite.
-  ulong r = n - d, fraction = 0;
-  float scale = 2048.0f / float(uint(d >> 32));
-  #pragma clang loop unroll(full)
-  for (uint i = 0; i < 5; ++i) {
-    uint digit = min(uint(float(uint(r >> 32)) * scale), 2047u);
-    ulong target = r << 11;
-    ulong trial = ulong(digit) * d;
-    while (trial > target) { --digit; trial -= d; }
-    r = target - trial;
-    while (r >= d) { ++digit; r -= d; }
-    fraction = (fraction << 11) | digit;
-  }
+  ulong r = n - d;
+  ulong fraction = quotient_digits<5>(d, r);
   uint tail = uint(fraction & 7);
   ulong up = ulong(tail > 4 || (tail == 4 && (r || (fraction & 8))));
   return (ulong(power) << 52) + (fraction >> 3) + up;
@@ -379,8 +341,9 @@ template <uint Scorer>
 inline void screen_exact(thread Split& best, long2 left_int, long2 right_int, float2 scale,
                          float threshold, uint default_left, uint feature, constant SplitParams& p) {
   if (Scorer == 0) {
+    auto parent = scalar_histogram_sum(left_int + right_int, scale);
     consider_split_gain<false>(best, left_int, right_int, scale, threshold, default_left,
-                               feature, 0, float2(-INFINITY, INFINITY), 0, p);
+                               feature, 0, float2(-INFINITY, INFINITY), hist_gain_bits(parent, 0, false, p), p);
     return;
   }
   auto left = scalar_histogram_sum_fast(left_int, scale);
@@ -430,12 +393,19 @@ inline long2 screen_load_bin(device const uint* hist, ulong offset) {
   return as_type<long2>(*reinterpret_cast<device const uint4*>(hist + offset));
 }
 
+inline long2 screen_root_total(device const float2* scales, constant SplitParams& p) {
+  auto cert = reinterpret_cast<device const GradCert*>(scales + p.padding0)[p.group];
+  return long2(as_type<long>((ulong(cert.root_g_hi) << 32) | ulong(cert.root_g_lo)),
+               as_type<long>((ulong(cert.root_h_hi) << 32) | ulong(cert.root_h_lo)));
+}
+
 inline long2 screen_shuffle_long2(long2 value, uint src) {
   return as_type<long2>(simd_shuffle(as_type<uint4>(value), ushort(src)));
 }
 
 // Return the bit index (0..31) of the r-th set bit in `mask` (r < popcount(mask)).
 inline uint screen_select_nth_bit(uint mask, uint r) {
+  if (!r) return ctz(mask);
   uint pos = 0;
   uint c = popcount(mask & 0x0000ffffu);
   if (r >= c) { r -= c; pos += 16; mask >>= 16; }
@@ -447,6 +417,59 @@ inline uint screen_select_nth_bit(uint mask, uint r) {
   if (r >= c) { r -= c; pos += 2; mask >>= 2; }
   if (r >= (mask & 1u)) pos += 1;
   return pos;
+}
+
+// With at most 15 candidates, assign adjacent lanes to the two children
+// and lane 31 to the common parent. This evaluates all three binary64
+// scores in a single pass through the software divider. Even lanes retain
+// the original forward/backward ordering for the final tie break.
+template <bool Dense>
+inline void screen_paired_score(device Split* output, uint entry, long2 left, long2 total,
+                                float2 scale, float3 stats, uint count, uint feature,
+                                device const float* cuts, device const float* minima,
+                                constant SplitParams& p, uint candidates, uint lane) {
+  bool active = lane < 2u * candidates, parent = lane == 31u;
+  long2 right = total - left;
+  auto sums = scalar_histogram_sum_fast(parent ? total : (lane & 1u) ? right : left, scale);
+  bool valid = (active || parent) && scalar_valid_hessian(sums.y, parent ? 0.0f : p.min_child_weight);
+  ulong score = 0;
+  float weight = -0.0f;
+  if (valid) {
+    ulong d = cox_add_bits(sums.y, cox_float_bits(p.reg_lambda));
+    score = screen_score(sums.x, d);
+    scalar_divide_float(sums.x ^ kCoxSign, d, weight);
+  }
+  ulong before = as_type<ulong>(simd_broadcast(as_type<uint2>(score), 31));
+  ulong peer = as_type<ulong>(simd_shuffle_xor(as_type<uint2>(score), 1));
+  bool sibling_valid = simd_shuffle_xor(uint(valid), 1) != 0;
+  float2 own(weight, cox_float_result(sums.y));
+  float2 sibling = simd_shuffle_xor(own, 1);
+  float gain = -INFINITY;
+  if (!(lane & 1u) && active && valid && sibling_valid)
+    gain = hist_rounded_loss_change(before, cox_add_bits(score, peer));
+  uint bin = entry & 255u;
+  bool reverse = !Dense && (entry >> 8);
+  uint order = reverse ? count + (count - 1u - bin) : bin;
+  float maximum = simd_max(gain);
+  uint first = simd_min(gain == maximum ? order : 0xffffffffu);
+  if (maximum == -INFINITY ? lane == 0 : gain == maximum && order == first) {
+    Split best = {-INFINITY, 0, 0, 0, 0, 0, -1, 0, stats.x, stats.x, stats.y, stats.z};
+    best.parent_weight = stats.x;
+    if (gain > -INFINITY) {
+      best.gain = gain;
+      best.threshold = reverse ? (bin ? cuts[ulong(feature) * p.bins + bin - 1] : minima[feature])
+                               : cuts[ulong(feature) * p.bins + bin];
+      best.feature = feature;
+      best.default_left = uint(reverse);
+      best.left_h = own.y;
+      best.right_h = sibling.y;
+      best.left_weight = own.x;
+      best.right_weight = sibling.x;
+      best.left_sum = IntPair{left.x, left.y};
+      best.right_sum = IntPair{right.x, right.y};
+    }
+    *output = best;
+  }
 }
 
 template <uint Scorer, uint Mode, bool Dense = false, bool FastBounds = Dense>
@@ -465,6 +488,7 @@ inline void evaluate_screened_feature(
   uint lane = tid & 31, group = tid >> 5;
   uint feature = id.x, node = id.y, count = counts[feature];
   long2 derived_value(0);
+  bool csr_missing = !Dense && (sp.inherit & kScreenCsrMissing);
   bool derived = false;
   if (Mode != kScreenRoot) {
     // Identical fused sibling subtraction to the unscreened kernels.
@@ -484,7 +508,7 @@ inline void evaluate_screened_feature(
           *reinterpret_cast<device uint4*>(histogram + output_offset + word) = as_type<uint4>(value);
           derived_value = value;
         }
-        if (tid == 0) {
+        if (tid == 0 && !csr_missing) {
           ulong missing_word = ulong(p.bins) * 4;
           long2 miss = Dense ? long2(0) :
               screen_load_bin(parent_histogram, parent_offset + missing_word) -
@@ -508,17 +532,15 @@ inline void evaluate_screened_feature(
   if (tid == 0) atomic_store_explicit(survivor_count, 0u, memory_order_relaxed);
   float2 scale = scales[p.group];
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  long2 preceding = 0, present = 0;
-  for (uint g = 0; g < 8; ++g) {
-    long2 sum = group_sums[g];
-    present += sum;
-    if (g < group) preceding += sum;
-  }
-  long2 total_int = Mode == kScreenRoot ?
-      (Dense ? present : present + screen_load_bin(histogram, offset + ulong(p.bins) * 4)) :
-      node_sums[node];
+  long2 present;
+  long2 preceding = histogram_group_scan(group_sums, group, lane, present);
+  long2 total_int = Mode != kScreenRoot ? node_sums[node] :
+      csr_missing ? screen_root_total(scales, p) :
+      Dense ? present : present + screen_load_bin(histogram, offset + ulong(p.bins) * 4);
   long2 left = preceding + prefix;
   long2 missing = Dense ? long2(0) : (total_int - present);
+  if (Mode != kScreenTerminal && csr_missing && tid == 0)
+    *reinterpret_cast<device long2*>(histogram + offset + ulong(p.bins) * 4) = missing;
   if (tid < count) prefixes[tid] = left;
   bool open = tid < count && allowed[index];
   bool nonzero = value.x != 0 || value.y != 0;
@@ -554,8 +576,7 @@ inline void evaluate_screened_feature(
   device atomic_uint* cell = node_cut_enabled ? node_cut + sp.cut_offset + node : node_cut;
   if (lane == 0) group_lower[group] = simd_lower;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  float local_cutoff = group_lower[0];
-  for (uint g = 1; g < 8; ++g) local_cutoff = max(local_cutoff, group_lower[g]);
+  float local_cutoff = simd_max(lane < 8 ? group_lower[lane] : -INFINITY);
   if (node_cut_enabled && tid == 0) {
     uint key = atomic_load_explicit(cell, memory_order_relaxed);
     uint local_key = local_cutoff > -INFINITY ? fp32_order_key(screen_safe_cutoff(local_cutoff)) : 0u;
@@ -604,14 +625,28 @@ inline void evaluate_screened_feature(
     }
     return;
   }
+  // The survivor queue is compact. When it fits in one SIMD group the
+  // remaining groups can retire without the final two election barriers.
+  bool single = survivor_total <= 32;
+  if (single && group) return;
   float3 node_stats;
-  if (Mode != kScreenRoot && sp.inherit) {
+  if (Mode != kScreenRoot && (sp.inherit & 1u)) {
     // Uniform per node, so every SIMD group derives it without a barrier.
     node_stats = screen_inherited_parent<Scorer>(total_int, scale, inherited + node / 2, node & 1);
+  } else if (single) {
+    node_stats = screen_parent_stats<Scorer>(total_int, scale, p, node_bounds);
   } else {
     if (tid == 0) screen_parent<Scorer>(total_int, scale, p, node_bounds, parent);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     node_stats = float3(as_type<float>(parent[0]), as_type<float>(parent[1]), as_type<float>(parent[2]));
+  }
+  if (Scorer && survivor_total && survivor_total <= 15) {
+    uint entry = survivors[min(lane / 2, survivor_total - 1)];
+    uint bin = entry & 255u;
+    long2 sum = !Dense && (entry >> 8) ? missing + (bin ? prefixes[bin - 1] : long2(0)) : prefixes[bin];
+    screen_paired_score<Dense>(output + index, entry, sum, total_int, scale, node_stats,
+                               count, feature, cuts, minima, p, survivor_total, lane);
+    return;
   }
   float w = node_stats.x;
   Split best = {-INFINITY, 0, 0, 0, 0, 0, -1, 0, w, w, node_stats.y, node_stats.z};
@@ -642,6 +677,10 @@ inline void evaluate_screened_feature(
   float maximum = simd_max(best.gain);
   uint first_order = simd_min(best.gain == maximum ? order : 0xffffffffu);
   uint winner = simd_min(best.gain == maximum && order == first_order ? lane : 0xffffffffu);
+  if (single) {
+    if (lane == winner) output[index] = best;
+    return;
+  }
   if (lane == winner) {
     choices[group * 3] = as_type<uint>(best.gain);
     choices[group * 3 + 1] = order;
@@ -694,7 +733,33 @@ inline void screen_simd_score(thread Split& best, thread uint& order, ScreenHeld
   }
 }
 
-template <uint Scorer, uint Mode, bool Dense, bool FastBounds = Dense, bool NodeList = false>
+// One mask per 32-bin chunk, held by lanes 0..7. Keep both end
+// bins even when empty, since the two missing-value directions use
+// different boundary candidates. The scan still visits bins in order.
+struct CsrScreenBins {
+  uint size, begin, mask;
+
+  inline void append(uint lane, uint chunk, bool keep) {
+    uint active = uint(simd_vote::vote_t(simd_ballot(keep)));
+    if (lane == chunk) {
+      begin = size;
+      mask = active;
+    }
+    size += popcount(active);
+  }
+
+  inline uint select_bin(uint rank) const {
+    uint chunk = rank >= simd_broadcast(begin, 4) ? 4u : 0u;
+    chunk += rank >= simd_shuffle(begin, ushort(chunk + 2)) ? 2u : 0u;
+    chunk += rank >= simd_shuffle(begin, ushort(chunk + 1)) ? 1u : 0u;
+    uint bits = simd_shuffle(mask, ushort(chunk));
+    uint index = rank - simd_shuffle(begin, ushort(chunk));
+    return chunk * 32 + screen_select_nth_bit(bits, index);
+  }
+};
+
+template <uint Scorer, uint Mode, bool Dense, bool FastBounds = Dense, bool NodeList = false,
+          bool PackCsr = false>
 inline void evaluate_screened_feature_simd(
     device uint* histogram, device const float2* scales,
     device const float* cuts, device const uint* counts, device const float* minima,
@@ -706,8 +771,13 @@ inline void evaluate_screened_feature_simd(
     device const uint* node_list = nullptr) {
   if (id.x >= p.cols || (!NodeList && id.y >= p.nodes)) return;
   uint feature = id.x, node = NodeList ? node_list[id.y] : id.y, count = counts[feature];
+  bool csr_missing = PackCsr || (!Dense && (sp.inherit & kScreenCsrMissing));
   ulong index = ulong(node) * p.cols + feature;
-  ulong offset = index * (p.bins + 1) * 4;
+  // At the terminal level the built and derived child read the same slot.
+  // Keep the true node index for split candidates and parent statistics.
+  bool paired = Mode == kScreenTerminal && (NodeList || (sp.inherit & kScreenPairSlots));
+  ulong slot = paired ? ulong(node / 2u) * p.cols + feature : index;
+  ulong offset = slot * (p.bins + 1) * 4;
   bool derived = false;
   ulong parent_offset = 0, built_offset = 0;
   if (Mode != kScreenRoot) {
@@ -717,8 +787,8 @@ inline void evaluate_screened_feature_simd(
       ulong entries = ulong(p.cols) * (p.bins + 1);
       ulong feature_offset = ulong(feature) * (p.bins + 1);
       parent_offset = (ulong(task.parent) * entries + feature_offset) * 4;
-      built_offset = (ulong(task.built) * entries + feature_offset) * 4;
-      if (Mode == kScreenSubtracted && lane == 0) {
+      built_offset = paired ? offset : (ulong(task.built) * entries + feature_offset) * 4;
+      if (Mode == kScreenSubtracted && lane == 0 && !csr_missing) {
         ulong missing_offset = ulong(p.bins) * 4;
         long2 value = Dense ? long2(0) :
             screen_load_bin(parent_histogram, parent_offset + missing_offset) -
@@ -730,11 +800,55 @@ inline void evaluate_screened_feature_simd(
   // Obtain exact node total and (for non-dense) assumed present sum before streaming.
   long2 total_int(0), assumed_present(0);
   bool has_missing = false;
-  if (Mode == kScreenRoot) {
+  CsrScreenBins packed{0u, 0xffffffffu, 0u};
+  if (PackCsr) {
+    // Collect nonempty bins while computing the implicit missing sum.
+    // Build the entire derived histogram now, even if the cover check
+    // below rules out all of this feature's splits.
+    total_int = node_sums[node];
+    ulong2 part(0);
+    uint extent = Mode == kScreenSubtracted && derived ? p.bins : count;
+    for (uint base = 0; base < extent; base += 32) {
+      uint bin = base + lane;
+      ulong word = ulong(bin) * 4;
+      long2 v(0);
+      if (bin < extent) {
+        if (derived) {
+          v = screen_load_bin(parent_histogram, parent_offset + word) -
+              screen_load_bin(histogram, built_offset + word);
+          if (Mode == kScreenSubtracted)
+            *reinterpret_cast<device uint4*>(histogram + offset + word) = as_type<uint4>(v);
+        } else v = screen_load_bin(histogram, offset + word);
+      }
+      if (bin < count) part += as_type<ulong2>(v);
+      packed.append(lane, base / 32, bin < count && (bin == 0 || bin + 1 == count || any(v != long2(0))));
+    }
+    assumed_present = as_type<long2>(histogram_simd_total<false>(part));
+    long2 miss = total_int - assumed_present;
+    if (Mode != kScreenTerminal && !lane)
+      *reinterpret_cast<device long2*>(histogram + offset + ulong(p.bins) * 4) = miss;
+    has_missing = miss.x != 0 || miss.y != 0;
+    if (Mode == kScreenSubtracted && derived) simdgroup_barrier(mem_flags::mem_device);
+  } else if (csr_missing) {
+    // Both siblings can independently sum the built (smaller) child's
+    // present bins. Never read its missing bin here: the sibling may still
+    // be writing it. Only the preceding level's missing bin is an input.
+    total_int = Mode == kScreenRoot ? screen_root_total(scales, p) : node_sums[node];
+    long2 built_total = derived ? node_sums[node ^ 1u] : total_int;
+    ulong src = derived ? built_offset : offset;
+    ulong2 part(0);
+    for (uint bin = lane; bin < count; bin += 32)
+      part += as_type<ulong2>(screen_load_bin(histogram, src + ulong(bin) * 4));
+    long2 miss = built_total - as_type<long2>(histogram_simd_total<false>(part));
+    ulong word = ulong(p.bins) * 4;
+    if (derived) miss = screen_load_bin(parent_histogram, parent_offset + word) - miss;
+    if (Mode != kScreenTerminal && !lane)
+      *reinterpret_cast<device long2*>(histogram + offset + word) = miss;
+    assumed_present = total_int - miss;
+    has_missing = miss.x != 0 || miss.y != 0;
+  } else if (Mode == kScreenRoot) {
     if (Dense && p.padding0 != 0) {
-      GradCert cert = reinterpret_cast<device const GradCert*>(scales + p.padding0)[p.group];
-      total_int = long2(as_type<long>((ulong(cert.root_g_hi) << 32) | ulong(cert.root_g_lo)),
-                        as_type<long>((ulong(cert.root_h_hi) << 32) | ulong(cert.root_h_lo)));
+      total_int = screen_root_total(scales, p);
       assumed_present = total_int;
     } else {
       long2 part(0);
@@ -743,8 +857,12 @@ inline void evaluate_screened_feature_simd(
         if (bin < count) part += screen_load_bin(histogram, offset + ulong(bin) * 4);
       }
       long2 present = histogram_broadcast(histogram_prefix(part, lane), 31);
+      // With a complete histogram the host driver can also use this
+      // path below the root. Reconstruct missing sums from the inherited
+      // total when recoded categories changed the partitioned row set.
       long2 miss = Dense ? long2(0) : screen_load_bin(histogram, offset + ulong(p.bins) * 4);
-      total_int = Dense ? present : present + miss;
+      if (p.use_parent_sums) miss = node_sums[node] - present;
+      total_int = present + miss;
       assumed_present = present;
       has_missing = !Dense && (miss.x != 0 || miss.y != 0);
     }
@@ -761,7 +879,16 @@ inline void evaluate_screened_feature_simd(
     }
   }
   float2 scale = scales[p.group];
+  ScreenFastScale fs = make_screen_fast_scale(scale, p);
   bool open = allowed[index] != 0;
+  // With implicit CSR totals every candidate sends a subset of the
+  // present rows to one child. The OR of quantized Hessian sign bits
+  // certifies when that child's cover cannot exceed the present total.
+  // Leave statistics-enabled kernels and signed Hessians unchanged.
+  if (FastBounds && csr_missing && fs.valid && ulong(assumed_present.y) < fs.minimum_h) {
+    auto cert = reinterpret_cast<device const GradCert*>(scales + p.padding0);
+    if (!(cert[p.group].or_h_hi & 0x80000000u)) open = false;
+  }
   float2 node_bounds = bounds[node];
   bool node_cut_enabled = Mode != kScreenRoot && sp.node_cut;
   device atomic_uint* cell = node_cut_enabled ? node_cut + sp.cut_offset + node : node_cut;
@@ -781,7 +908,6 @@ inline void evaluate_screened_feature_simd(
                 monotone[feature] == 0 && as_type<uint>(node_bounds.x) == 0xff800000u &&
                 as_type<uint>(node_bounds.y) == 0x7f800000u &&
                 screen_parent_gain<FastBounds>(total_int, scale, p, parent_lo, parent_hi);
-  ScreenFastScale fs = make_screen_fast_scale(scale, p);
   // Coalesced chunk-32 streaming pass: 32 lanes load 512 contiguous bytes per
   // step, skip empty 32-bin chunks, and compact rare survivors into lane
   // registers in O(1) via simd_shuffle + select_nth_bit with zero TG memory.
@@ -793,12 +919,17 @@ inline void evaluate_screened_feature_simd(
   float best_lower = -INFINITY;
   uint4 local_stats(0);
   long2 carry(0);
-  uint loop_limit = (Mode == kScreenSubtracted && derived && !Dense) ? max(count, p.bins) : count;
+  bool compact = PackCsr && packed.size + 32u < count && packed.size <= 128u;
+  bool materialize = !PackCsr && Mode == kScreenSubtracted && derived;
+  uint extent = compact ? packed.size : count;
+  uint loop_limit = materialize && !Dense ? max(count, p.bins) : extent;
+  if (!open && !materialize) loop_limit = 0;
   for (uint base = 0; base < loop_limit; base += 32) {
     uint bin = base + lane;
-    bool in_range = bin < count;
+    bool in_range = bin < extent;
+    if (compact) bin = packed.select_bin(min(bin, packed.size - 1u));
     long2 v(0);
-    if (Mode == kScreenSubtracted && derived) {
+    if (materialize) {
       if (bin < loop_limit) {
         ulong word = ulong(bin) * 4;
         long2 sub = screen_load_bin(parent_histogram, parent_offset + word) -
@@ -816,7 +947,7 @@ inline void evaluate_screened_feature_simd(
     if (!open || base >= count) continue;
     bool nonzero = (v.x != 0 || v.y != 0);
     uint nz_mask = uint(simd_vote::vote_t(simd_ballot(nonzero)));
-    if (!nz_mask && base > 0 && (Dense || !has_missing || base + 32 < count)) continue;
+    if (!nz_mask && base > 0 && (Dense || !has_missing || base + 32 < extent)) continue;
     long2 pfx = histogram_prefix(v, lane);
     long2 left = carry + pfx;
     carry = histogram_broadcast(left, 31);
@@ -1002,6 +1133,15 @@ inline void evaluate_screened_feature_simd(
     float3 node_stats = Mode != kScreenRoot && (sp.inherit & 1u) ?
         screen_inherited_parent<Scorer>(total_int, scale, inherited + node / 2, node & 1) :
         screen_parent_stats<Scorer>(total_int, scale, p, node_bounds);
+    if (Scorer && final_survivors <= 15) {
+      uint mask = uint(simd_vote::vote_t(simd_ballot(keep)));
+      uint src = screen_select_nth_bit(mask, min(lane / 2, final_survivors - 1));
+      uint entry = simd_shuffle(held_entry, ushort(src));
+      long2 sum = screen_shuffle_long2(held_left, src);
+      screen_paired_score<Dense>(output + index, entry, sum, total_int, scale, node_stats,
+                                 count, feature, cuts, minima, p, final_survivors, lane);
+      return;
+    }
     float w = node_stats.x;
     Split initial = {-INFINITY, 0, 0, 0, 0, 0, -1, 0, w, w, node_stats.y, node_stats.z};
     initial.parent_weight = w;
@@ -1178,14 +1318,18 @@ SCREEN_ROOT_KERNEL(evaluate_splits_screened_root_gain_stats_score_native, 2, tru
 // SIMD-group twins: dispatched with 32 threads per (node, feature). When bit 1
 // of sp.inherit is set, the grid is node-major {nodes, cols} so earlier features
 // populate node_cut before later features of the same node begin scanning.
-#define SCREEN_SIMD_SPLIT_KERNEL(name, scorer, mode, dense, fast_bounds) \
+#define SCREEN_SIMD_SPLIT_IMPL(name, scorer, mode, dense, fast_bounds, pack_csr) \
   kernel void name(SCREEN_SPLIT_ARGUMENTS) { \
     if (tid >= 32) return; \
     uint2 pair_id = (sp.inherit & 2u) ? uint2(id.y, id.x) : id; \
-    evaluate_screened_feature_simd<scorer, mode, dense, fast_bounds>(histogram, scales, cuts, counts, minima, monotone, \
+    evaluate_screened_feature_simd<scorer, mode, dense, fast_bounds, false, pack_csr>(histogram, scales, cuts, counts, minima, monotone, \
         bounds, allowed, output, node_sums, p, parent_histogram, subtraction, node_cut, statistics, \
         inherited, sp, pair_id, tid); \
   }
+SCREEN_SIMD_SPLIT_IMPL(evaluate_splits_screened_subtracted_csr, 2, kScreenSubtracted, false, true, true)
+SCREEN_SIMD_SPLIT_IMPL(evaluate_splits_screened_terminal_csr, 2, kScreenTerminal, false, true, true)
+#define SCREEN_SIMD_SPLIT_KERNEL(name, scorer, mode, dense, fast_bounds) \
+  SCREEN_SIMD_SPLIT_IMPL(name, scorer, mode, dense, fast_bounds, false)
 SCREEN_SIMD_SPLIT_KERNEL(evaluate_splits_screened_subtracted_gain_simd, 0, kScreenSubtracted, false, false)
 SCREEN_SIMD_SPLIT_KERNEL(evaluate_splits_screened_subtracted_gain_stats_simd, 1, kScreenSubtracted, false, false)
 SCREEN_SIMD_SPLIT_KERNEL(evaluate_splits_screened_subtracted_gain_stats_score_simd, 2, kScreenSubtracted, false, false)
@@ -1246,6 +1390,7 @@ SCREEN_SIMD_ROOT_KERNEL(evaluate_splits_screened_root_gain_stats_simd_native, 1,
 SCREEN_SIMD_ROOT_KERNEL(evaluate_splits_screened_root_gain_stats_score_simd_native, 2, true, true)
 #undef SCREEN_SIMD_ROOT_KERNEL
 #undef SCREEN_SIMD_SPLIT_KERNEL
+#undef SCREEN_SIMD_SPLIT_IMPL
 #undef SCREEN_ROOT_KERNEL
 #undef SCREEN_ROOT_ARGUMENTS
 #undef SCREEN_SPLIT_KERNEL

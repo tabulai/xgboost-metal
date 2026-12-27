@@ -419,6 +419,8 @@ def pandas_feature_info(
     feature_names: Optional[FeatureNames],
     feature_types: Optional[FeatureTypes],
     enable_categorical: bool,
+    *,
+    inferred_types: Optional[FeatureTypes] = None,
 ) -> Tuple[Optional[FeatureNames], Optional[FeatureTypes]]:
     """Handle feature info for pandas dataframe."""
     pd = import_pandas()
@@ -427,8 +429,18 @@ def pandas_feature_info(
     if feature_names is None and meta is None:
         if isinstance(data.columns, pd.MultiIndex):
             feature_names = [" ".join([str(x) for x in i]) for i in data.columns]
+        elif isinstance(data.columns, pd.RangeIndex):
+            feature_names = list(map(str, data.columns))
         else:
-            feature_names = list(data.columns.map(str))
+            names = data.columns.tolist()
+            feature_names = (
+                names if all(isinstance(x, str) for x in names) else list(data.columns.map(str))
+            )
+
+    if inferred_types is not None:
+        if feature_types is None and meta is None:
+            feature_types = inferred_types
+        return feature_names, feature_types
 
     # handle feature types and dtype validation
     new_feature_types = []
@@ -587,7 +599,7 @@ def pandas_transform_data(
     np_dtypes = _lazy_has_npdtypes()
 
     def cat_codes(ser: "PdSeries") -> DfCatAccessor:
-        return cast(DfCatAccessor, ser.cat)
+        return cast(DfCatAccessor, ser.array)
 
     def nu_type(ser: "PdSeries") -> np.ndarray:
         # Avoid conversion when possible
@@ -699,7 +711,9 @@ def _transform_pandas_df(
     feature_names: Optional[FeatureNames] = None,
     feature_types: Optional[Union[FeatureTypes, Categories]] = None,
     meta: Optional[str] = None,
-) -> Tuple[PandasTransformed, Optional[FeatureNames], Optional[FeatureTypes]]:
+) -> Tuple[
+    Union[np.ndarray, PandasTransformed], Optional[FeatureNames], Optional[FeatureTypes]
+]:
     if meta and len(data.columns) > 1 and meta not in _matrix_meta:
         raise ValueError(f"DataFrame for {meta} cannot have multiple columns")
     if data.columns.has_duplicates:
@@ -709,9 +723,85 @@ def _transform_pandas_df(
         )
 
     feature_types, ref_categories = get_ref_categories(feature_types)
+    # Classify supported columns once, preserving their original feature
+    # types even when pandas combines the values in a float32 array.
+    inferred_types = None
+    uniform = False
+    categorical = False
+    if meta is None and _is_pandas_df(data):
+        dtypes = list(data.dtypes)
+        if (
+            dtypes
+            and isinstance(dtypes[0], np.dtype)
+            and dtypes[0].isnative
+            and all(dtype is dtypes[0] for dtype in dtypes)
+        ):
+            kind = _pandas_dtype_mapper.get(dtypes[0].name)
+            if kind is not None:
+                uniform = True
+                inferred_types = [kind] * len(dtypes)
+        elif dtypes:
+            kinds = []
+            for dtype in dtypes:
+                if (
+                    isinstance(dtype, np.dtype)
+                    and dtype.isnative
+                    and dtype.name in _pandas_dtype_mapper
+                ) or (
+                    dtype.name in pandas_nullable_mapper and is_nullable_dtype(dtype)
+                ):
+                    kinds.append(_pandas_dtype_mapper[dtype.name])
+                elif enable_categorical and is_pd_cat_dtype(dtype):
+                    kinds.append(CAT_T)
+                    categorical = True
+                else:
+                    break
+            else:
+                inferred_types = kinds
+
     feature_names, feature_types = pandas_feature_info(
-        data, meta, feature_names, feature_types, enable_categorical
+        data,
+        meta,
+        feature_names,
+        feature_types,
+        enable_categorical,
+        inferred_types=inferred_types,
     )
+    plain = not categorical and ref_categories is None
+    if plain and uniform:
+        return data.to_numpy(copy=False), feature_names, feature_types
+
+    if inferred_types is not None:
+        # For short columns, one conversion and dispatch is cheaper than
+        # a Python array interface per column. Cap the copy at 16 MiB.
+        if plain and len(data) <= 8192 and data.size <= 4 * 1024 * 1024:
+            with np.errstate(over="ignore", invalid="ignore"):
+                values = data.to_numpy(dtype=np.float32, na_value=np.nan, copy=False)
+            return values, feature_names, feature_types
+
+        # Keep long native columns in their original representation and
+        # let the batched Metal ingest convert them directly. Materialize
+        # missing values only for the nullable extension arrays.
+        columns: List[Union[np.ndarray, DfCatAccessor]] = []
+        for (_, series), dtype, kind in zip(data.items(), dtypes, inferred_types):
+            if kind == CAT_T:
+                columns.append(cast(DfCatAccessor, series.array))
+                continue
+            if isinstance(dtype, np.dtype):
+                values = series.to_numpy(copy=False)
+            else:
+                array = series.array
+                # Integer and boolean arrays can expose their native values
+                # directly if the validity mask is empty.
+                if dtype.kind in "iub" and not array.isna().any():
+                    values = array.to_numpy(dtype=dtype.numpy_dtype, copy=False)
+                else:
+                    target = np.float64 if dtype.name == "Float64" else np.float32
+                    values = array.to_numpy(dtype=target, na_value=np.nan, copy=False)
+            if not values.flags.aligned:
+                values = np.require(values, requirements="A")
+            columns.append(values)
+        return PandasTransformed(columns, ref_categories), feature_names, feature_types
 
     arrays = pandas_transform_data(data)
     return (
@@ -749,6 +839,14 @@ def _from_pandas_df(
     df, feature_names, feature_types = _transform_pandas_df(
         data, enable_categorical, feature_names, feature_types
     )
+    if isinstance(df, np.ndarray):
+        return _from_numpy_array(
+            data=df,
+            missing=missing,
+            nthread=nthread,
+            feature_names=feature_names,
+            feature_types=feature_types,
+        )
 
     handle = ctypes.c_void_p()
     _check_call(

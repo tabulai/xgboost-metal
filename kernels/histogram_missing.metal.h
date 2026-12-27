@@ -3,11 +3,7 @@
 // Unsigned addition preserves the existing atomics' modulo-2^64 arithmetic,
 // including carries and cancellation between positive and negative gradients.
 inline ulong2 histogram_missing_reduce(ulong2 value, uint lane) {
-  for (ushort distance = 16; distance; distance >>= 1) {
-    ulong2 other = as_type<ulong2>(simd_shuffle_down(as_type<uint4>(value), distance));
-    if (lane + distance < 32) value += other;
-  }
-  return value;
+  return histogram_simd_total<false>(value);
 }
 
 kernel void histogram_missing(device const ushort* bins [[buffer(0)]],

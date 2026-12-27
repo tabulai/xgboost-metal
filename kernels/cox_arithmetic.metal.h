@@ -148,6 +148,27 @@ inline ulong cox_fma_bits(ulong a, ulong b, ulong c) {
   return cox_round_wide(result, common, sign);
 }
 inline ulong cox_multiply_bits(ulong a, ulong b) { return cox_fma_bits(a, b, (a ^ b) & kCoxSign); }
+// Given normalized D in [2^52,2^53) and R < D, compute the next 11
+// quotient bits and exact remainder. Both R*2048 and the trial product
+// fit uint64. The native reciprocal only seeds the digit. The two integer
+// corrections establish 0 <= R' < D independently of floating-point error.
+template <uint Digits>
+inline ulong quotient_digits(ulong d, thread ulong& r) {
+  float scale = 2048.0f / float(uint(d >> 32));
+  ulong fraction = 0;
+  #pragma clang loop unroll(full)
+  for (uint i = 0; i < Digits; ++i) {
+    uint digit = min(uint(float(uint(r >> 32)) * scale), 2047u);
+    ulong target = r << 11;
+    ulong trial = ulong(digit) * d;
+    while (trial > target) { --digit; trial -= d; }
+    r = target - trial;
+    while (r >= d) { ++digit; r -= d; }
+    fraction = (fraction << 11) | digit;
+  }
+  return fraction;
+}
+
 inline ulong cox_divide_bits(ulong a, ulong b) {
   uint ae = uint((a >> 52) & 2047), be = uint((b >> 52) & 2047);
   ulong sign = (a ^ b) & kCoxSign;
@@ -161,14 +182,8 @@ inline ulong cox_divide_bits(ulong a, ulong b) {
   ulong numerator = cox_finite_significand(a, ax), denominator = cox_finite_significand(b, bx);
   int exponent = ax - bx;
   if (numerator < denominator) { numerator <<= 1; --exponent; }
-  ulong remainder = numerator - denominator, quotient = 1;
-  #pragma clang loop unroll_count(5)
-  for (uint i = 0; i < 55; ++i) {
-    remainder <<= 1;
-    bool bit = remainder >= denominator;
-    if (bit) remainder -= denominator;
-    quotient = (quotient << 1) | ulong(bit);
-  }
+  ulong remainder = numerator - denominator;
+  ulong quotient = (1ul << 55) | quotient_digits<5>(denominator, remainder);
   quotient |= ulong(remainder != 0);
   return cox_round_wide(cox_wide_left(ulong2(quotient, 0), 71), exponent, sign);
 }

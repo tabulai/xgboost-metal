@@ -38,9 +38,34 @@ kernel void sketch_summarize_parallel(device float2* input [[buffer(0)]],
     weight += uint(value.y);
   }
   threadgroup uint scan[9];
-  sketch_prefix_count(repair, tid, scan);
-  if (scan[8]) {
+  // Identify unit-weight observations with no grouped values during
+  // the existing check for ties between positive and negative zero.
+  uint status = repair | (uint(weight != end - begin) << 1) | (uint(heads != end - begin) << 2);
+  uint warp = simd_or(status);
+  if (!(tid & 31)) scan[tid >> 5] = warp;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint lane = tid & 31;
+  uint flags = simd_or(lane < 8 ? scan[lane] : 0u);
+  if (flags & 1u) {
     if (!tid) sizes[batch] = p.reserved ? 0xffffffffu : sketch_summarize_ordered(source, task, output, queue);
+    return;
+  }
+  // With distinct unit entries, entry j spans [j, j + 1). The prune
+  // search selects the integer part of half its query. In a full batch
+  // adjacent queries are two ranks apart before rounding and remain
+  // distinct at this size in float32. Keep the original rank arithmetic
+  // and endpoints, and use the general search for partial pruning.
+  if (!flags && (task.size <= task.limit ||
+                 (task.size == 2 * task.limit && task.limit >= 2 && task.limit <= 65536))) {
+    uint n = min(task.size, task.limit);
+    for (uint i = tid; i < n; i += 256) {
+      uint index = i;
+      if (task.size > n && i)
+        index = i + 1 == n ? task.size - 1 :
+                uint(0.5f * sketch_rank<true>(i, float(task.size - 2), n - 1, 1.0f));
+      output[i] = float4(float(index), float(index + 1), 1.0f, source[index].x);
+    }
+    if (!tid) sizes[batch] = n;
     return;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -49,7 +74,7 @@ kernel void sketch_summarize_parallel(device float2* input [[buffer(0)]],
   uint group = sketch_prefix_count(heads, tid, scan), size = scan[8];
   // Run count is only an upper bound on distinct values. Keep actual
   // full-retention batches on the old mapping, even inside a large plan.
-  if (p.reserved && size <= task.limit) {
+  if (p.reserved == 1u && size <= task.limit) {
     if (!tid) sizes[batch] = 0xffffffffu;
     return;
   }
@@ -80,7 +105,7 @@ kernel void sketch_summarize_parallel(device float2* input [[buffer(0)]],
   auto ranks = source;
   auto values = scratch + task.offset;
   for (uint i = tid; i < task.limit; i += 256) {
-    float4 entry = output[sketch_prune_index(output, size, task.limit, i)];
+    float4 entry = output[sketch_prune_index<true>(output, size, task.limit, i)];
     ranks[i] = entry.xy;
     values[i] = entry.zw;
   }

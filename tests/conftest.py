@@ -1,6 +1,7 @@
 from pathlib import Path
 import json
 import os
+import shutil
 import subprocess
 import sys
 import numpy as np
@@ -9,6 +10,34 @@ import pytest
 from reference_identity import reference_path
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(scope="session")
+def native_gpu_test(tmp_path_factory):
+    """Build the production shaders once, then run each requested native test."""
+    cmake = shutil.which("cmake")
+    if cmake is None or shutil.which("xcrun") is None:
+        pytest.skip("The native harness needs cmake and the Metal toolchain.")
+    build = tmp_path_factory.mktemp("native-gpu")
+    configure = [cmake, "-S", str(ROOT), "-B", str(build), "-DCMAKE_BUILD_TYPE=Release",
+                 "-DMETALGB_BUILD_TESTS=ON"]
+    if shutil.which("ninja"):
+        configure += ["-G", "Ninja"]
+
+    def invoke(command):
+        completed = subprocess.run(command, capture_output=True, text=True, timeout=900)
+        assert completed.returncode == 0, completed.stdout[-4000:] + completed.stderr[-4000:]
+        return completed.stdout
+
+    invoke(configure)
+
+    def run(target, *args):
+        invoke([cmake, "--build", str(build), "--target", target])
+        output = invoke([str(build / target), *args])
+        assert output.strip().endswith("OK"), output
+
+    return run
+
 
 @pytest.fixture
 def reference(tmp_path):

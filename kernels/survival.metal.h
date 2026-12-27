@@ -113,11 +113,24 @@ kernel void survival_scan_offsets(device SurvivalSum* output [[buffer(0)]],
 inline SurvivalSum survival_block_reduce(SurvivalSum value, threadgroup SurvivalSum* values, uint tid) {
   values[tid] = value;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint delta = 128; delta; delta >>= 1) {
-    if (tid < delta) values[tid] = values[tid] + values[tid + delta];
+  for (uint delta = 128; delta >= 32; delta >>= 1) {
+    if (tid < delta) {
+      value = value + values[tid + delta];
+      values[tid] = value;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  return values[0];
+  // Only thread zero consumes the result. Finish the same binary tree
+  // inside its SIMD group, preserving the order of extended additions.
+  if (tid < 32) {
+    for (ushort delta = 16; delta; delta >>= 1) {
+      SurvivalSum rhs{
+          {simd_shuffle_down(value.value.significand, delta), simd_shuffle_down(value.value.exponent, delta)},
+          {simd_shuffle_down(value.weight.significand, delta), simd_shuffle_down(value.weight.exponent, delta)}};
+      if (tid < delta) value = value + rhs;
+    }
+  }
+  return value;
 }
 kernel void survival_reduce(device const SurvivalSum* input [[buffer(0)]],
                              device SurvivalSum* output [[buffer(1)]],
@@ -148,17 +161,13 @@ kernel void survival_order_tiles(device const float* labels [[buffer(0)]],
                                   uint tid [[thread_index_in_threadgroup]]) {
   threadgroup uint2 values[256];
   ulong row = ulong(block) * 256 + tid;
-  values[tid] = uint2(row < p.rows ? as_type<uint>(labels[row]) & 0x7fffffffu : 0xffffffffu, uint(row));
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint2 value = uint2(row < p.rows ? as_type<uint>(labels[row]) & 0x7fffffffu : 0xffffffffu, uint(row));
   for (uint k = 2; k <= 256; k <<= 1) for (uint j = k >> 1; j; j >>= 1) {
-    uint2 a = values[tid], b = values[tid ^ j];
+    uint2 peer = bitonic_peer(value, values, tid, j);
     bool take_min = ((tid & k) == 0) == ((tid & j) == 0);
-    uint2 next = survival_key_less(a, b) == take_min ? a : b;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    values[tid] = next;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (survival_key_less(value, peer) != take_min) value = peer;
   }
-  if (row < p.rows) output[row] = values[tid].y;
+  if (row < p.rows) output[row] = value.y;
 }
 kernel void survival_order_merge(device const float* labels [[buffer(0)]],
                                   device const uint* source [[buffer(1)]],
@@ -231,18 +240,23 @@ inline SurvivalReal normal_cdf(SurvivalReal z, SurvivalReal pdf) {
   SurvivalReal tail;
   if (survival_less(a, sr(3))) {
     // Integral from zero: phi(z) * (z + z^3/3 + z^5/(3*5) + ...).
-    auto term = a, sum = a, square = a * a;
+    // All terms are finite here. Starting with k=4, each subsequent
+    // factor is at most 9/11. Once extended_add would ignore a term, it
+    // must ignore all remaining ones, including any below double range.
+    auto term = a, sum = a, square = extended_multiply(a, a);
     for (uint k = 1; k <= 48; ++k) {
-      term = term * square / sr(float(2 * k + 1));
-      sum = sum + term;
+      term = extended_divide(extended_multiply(term, square), sr(float(2 * k + 1)));
+      if (term.significand.x == 0 || (k >= 4 && term.exponent < sum.exponent - 96)) break;
+      sum = extended_add(sum, term);
     }
     tail = sr(0.5f) - pdf * sum;
   } else {
     // Laplace's continued fraction for the normal tail (Mills ratio).
     // At z >= 3, 96 terms exceed the two-float significand's precision.
     auto fraction = sr(0);
-    for (uint k = 96; k > 0; --k) fraction = sr(float(k)) / (a + fraction);
-    tail = pdf / (a + fraction);
+    for (uint k = 96; k > 0; --k)
+      fraction = extended_divide(sr(float(k)), extended_add(a, fraction));
+    tail = extended_divide(pdf, extended_add(a, fraction));
   }
   // Match the reference's 0.5 * (1 + erf(z/sqrt(2))), including cancellation
   // when erf rounds to +/-1 at the double-precision boundary.
@@ -250,12 +264,12 @@ inline SurvivalReal normal_cdf(SurvivalReal z, SurvivalReal pdf) {
   if (z.significand.x < 0) erf_value = -erf_value;
   return sr(0.5f) * survival_round_double(sr(1) + erf_value);
 }
-inline AFTDistribution aft_distribution(SurvivalReal z, uint kind) {
+inline AFTDistribution aft_distribution(SurvivalReal z, uint kind, bool censored = true) {
   auto one = sr(1);
   if (kind == 0) {
     auto square = z * z;
     auto pdf = survival_exp(sr(-0.5f) * square) * sr(float2(0x1.988454p-2f, -0x1.857936p-27f));
-    return AFTDistribution{pdf, normal_cdf(z, pdf), -z * pdf, (square - one) * pdf};
+    return AFTDistribution{pdf, censored ? normal_cdf(z, pdf) : sr(0), -z * pdf, (square - one) * pdf};
   }
   auto w = survival_round_double(survival_exp(z)), square = w * w;
   bool infinite = isinf(w.significand.x), square_infinite = isinf(square.significand.x);
@@ -303,7 +317,7 @@ inline AFTValue aft_value(float lower, float upper, float prediction, constant S
   bool positive;
   if (lower == upper) {
     auto z = (survival_log(sr(lower)) - margin) / scale;
-    auto d = aft_distribution(z, p.distribution);
+    auto d = aft_distribution(z, p.distribution, false);
     probability = d.pdf / (scale * sr(lower));
     g_numerator = d.first;
     g_denominator = scale * d.pdf;
@@ -350,7 +364,29 @@ kernel void aft_gradients(device const float* prediction [[buffer(0)]],
                            device const float* weights [[buffer(3)]],
                            device Pair* output [[buffer(4)]],
                            constant SurvivalParams& p [[buffer(5)]],
-                           uint row [[thread_position_in_grid]]) {
+                           uint row [[thread_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]]) {
+  // Censored examples need one or two CDFs, exact observations need
+  // none. Group like work within each tile and scatter the independent
+  // gradients back to their original rows before quantization.
+  threadgroup uint order[256];
+  threadgroup uint4 counts[8];
+  uint lane = tid & 31, warp = tid / 32;
+  uint kind = 3;
+  if (row < p.rows) {
+    float l = lower[row], h = upper[row];
+    kind = l == h ? 0 : (isinf(h) ? 1 : (l <= 0 ? 2 : 3));
+  }
+  uint4 flag = uint4(kind == 0, kind == 1, kind == 2, kind == 3);
+  auto prior = simd_prefix_exclusive_sum(flag);
+  if (lane == 31) counts[warp] = prior + flag;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  auto prefix = simd_prefix_exclusive_sum(lane < 8 ? counts[lane] : uint4(0));
+  auto total = simd_broadcast(prefix, 8);
+  uint4 base(0, total.x, total.x + total.y, total.x + total.y + total.z);
+  order[(base + simd_broadcast(prefix, warp) + prior)[kind]] = row;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  row = order[tid];
   if (row >= p.rows) return;
   auto pair = aft_value(lower[row], upper[row], prediction[row], p).gradient;
   output[row] = Pair{signed_product(pair.g, weights[row]), signed_product(pair.h, weights[row])};

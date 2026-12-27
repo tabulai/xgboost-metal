@@ -64,10 +64,14 @@ kernel void sparse_count_csr(device const uint* in_row_ptr [[buffer(0)]],
                              device uchar* row_dirty [[buffer(4)]],
                              device atomic_uint* flags [[buffer(5)]],
                              constant SparseParams& p [[buffer(6)]],
-                             uint row [[thread_position_in_grid]]) {
+                             uint id [[thread_position_in_grid]]) {
+  bool parallel = p.flags & kSparseParallelRows;
+  uint row = parallel ? id >> 5 : id;
   if (row >= p.rows) return;
+  uint lane = parallel ? id & 31u : 0u;
   uint begin = in_row_ptr[row], end = in_row_ptr[row + 1];
   if (begin > end || end > p.nnz) {
+    if (lane) return;
     atomic_fetch_or_explicit(flags, 1u, memory_order_relaxed);
     row_counts[row] = 0;
     row_dirty[row] = 0;
@@ -77,8 +81,11 @@ kernel void sparse_count_csr(device const uint* in_row_ptr [[buffer(0)]],
   bool dirty = false;
   bool have_prev = false;
   uint prev_col = 0;
-  for (uint i = begin; i < end; ++i) {
+  for (uint i = begin + lane; i < end; i += parallel ? 32 : 1) {
     uint col = in_col_idx[i];
+    // Testing all adjacent indices is conservative when some entries
+    // will be filtered. Every retained inversion still has a witness.
+    if (parallel && i > begin && col <= in_col_idx[i - 1]) dirty = true;
     if (col >= p.cols) {
       atomic_fetch_or_explicit(flags, 2u, memory_order_relaxed);
       continue;
@@ -86,11 +93,16 @@ kernel void sparse_count_csr(device const uint* in_row_ptr [[buffer(0)]],
     float val = in_val[i];
     if (!isnan(val) && !fp32_equal(val, p.missing)) {
       if (isinf(val)) atomic_fetch_or_explicit(flags, 4u, memory_order_relaxed);
-      if (have_prev && col <= prev_col) dirty = true;
+      if (!parallel && have_prev && col <= prev_col) dirty = true;
       prev_col = col;
       have_prev = true;
       ++valid;
     }
+  }
+  if (parallel) {
+    valid = simd_sum(valid);
+    dirty = simd_any(dirty);
+    if (lane) return;
   }
   row_counts[row] = valid;
   row_dirty[row] = uchar(dirty);
@@ -104,10 +116,27 @@ kernel void sparse_compact_csr(device const uint* in_row_ptr [[buffer(0)]],
                                device uint* out_col_idx [[buffer(4)]],
                                device float* out_val [[buffer(5)]],
                                constant SparseParams& p [[buffer(6)]],
-                               uint row [[thread_position_in_grid]]) {
+                               uint id [[thread_position_in_grid]]) {
+  bool parallel = p.flags & kSparseParallelRows;
+  uint row = parallel ? id >> 5 : id;
   if (row >= p.rows) return;
+  uint lane = parallel ? id & 31u : 0u;
   uint begin = in_row_ptr[row], end = in_row_ptr[row + 1];
   uint dst = out_row_ptr[row];
+  if (parallel) {
+    for (uint base = begin; base < end; base += 32) {
+      uint i = base + lane;
+      float val = i < end ? in_val[i] : NAN;
+      uint keep = !isnan(val) && !fp32_equal(val, p.missing);
+      uint offset = simd_prefix_exclusive_sum(keep);
+      if (keep) {
+        out_col_idx[dst + offset] = in_col_idx[i];
+        out_val[dst + offset] = val;
+      }
+      dst += simd_sum(keep);
+    }
+    return;
+  }
   for (uint i = begin; i < end; ++i) {
     float val = in_val[i];
     if (!isnan(val) && !fp32_equal(val, p.missing)) {
@@ -306,10 +335,13 @@ kernel void csr_to_csc_scatter(device const uint* csr_row_ptr [[buffer(0)]],
                                device uint* csc_row_idx [[buffer(4)]],
                                device float* csc_val [[buffer(5)]],
                                constant SparseParams& p [[buffer(6)]],
-                               uint row [[thread_position_in_grid]]) {
+                               uint block [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+  bool parallel = p.flags & kSparseParallelRows;
+  uint row = parallel ? block : block * 256 + tid;
   if (row >= p.rows) return;
   uint begin = csr_row_ptr[row], end = csr_row_ptr[row + 1];
-  for (uint e = begin; e < end; ++e) {
+  for (uint e = begin + (parallel ? tid : 0); e < end; e += parallel ? 256 : 1) {
     uint col = csr_col_idx[e];
     uint pos = atomic_fetch_add_explicit(cursors + col, 1u, memory_order_relaxed);
     csc_row_idx[pos] = row;
@@ -321,88 +353,76 @@ kernel void csc_sort_small_columns(device const uint* csc_col_ptr [[buffer(0)]],
                                    device uint* csc_row_idx [[buffer(1)]],
                                    device float* csc_val [[buffer(2)]],
                                    constant uint& cols [[buffer(3)]],
-                                   uint col [[threadgroup_position_in_grid]],
+                                   uint block [[threadgroup_position_in_grid]],
                                    uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup uint s_row[1024];
-  threadgroup float s_val[1024];
+  // Canonical CSR has at most one entry per row and column. The row
+  // index therefore suffices as the sort key, including explicit zeros.
+  uint col = block * 8u + tid / 32u, lane = tid & 31u;
   if (col >= cols) return;
-  uint begin = csc_col_ptr[col], end = csc_col_ptr[col + 1];
-  uint len = end - begin;
-  if (len <= 1 || len > 1024) return;
-  uint n2 = 1u << (32u - clz(len - 1u));
-  for (uint i = tid; i < n2; i += 256) {
-    s_row[i] = i < len ? csc_row_idx[begin + i] : 0xffffffffu;
-    s_val[i] = i < len ? csc_val[begin + i] : 0.0f;
+  uint begin = csc_col_ptr[col], len = csc_col_ptr[col + 1] - begin;
+  if (len <= 1 || len > 32) return;
+  uint2 value = lane < len ? uint2(csc_row_idx[begin + lane], as_type<uint>(csc_val[begin + lane]))
+                           : uint2(0xffffffffu, 0u);
+  for (uint k = 2; k <= 32; k <<= 1) for (uint j = k >> 1; j; j >>= 1) {
+    uint2 peer = simd_shuffle_xor(value, ushort(j));
+    bool take_min = ((lane & k) == 0) == ((lane & j) == 0);
+    if (take_min ? peer.x < value.x : peer.x > value.x) value = peer;
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint k = 2; k <= n2; k <<= 1) {
-    for (uint j = k >> 1; j > 0; j >>= 1) {
-      for (uint i = tid; i < n2; i += 256) {
-        uint ixj = i ^ j;
-        if (ixj > i) {
-          bool asc = (i & k) == 0;
-          bool swap_pair = asc ? (s_row[i] > s_row[ixj]) : (s_row[i] < s_row[ixj]);
-          if (swap_pair) {
-            uint tr = s_row[i]; s_row[i] = s_row[ixj]; s_row[ixj] = tr;
-            float tv = s_val[i]; s_val[i] = s_val[ixj]; s_val[ixj] = tv;
-          }
-        }
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-  }
-  for (uint i = tid; i < len; i += 256) {
-    csc_row_idx[begin + i] = s_row[i];
-    csc_val[begin + i] = s_val[i];
+  if (lane < len) {
+    csc_row_idx[begin + lane] = value.x;
+    csc_val[begin + lane] = as_type<float>(value.y);
   }
 }
 
-struct CscMergeParams { uint begin, len, width, padding; };
-
+// Longer columns require max(ceil(log2(len)) - 8, 0) merges. Start
+// odd-length sequences in scratch so the last pass lands in CSC.
 kernel void csc_sort_blocks_256(device uint* row_idx [[buffer(0)]],
                                 device float* val [[buffer(1)]],
-                                constant CscMergeParams& p [[buffer(2)]],
+                                device uint* tmp_row [[buffer(2)]],
+                                device float* tmp_val [[buffer(3)]],
+                                device const CscSortTile* tiles [[buffer(4)]],
                                 uint block [[threadgroup_position_in_grid]],
                                 uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup uint s_row[256];
-  threadgroup float s_val[256];
-  uint idx = block * 256 + tid;
-  s_row[tid] = idx < p.len ? row_idx[p.begin + idx] : 0xffffffffu;
-  s_val[tid] = idx < p.len ? val[p.begin + idx] : 0.0f;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint k = 2; k <= 256; k <<= 1) {
-    for (uint j = k >> 1; j > 0; j >>= 1) {
-      uint ixj = tid ^ j;
-      if (ixj > tid) {
-        bool asc = (tid & k) == 0;
-        bool swap_pair = asc ? (s_row[tid] > s_row[ixj]) : (s_row[tid] < s_row[ixj]);
-        if (swap_pair) {
-          uint tr = s_row[tid]; s_row[tid] = s_row[ixj]; s_row[ixj] = tr;
-          float tv = s_val[tid]; s_val[tid] = s_val[ixj]; s_val[ixj] = tv;
-        }
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+  CscSortTile p = tiles[block];
+  threadgroup uint2 values[256];
+  uint idx = p.offset + tid;
+  uint2 value = idx < p.len ? uint2(row_idx[p.begin + idx], as_type<uint>(val[p.begin + idx])) :
+                              uint2(0xffffffffu, 0u);
+  for (uint k = 2; k <= 256; k <<= 1) for (uint j = k >> 1; j; j >>= 1) {
+    uint2 peer = bitonic_peer(value, values, tid, j);
+    bool take_min = ((tid & k) == 0) == ((tid & j) == 0);
+    if (take_min ? peer.x < value.x : peer.x > value.x) value = peer;
   }
   if (idx < p.len) {
-    row_idx[p.begin + idx] = s_row[tid];
-    val[p.begin + idx] = s_val[tid];
+    bool odd = p.len > 256 && (clz(p.len - 1u) & 1u);
+    uint dest = (odd ? p.scratch : p.begin) + idx;
+    (odd ? tmp_row : row_idx)[dest] = value.x;
+    (odd ? tmp_val : val)[dest] = as_type<float>(value.y);
   }
 }
 
-kernel void csc_merge_pass(device const uint* in_row [[buffer(0)]],
-                           device const float* in_val [[buffer(1)]],
-                           device uint* out_row [[buffer(2)]],
-                           device float* out_val [[buffer(3)]],
-                           constant CscMergeParams& p [[buffer(4)]],
-                           uint pos [[thread_position_in_grid]]) {
-  if (pos >= p.len) return;
-  uint pair_base = (pos / (2 * p.width)) * (2 * p.width);
-  uint mid = min(pair_base + p.width, p.len);
-  uint end = min(pair_base + 2 * p.width, p.len);
+kernel void csc_merge_pass(device uint* row_idx [[buffer(0)]],
+                           device float* val [[buffer(1)]],
+                           device uint* tmp_row [[buffer(2)]],
+                           device float* tmp_val [[buffer(3)]],
+                           device const CscSortTile* tiles [[buffer(4)]],
+                           constant uint& width [[buffer(5)]],
+                           uint block [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]]) {
+  CscSortTile p = tiles[block];
+  uint pos = p.offset + tid;
+  if (pos >= p.len || width >= p.len) return;
+  bool from_tmp = (clz(p.len - 1u) ^ ctz(width)) & 1u;
+  device const uint* in_row = from_tmp ? tmp_row + p.scratch : row_idx + p.begin;
+  device const float* in_val = from_tmp ? tmp_val + p.scratch : val + p.begin;
+  device uint* out_row = from_tmp ? row_idx + p.begin : tmp_row + p.scratch;
+  device float* out_val = from_tmp ? val + p.begin : tmp_val + p.scratch;
+  uint pair_base = pos & ~(2u * width - 1u);
+  uint mid = pair_base + min(width, p.len - pair_base);
+  uint end = mid + min(width, p.len - mid);
   if (mid >= end) {
-    out_row[pos] = in_row[p.begin + pos];
-    out_val[pos] = in_val[p.begin + pos];
+    out_row[pos] = in_row[pos];
+    out_val[pos] = in_val[pos];
     return;
   }
   uint local = pos - pair_base;
@@ -412,28 +432,17 @@ kernel void csc_merge_pass(device const uint* in_row [[buffer(0)]],
   while (lo < hi) {
     uint i = lo + ((hi - lo) >> 1);
     uint j = local - i;
-    if (j > 0 && i < len_a && in_row[p.begin + mid + j - 1] > in_row[p.begin + pair_base + i]) {
+    if (j > 0 && i < len_a && in_row[mid + j - 1] > in_row[pair_base + i]) {
       lo = i + 1;
     } else {
       hi = i;
     }
   }
   uint i = lo, j = local - lo;
-  bool take_a = j >= len_b || (i < len_a && in_row[p.begin + pair_base + i] < in_row[p.begin + mid + j]);
-  uint src = p.begin + (take_a ? pair_base + i : mid + j);
+  bool take_a = j >= len_b || (i < len_a && in_row[pair_base + i] < in_row[mid + j]);
+  uint src = (take_a ? pair_base + i : mid + j);
   out_row[pos] = in_row[src];
   out_val[pos] = in_val[src];
-}
-
-kernel void csc_copy_back(device const uint* src_row [[buffer(0)]],
-                          device const float* src_val [[buffer(1)]],
-                          device uint* dst_row [[buffer(2)]],
-                          device float* dst_val [[buffer(3)]],
-                          constant CscMergeParams& p [[buffer(4)]],
-                          uint pos [[thread_position_in_grid]]) {
-  if (pos >= p.len) return;
-  dst_row[p.begin + pos] = src_row[pos];
-  dst_val[p.begin + pos] = src_val[pos];
 }
 
 // Categorical validation & bin counts on CSR nonzeros.
@@ -467,32 +476,8 @@ kernel void sparse_quantize_csr(device const uint* csr_col_idx [[buffer(0)]],
                                 uint e [[thread_position_in_grid]]) {
   if (e >= p.nnz) return;
   uint col = csr_col_idx[e];
-  float value = csr_val[e];
-  if (categorical[col]) {
-    uint bin = 0xffffffffu;
-    if (!isnan(value) && counts[col]) {
-      float code = float(int(value));
-      auto column = cuts + ulong(col) * p.bins;
-      uint candidate = uint(max(code, 0.0f));
-      if (candidate < counts[col] && fp32_equal(column[candidate], code)) bin = candidate;
-      else {
-        uint lo = 0, hi = counts[col];
-        while (lo < hi) {
-          uint mid = lo + (hi - lo) / 2;
-          if (fp32_less(column[mid], code)) lo = mid + 1; else hi = mid;
-        }
-        bin = min(lo, counts[col] - 1);
-      }
-    }
-    store_bin(csr_bins, e, bin, p.bins);
-    return;
-  }
-  uint lo = 0, hi = counts[col];
-  while (lo < hi) {
-    uint mid = lo + (hi - lo) / 2;
-    if (fp32_greater_equal(value, cuts[ulong(col) * p.bins + mid])) lo = mid + 1; else hi = mid;
-  }
-  store_bin(csr_bins, e, isnan(value) || counts[col] == 0 ? 0xffffffffu : min(lo, counts[col] - 1), p.bins);
+  uint bin = quantize_bin(csr_val[e], cuts + ulong(col) * p.bins, counts[col], categorical[col] != 0);
+  store_bin(csr_bins, e, bin, p.bins);
 }
 
 // Decode quantized CSR bins back into CSR values (for QuantileDMatrix on sparse storage).
@@ -522,6 +507,47 @@ kernel void sparse_fill_nan(device float* dense [[buffer(0)]],
                             constant ulong& total [[buffer(1)]],
                             uint idx [[thread_position_in_grid]]) {
   if (ulong(idx) < total) dense[idx] = NAN;
+}
+
+// sparse_fill_nan initializes every slot to NAN. An exchange both
+// writes the value and detects duplicates without racing another row.
+// The host discards the whole result on collision or invalid input.
+kernel void sparse_materialize_checked(device const uint* ptr [[buffer(0)]],
+                                       device const uint* idx [[buffer(1)]],
+                                       device const float* values [[buffer(2)]],
+                                       device atomic_uint* invalid [[buffer(3)]],
+                                       device atomic_uint* output [[buffer(4)]],
+                                       constant SparseParams& p [[buffer(5)]],
+                                       uint block [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]]) {
+  bool parallel = p.flags & kSparseParallelRows;
+  bool coo = p.flags & kSparseCoordinate;
+  uint id = parallel ? block : block * 256u + tid;
+  if (id >= (coo ? p.nnz : p.rows)) return;
+  uint row = coo ? ptr[id] : id;
+  uint begin = coo ? id : ptr[id], end = coo ? id + 1u : ptr[id + 1];
+  if (row >= p.rows || begin > end || end > p.nnz) {
+    atomic_store_explicit(invalid, 1u, memory_order_relaxed);
+    return;
+  }
+  for (uint i = begin + (parallel ? tid : 0u); i < end; i += parallel ? 256u : 1u) {
+    uint col = idx[i];
+    float v = values[i];
+    bool skip = isnan(v) || fp32_equal(v, p.missing);
+    if (col >= p.cols || (!skip && isinf(v))) {
+      atomic_store_explicit(invalid, 1u, memory_order_relaxed);
+      continue;
+    }
+    // COO sums duplicate values before filtering the result, so even
+    // a missing value must occupy its coordinate. Use a distinct NaN
+    // payload to distinguish that case from a never-written slot.
+    if (skip && !coo) continue;
+    uint bits = skip ? (as_type<uint>(NAN) ^ 1u) : as_type<uint>(v);
+    uint offset = p.flags & kSparseTranspose ? col * p.rows + row : row * p.cols + col;
+    uint prior = atomic_exchange_explicit(output + offset, bits, memory_order_relaxed);
+    if (prior != as_type<uint>(NAN))
+      atomic_store_explicit(invalid, 1u, memory_order_relaxed);
+  }
 }
 
 kernel void sparse_scatter_dense(device const uint* csr_row_ptr [[buffer(0)]],
@@ -559,16 +585,6 @@ kernel void sparse_scatter_dense_bins(device const uint* csr_row_ptr [[buffer(0)
 }
 
 // GPU CSR row slicing (preserves CSR values and optional quantized csr_bins).
-kernel void sparse_slice_counts(device const uint* parent_row_ptr [[buffer(0)]],
-                                device const int* slice_indices [[buffer(1)]],
-                                device uint* out_counts [[buffer(2)]],
-                                constant uint& slice_rows [[buffer(3)]],
-                                uint i [[thread_position_in_grid]]) {
-  if (i >= slice_rows) return;
-  uint src = uint(slice_indices[i]);
-  out_counts[i] = parent_row_ptr[src + 1] - parent_row_ptr[src];
-}
-
 kernel void sparse_slice_scatter(device const uint* parent_row_ptr [[buffer(0)]],
                                  device const uint* parent_col_idx [[buffer(1)]],
                                  device const float* parent_val [[buffer(2)]],
@@ -640,65 +656,20 @@ kernel void sketch_csc_blocks(device const uint* csc_col_ptr [[buffer(0)]],
   uint col_begin = csc_col_ptr[feature], col_end = csc_col_ptr[feature + 1];
   uint col_len = col_end - col_begin;
 
-  float2 local[4];
-  bool valid[4];
-  uint count = 0, nonmissing = 0;
-  float first = 0, last = 0;
-  for (uint i = 0; i < 4; ++i) {
-    uint k = local_tile * 128 + lane * 4 + i;
-    float value = k < col_len ? csc_val[col_begin + k] : NAN;
-    float weight = k < col_len ? weights[csc_row_idx[col_begin + k]] : 0.0f;
-    nonmissing += !isnan(value);
-    valid[i] = !isnan(value) && (as_type<uint>(weight) & 0x7fffffffu) != 0;
-    local[i] = float2(value, weight);
-    if (valid[i]) {
-      if (!count) first = value;
-      last = value;
-      ++count;
-    }
-  }
-  uint mask = simd_sum(uint(count != 0) << lane);
-  uint before = mask & ((1u << lane) - 1u);
-  uint previous_lane = before ? 31u - clz(before) : 0u;
-  float previous = simd_shuffle(last, previous_lane);
-  bool have_previous = before != 0;
-  uint offset = simd_prefix_exclusive_sum(count), runs = 0, element = 0;
-  ulong output = ulong(tile) * 128 + offset;
-  for (uint i = 0; i < 4; ++i) if (valid[i]) {
-    temp_values[output + element++] = local[i];
-    runs += !have_previous || !fp32_equal(local[i].x, previous);
-    previous = local[i].x;
-    have_previous = true;
-  }
-  uint total = simd_sum(count), total_nonmissing = simd_sum(nonmissing), total_runs = simd_sum(runs);
-  uint first_lane = mask ? 31u - clz(mask & (~mask + 1u)) : 0u;
-  uint last_lane = mask ? 31u - clz(mask) : 0u;
-  float first_value = simd_shuffle(first, first_lane), last_value = simd_shuffle(last, last_lane);
-  if (!lane) blocks[tile] = SketchInputBlock{total, total_nonmissing, total_runs, 0, first_value, last_value, 0, 0};
+  sketch_input_tile(csc_val + col_begin, weights, csc_row_idx + col_begin, local_tile * 128,
+                    col_len, 1, p.unit_weights, temp_values + ulong(tile) * 128,
+                    blocks + tile, lane);
 }
 
 kernel void sketch_csc_offsets(device const uint* col_tile_offsets [[buffer(0)]],
                                device SketchInputBlock* blocks [[buffer(1)]],
                                device SketchStats* stats [[buffer(2)]],
                                constant SketchCscParams& p [[buffer(3)]],
-                               uint feature [[thread_position_in_grid]]) {
-  if (feature >= p.cols) return;
-  uint t_begin = col_tile_offsets[feature], t_end = col_tile_offsets[feature + 1];
-  SketchStats result{};
-  bool have_last = false;
-  float last = 0;
-  for (uint tile = t_begin; tile < t_end; ++tile) {
-    auto block = blocks[tile];
-    block.offset = result.elements;
-    block.run_offset = result.runs;
-    block.continued = block.elements && have_last && fp32_equal(block.first, last);
-    result.elements += block.elements;
-    result.nonmissing += block.nonmissing;
-    result.runs += block.runs - block.continued;
-    if (block.elements) { have_last = true; last = block.last; }
-    blocks[tile] = block;
-  }
-  stats[feature] = result;
+                               uint feature [[threadgroup_position_in_grid]],
+                               uint lane [[thread_index_in_threadgroup]]) {
+  uint begin = col_tile_offsets[feature];
+  sketch_column_offsets(blocks + begin, col_tile_offsets[feature + 1] - begin,
+                        p.unit_weights, stats + feature, lane);
 }
 
 kernel void sketch_csc_compact(device const uint* csc_col_ptr [[buffer(0)]],
@@ -718,32 +689,17 @@ kernel void sketch_csc_compact(device const uint* csc_col_ptr [[buffer(0)]],
   uint feature = tile_map[tile].x;
   ulong column = ulong(csc_col_ptr[feature]);
   auto source = temp_values + ulong(tile) * 128;
-  bool new_run[4];
-  float2 local[4];
-  uint runs = 0;
-  for (uint i = 0; i < 4; ++i) {
-    uint index = lane * 4 + i;
-    local[i] = index < block.elements ? source[index] : float2(0);
-    new_run[i] = index < block.elements && (index ? !fp32_equal(local[i].x, source[index - 1].x) : !block.continued);
-    runs += new_run[i];
-  }
-  uint run_offset = block.run_offset + simd_prefix_exclusive_sum(runs);
-  for (uint i = 0; i < 4; ++i) {
-    uint index = lane * 4 + i;
-    if (index >= block.elements) continue;
-    compact[column + block.offset + index] = local[i];
-    if (new_run[i]) starts[column + run_offset++] = block.offset + index;
-  }
+  if (p.unit_weights) sketch_unit_tile(source, block, compact + column, lane);
+  else sketch_compact_tile(source, block, compact + column, starts + column, lane);
 }
 
 kernel void sketch_csc_runs(device const uint* csc_col_ptr [[buffer(0)]],
-                            device const uint* col_tile_offsets [[buffer(1)]],
-                            device const uint2* tile_map [[buffer(2)]],
-                            device const float2* compact [[buffer(3)]],
-                            device const uint* starts [[buffer(4)]],
-                            device const SketchStats* stats [[buffer(5)]],
-                            device float2* queue [[buffer(6)]],
-                            constant SketchCscParams& p [[buffer(7)]],
+                            device const uint2* tile_map [[buffer(1)]],
+                            device const float2* compact [[buffer(2)]],
+                            device const uint* starts [[buffer(3)]],
+                            device const SketchStats* stats [[buffer(4)]],
+                            device float2* queue [[buffer(5)]],
+                            constant SketchCscParams& p [[buffer(6)]],
                             uint gid [[thread_position_in_grid]]) {
   uint tile = gid / 128;
   uint local_run = gid % 128;
@@ -751,13 +707,7 @@ kernel void sketch_csc_runs(device const uint* csc_col_ptr [[buffer(0)]],
   uint2 info = tile_map[tile];
   uint feature = info.x;
   uint run_idx = info.y * 128 + local_run;
-  uint total_runs = stats[feature].runs;
-  if (run_idx >= total_runs) return;
+  if (run_idx >= stats[feature].runs) return;
   ulong column = ulong(csc_col_ptr[feature]);
-  uint begin = starts[column + run_idx];
-  uint end = run_idx + 1 < total_runs ? starts[column + run_idx + 1] : stats[feature].elements;
-  float2 value = compact[column + begin];
-  if (p.unit_weights) value.y = float(min(end - begin, 1u << 24));
-  else for (uint i = begin + 1; i < end; ++i) value.y = sketch_add(value.y, compact[column + i].y);
-  queue[column + run_idx] = value;
+  queue[column + run_idx] = sketch_weighted_run(compact + column, starts + column, stats[feature], run_idx);
 }

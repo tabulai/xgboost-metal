@@ -80,7 +80,16 @@ inline HistogramWork histogram_work(device const HistTask* tasks, constant HistP
       group = block / tiles;
       tile = block - group * tiles;
     }
-    task = tasks[tile];
+    // A nonsampled root has one contiguous range and no parent. Its
+    // single output group leaves padding1 free to carry the tile width.
+    if (p.tasks & kHistogramDirectRoot) {
+      uint begin = tile * p.padding1;
+      uint tags = (tile == 0 ? kHistogramFirstTileTag : 0u) |
+                  (p.rows <= p.padding1 ? kHistogramSingleOwnerTag : 0u);
+      task = HistTask{begin, begin + min(p.padding1, p.rows - begin), tags, 0};
+    } else {
+      task = tasks[tile];
+    }
     feature = group * p.padding0;
   } else {
     task = tasks[block];
@@ -141,6 +150,10 @@ struct HistogramSlice {
   bool single;
 };
 
+inline uint histogram_row(device const uint* ids, constant HistParams& p, uint index) {
+  return (p.tasks & kHistogramDirectRoot) ? index : ids[index];
+}
+
 template <bool CertI32> struct HistogramFirstBinSum { using Type = ulong2; };
 template <> struct HistogramFirstBinSum<true> { using Type = uint2; };
 
@@ -151,6 +164,69 @@ inline void histogram_publish_bin(device atomic_uint* hist, ulong offset, long2 
     add64(hist + offset, value.x);
     add64(hist + offset + 2, value.y);
   }
+}
+
+// With a certified H = |G|, accumulate positive and negative gradients
+// separately. Each row contributes to just one 64-bit sum. Combining them
+// after the barrier recovers both statistics, including cancellation.
+inline void histogram_add_signed(threadgroup atomic_uint* dst, long g) {
+  add64(dst + (g < 0 ? 2u : 0u), g);
+}
+// The four packed features are independent. Issue all low halves before
+// consuming the returned words to propagate their individual carries.
+template <bool SkipZero>
+inline void histogram_add_side4(threadgroup atomic_uint* local, uint word, uint bins, uint side, ulong amount) {
+  uint4 codes = uint4(as_type<uchar4>(word));
+  uint4 idx = (codes + uint4(0, 1, 2, 3) * bins) * 4u + side;
+  uint2 bits = as_type<uint2>(amount);
+  uint4 old(0);
+  #pragma unroll
+  for (uint f = 0; f < 4; ++f)
+    if (!SkipZero || codes[f])
+      old[f] = atomic_fetch_add_explicit(local + idx[f], bits.x, memory_order_relaxed);
+  #pragma unroll
+  for (uint f = 0; f < 4; ++f)
+    if (!SkipZero || codes[f])
+      atomic_fetch_add_explicit(local + idx[f] + 1, bits.y + uint(old[f] + bits.x < old[f]), memory_order_relaxed);
+}
+template <bool SkipZero>
+inline void histogram_add_signed4(threadgroup atomic_uint* local, uint word, uint bins, long gradient) {
+  histogram_add_side4<SkipZero>(local, word, bins, gradient < 0 ? 2u : 0u, as_type<ulong>(gradient));
+}
+
+// Keep all four features in one loop even when only some lanes see
+// missing values. An absent lane adds zero to a lane-dependent slot,
+// avoiding the otherwise heavily contended zero-bin address.
+inline void histogram_masked_unit4(threadgroup atomic_uint* local, threadgroup atomic_uint* counts,
+                                    thread ulong2* missing, uint word, uint absent, ulong bits, uint tid) {
+  uint4 valid = 1u - ((uint4(absent) >> uint4(0, 1, 2, 3)) & 1u);
+  uint4 code = select(uint4(tid & 255u), uint4(as_type<uchar4>(word)), valid != 0u);
+  uint4 idx = code + uint4(0, 256, 512, 768);
+  uint4 lo = uint(bits) & (0u - valid), hi = uint(bits >> 32) & (0u - valid);
+  uint4 old;
+  #pragma unroll
+  for (uint f = 0; f < 4; ++f)
+    old[f] = atomic_fetch_add_explicit(local + 2u * idx[f], lo[f], memory_order_relaxed);
+  #pragma unroll
+  for (uint f = 0; f < 4; ++f) {
+    uint carry = uint(old[f] + lo[f] < old[f]);
+    atomic_fetch_add_explicit(local + 2u * idx[f] + 1u, hi[f] + carry, memory_order_relaxed);
+    atomic_fetch_add_explicit(counts + idx[f], valid[f], memory_order_relaxed);
+    missing[f] += ulong2(valid[f] ? 0ul : bits, 1u - valid[f]);
+  }
+}
+
+inline long2 histogram_signed_pair(threadgroup atomic_uint* src, bool doubled = false) {
+  ulong positive = as_type<ulong>(load64(src));
+  ulong negative = as_type<ulong>(load64(src + 2));
+  if (doubled) {
+    // Store H+G and H-G, one of which vanishes except on floored rows.
+    // Their sum is 2H. An unsigned shift recovers H exactly since
+    // the certificate guarantees 0 <= sum(H) < 2^63.
+    ulong h = (positive + negative) >> 1;
+    return as_type<long2>(ulong2(positive - h, h));
+  }
+  return as_type<long2>(ulong2(positive + negative, positive - negative));
 }
 
 template <bool CertI32, bool AbsHess = false>
@@ -164,21 +240,12 @@ inline void histogram_packed_nonzero(device const uint* words, device const uint
   ulong packed_base = ulong(word_group / chunk) * p.rows * chunk + word_group % chunk;
   device const long2* group_grads = gradients + ulong(p.group) * p.rows;
   for (uint i = slice.begin + tid; i < slice.end; i += threads) {
-    uint row = row_ids[i];
+    uint row = histogram_row(row_ids, p, i);
     uint word = words[packed_base + ulong(row) * chunk];
     if (!word) continue;
     if (AbsHess && !CertI32) {
       long gx = reinterpret_cast<device const long*>(group_grads + row)[0];
-      bool neg = gx < 0;
-      long ng = neg ? as_type<long>(0ul - as_type<ulong>(gx)) : 0;
-      #pragma unroll
-      for (uint f = 0; f < 4; ++f, word >>= 8) {
-        uint bin = word & 255u;
-        if (!bin) continue;
-        uint offset = (f * p.bins + bin) * 4u;
-        add64(local + offset, gx);
-        if (neg) add64(local + offset + 2, ng);
-      }
+      histogram_add_signed4<true>(local, word, p.bins, gx);
     } else {
       long2 value = group_grads[row];
       uint2 shifted(uint(value.x >> shift_g), uint(value.y >> shift_h));
@@ -216,10 +283,7 @@ inline void histogram_packed_nonzero(device const uint* words, device const uint
         value = long2(as_type<long>(as_type<ulong>(long(as_type<int>(g))) << shift_g),
                       as_type<long>(as_type<ulong>(long(as_type<int>(h))) << shift_h));
       } else if (AbsHess) {
-        long g = load64(local + offset);
-        long nsum = load64(local + offset + 2);
-        long h = as_type<long>(as_type<ulong>(g) + (as_type<ulong>(nsum) << 1));
-        value = long2(g, h);
+        value = histogram_signed_pair(local + offset);
         sum += as_type<ulong2>(value);
       } else {
         value = long2(load64(local + offset), load64(local + offset + 2));
@@ -322,11 +386,17 @@ inline void histogram_tiled_body(device const ushort* bins, device const uint* r
   BinSum bin_sums[MaxFeatures];
   for (uint f = 0; f < MaxFeatures; ++f) bin_sums[f] = BinSum(0);
   if (Packed == 1 && !Missing && !Present && !FirstBin && !CertI32 && MaxFeatures == 4 &&
-      features == 4 && p.bins == 256 && (Unit || !AbsHess)) {
+      features == 4 && p.bins == 256) {
     device const long2* group_grads = gradients + ulong(p.group + block.y) * p.rows;
-    if (Unit) {
+    if (AbsHess) {
       for (uint i = slice.begin + tid; i < slice.end; i += threads) {
-        uint row = row_ids[i];
+        uint row = histogram_row(row_ids, p, i);
+        uint word = words[packed_base + ulong(row) * packed_stride];
+        histogram_add_signed4<false>(local, word, 256u, group_grads[row].x);
+      }
+    } else if (Unit) {
+      for (uint i = slice.begin + tid; i < slice.end; i += threads) {
+        uint row = histogram_row(row_ids, p, i);
         uint word = words[packed_base + ulong(row) * packed_stride];
         ulong bits = as_type<ulong>(reinterpret_cast<device const long*>(group_grads + row)[0]);
         uint lo = uint(bits), hi = uint(bits >> 32);
@@ -349,38 +419,42 @@ inline void histogram_tiled_body(device const ushort* bins, device const uint* r
       }
     } else {
       for (uint i = slice.begin + tid; i < slice.end; i += threads) {
-        uint row = row_ids[i];
+        uint row = histogram_row(row_ids, p, i);
         uint word = words[packed_base + ulong(row) * packed_stride];
-        long2 val = group_grads[row];
-        ulong gb = as_type<ulong>(val.x), hb = as_type<ulong>(val.y);
-        uint glo = uint(gb), ghi = uint(gb >> 32), hlo = uint(hb), hhi = uint(hb >> 32);
-        uint o0 = (word & 255u) * 4u;
-        uint o1 = (256u + ((word >> 8) & 255u)) * 4u;
-        uint o2 = (512u + ((word >> 16) & 255u)) * 4u;
-        uint o3 = (768u + (word >> 24)) * 4u;
-        uint og0 = atomic_fetch_add_explicit(local + o0, glo, memory_order_relaxed);
-        uint oh0 = atomic_fetch_add_explicit(local + o0 + 2u, hlo, memory_order_relaxed);
-        uint og1 = atomic_fetch_add_explicit(local + o1, glo, memory_order_relaxed);
-        uint oh1 = atomic_fetch_add_explicit(local + o1 + 2u, hlo, memory_order_relaxed);
-        uint og2 = atomic_fetch_add_explicit(local + o2, glo, memory_order_relaxed);
-        uint oh2 = atomic_fetch_add_explicit(local + o2 + 2u, hlo, memory_order_relaxed);
-        uint og3 = atomic_fetch_add_explicit(local + o3, glo, memory_order_relaxed);
-        uint oh3 = atomic_fetch_add_explicit(local + o3 + 2u, hlo, memory_order_relaxed);
-        atomic_fetch_add_explicit(local + o0 + 1u, ghi + uint(og0 + glo < og0), memory_order_relaxed);
-        atomic_fetch_add_explicit(local + o0 + 3u, hhi + uint(oh0 + hlo < oh0), memory_order_relaxed);
-        atomic_fetch_add_explicit(local + o1 + 1u, ghi + uint(og1 + glo < og1), memory_order_relaxed);
-        atomic_fetch_add_explicit(local + o1 + 3u, hhi + uint(oh1 + hlo < oh1), memory_order_relaxed);
-        atomic_fetch_add_explicit(local + o2 + 1u, ghi + uint(og2 + glo < og2), memory_order_relaxed);
-        atomic_fetch_add_explicit(local + o2 + 3u, hhi + uint(oh2 + hlo < oh2), memory_order_relaxed);
-        atomic_fetch_add_explicit(local + o3 + 1u, ghi + uint(og3 + glo < og3), memory_order_relaxed);
-        atomic_fetch_add_explicit(local + o3 + 3u, hhi + uint(oh3 + hlo < oh3), memory_order_relaxed);
+        // Consecutive bins occupy consecutive banks. Process the low
+        // words of all four features before consuming their carry bits.
+        uint4 pair = as_type<uint4>(group_grads[row]);
+        uint4 idx = uint4(as_type<uchar4>(word)) + uint4(0, 256, 512, 768);
+        uint4 og, oh;
+        #pragma unroll
+        for (uint f = 0; f < 4; ++f) {
+          og[f] = atomic_fetch_add_explicit(local + idx[f], pair.x, memory_order_relaxed);
+          oh[f] = atomic_fetch_add_explicit(local + 1024 + idx[f], pair.z, memory_order_relaxed);
+        }
+        #pragma unroll
+        for (uint f = 0; f < 4; ++f) {
+          uint g = pair.y + uint(og[f] + pair.x < og[f]);
+          uint h = pair.w + uint(oh[f] + pair.z < oh[f]);
+          atomic_fetch_add_explicit(local + 2048 + idx[f], g, memory_order_relaxed);
+          atomic_fetch_add_explicit(local + 3072 + idx[f], h, memory_order_relaxed);
+        }
       }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint bin = tid; bin < 1024; bin += threads) {
+        uint gl = atomic_load_explicit(local + bin, memory_order_relaxed);
+        uint hl = atomic_load_explicit(local + bin + 1024, memory_order_relaxed);
+        uint gh = atomic_load_explicit(local + bin + 2048, memory_order_relaxed);
+        uint hh = atomic_load_explicit(local + bin + 3072, memory_order_relaxed);
+        auto value = as_type<long2>(uint4(gl, gh, hl, hh));
+        histogram_publish_bin(hist, global_begin + (bin + (bin >> 8)) * 4u, value, slice.single);
+      }
+      return;
     }
   } else if (Packed == 1 && !Missing && !Present && !FirstBin && !CertI32 && MaxFeatures == 8 &&
              Unit && features == 8 && p.bins == 256 && (packed_stride & 1u) == 0u) {
     device const long2* group_grads = gradients + ulong(p.group + block.y) * p.rows;
     for (uint i = slice.begin + tid; i < slice.end; i += threads) {
-      uint row = row_ids[i];
+      uint row = histogram_row(row_ids, p, i);
       uint2 pair = *reinterpret_cast<device const uint2*>(words + packed_base + ulong(row) * packed_stride);
       ulong bits = as_type<ulong>(reinterpret_cast<device const long*>(group_grads + row)[0]);
       uint lo = uint(bits), hi = uint(bits >> 32);
@@ -421,44 +495,14 @@ inline void histogram_tiled_body(device const ushort* bins, device const uint* r
              Unit && features == 4 && p.bins == 256) {
     device const long2* group_grads = gradients + ulong(p.group + block.y) * p.rows;
     for (uint i = slice.begin + tid; i < slice.end; i += threads) {
-      uint row = row_ids[i];
+      uint row = histogram_row(row_ids, p, i);
       uint absent = (uint(bins[mask_base + row]) >> mask_shift) & 15u;
       uint word = words[packed_base + ulong(row) * packed_stride];
       ulong bits = as_type<ulong>(reinterpret_cast<device const long*>(group_grads + row)[0]);
-      uint lo = uint(bits), hi = uint(bits >> 32);
-      if (absent == 0u) {
-        uint b0 = word & 255u;
-        uint b1 = 256u + ((word >> 8) & 255u);
-        uint b2 = 512u + ((word >> 16) & 255u);
-        uint b3 = 768u + (word >> 24);
-        uint o0 = atomic_fetch_add_explicit(local + b0 * 2u, lo, memory_order_relaxed);
-        uint o1 = atomic_fetch_add_explicit(local + b1 * 2u, lo, memory_order_relaxed);
-        uint o2 = atomic_fetch_add_explicit(local + b2 * 2u, lo, memory_order_relaxed);
-        uint o3 = atomic_fetch_add_explicit(local + b3 * 2u, lo, memory_order_relaxed);
-        atomic_fetch_add_explicit(local + b0 * 2u + 1u, hi + uint(o0 + lo < o0), memory_order_relaxed);
-        atomic_fetch_add_explicit(local + b1 * 2u + 1u, hi + uint(o1 + lo < o1), memory_order_relaxed);
-        atomic_fetch_add_explicit(local + b2 * 2u + 1u, hi + uint(o2 + lo < o2), memory_order_relaxed);
-        atomic_fetch_add_explicit(local + b3 * 2u + 1u, hi + uint(o3 + lo < o3), memory_order_relaxed);
-        atomic_fetch_add_explicit(counts + b0, 1u, memory_order_relaxed);
-        atomic_fetch_add_explicit(counts + b1, 1u, memory_order_relaxed);
-        atomic_fetch_add_explicit(counts + b2, 1u, memory_order_relaxed);
-        atomic_fetch_add_explicit(counts + b3, 1u, memory_order_relaxed);
-      } else {
-        #pragma unroll
-        for (uint f = 0; f < 4u; ++f) {
-          if ((absent >> f) & 1u) {
-            missing[f] += ulong2(bits, 1ul);
-          } else {
-            uint b = f * 256u + ((word >> (8u * f)) & 255u);
-            uint o = atomic_fetch_add_explicit(local + b * 2u, lo, memory_order_relaxed);
-            atomic_fetch_add_explicit(local + b * 2u + 1u, hi + uint(o + lo < o), memory_order_relaxed);
-            atomic_fetch_add_explicit(counts + b, 1u, memory_order_relaxed);
-          }
-        }
-      }
+      histogram_masked_unit4(local, counts, missing, word, absent, bits, tid);
     }
   } else for (uint i = slice.begin + tid; i < slice.end; i += threads) {
-    uint row = row_ids[i];
+    uint row = histogram_row(row_ids, p, i);
     uint codes[MaxFeatures];
     uint absent = 0;
     if (masked) {
@@ -511,7 +555,8 @@ inline void histogram_tiled_body(device const ushort* bins, device const uint* r
     BinSum first_contribution(0);
     if (FirstBin) {
       if (CertI32) first_contribution = BinSum(sg_bits, Unit ? 1u : sh_bits);
-      else if (AbsHess && !Unit) first_contribution = BinSum(as_type<ulong>(gx_only), as_type<ulong>(ng_only));
+      else if (AbsHess && !Unit) first_contribution = neg_g ? BinSum(0, as_type<ulong>(gx_only)) :
+                                                            BinSum(as_type<ulong>(gx_only), 0);
       else first_contribution = BinSum(as_type<ulong>(value.x), Unit ? 1ul : as_type<ulong>(value.y));
     }
     for (uint f = 0; f < MaxFeatures; ++f) {
@@ -543,8 +588,7 @@ inline void histogram_tiled_body(device const ushort* bins, device const uint* r
         atomic_fetch_add_explicit(counts + f * p.bins + bin, 1u, memory_order_relaxed);
       } else if (AbsHess) {
         uint offset = (f * p.bins + bin) * 4;
-        add64(local + offset, gx_only);
-        if (neg_g) add64(local + offset + 2, ng_only);
+        histogram_add_signed(local + offset, gx_only);
       } else {
         uint offset = (f * p.bins + bin) * 4;
         add64(local + offset, value.x); add64(local + offset + 2, value.y);
@@ -610,13 +654,112 @@ inline void histogram_tiled_body(device const ushort* bins, device const uint* r
       value = long2(load64(local + bin * 2),
                     as_type<long>(ulong(atomic_load_explicit(counts + bin, memory_order_relaxed)) * as_type<ulong>(unit)));
     } else if (AbsHess) {
-      long g = load64(local + bin * 4);
-      long nsum = load64(local + bin * 4 + 2);
-      value = long2(g, as_type<long>(as_type<ulong>(g) + (as_type<ulong>(nsum) << 1)));
+      value = histogram_signed_pair(local + bin * 4);
     } else {
       value = long2(load64(local + bin * 4), load64(local + bin * 4 + 2));
     }
     histogram_publish_bin(hist, offset, value, slice.single);
+  }
+}
+
+// With a constant Hessian, a count can share a 64-bit gradient sum.
+// Reserve enough low bits for *every* row in the tile. The certificate
+// gives the gradient's trailing zeros, and a conservative upper bound on
+// the absolute sum proves any extra left shift is reversible. With no
+// shift the usual modulo-2^64 semantics suffice. Counts cannot carry into G.
+inline uint histogram_count_mask(uint rows, uint zeros, ulong max_g, thread uint& shift) {
+  if (!rows || rows > 65535u) return 0u;
+  uint bits = 32u - clz(rows);
+  shift = bits - min(bits, zeros);
+  uint growth = rows == 1 ? 0u : 32u - clz(rows - 1u);
+  if (shift && shift + growth >= uint(clz(max_g | 1ul))) return 0u;
+  return (1u << bits) - 1u;
+}
+
+// The low half of the unit Hessian is zero. Add only its high half,
+// including on tiles where other groups are updating this bin.
+inline void histogram_publish_count(device atomic_uint* dst, ulong sum, uint mask, uint shift,
+                                     uint unit_hi, bool single) {
+  uint count = uint(sum) & mask;
+  long g = as_type<long>(sum - ulong(count)) >> shift;
+  if (single)
+    *reinterpret_cast<device uint4*>(dst) = uint4(as_type<uint2>(g), 0u, count * unit_hi);
+  else if (count) {
+    add64(dst, g);
+    atomic_fetch_add_explicit(dst + 3, count * unit_hi, memory_order_relaxed);
+  }
+}
+
+template <uint Features, bool Masked>
+inline void histogram_counted_unit(device const ushort* bins, device const uint* row_ids,
+                                   device const long2* gradients, device const float* rounded,
+                                   device atomic_uint* hist,
+                                   constant HistParams& p, HistogramSlice slice,
+                                   uint mask, uint shift, uint unit_hi, uint tid, uint threads,
+                                   threadgroup atomic_uint* local) {
+  constexpr uint length = 256u * Features;
+  uint chunk = p.tasks >> kHistogramPackedShift;
+  uint group = slice.feature >> 2;
+  ulong base = ulong(group / chunk) * p.rows * chunk + group % chunk;
+  auto words = reinterpret_cast<device const uint*>(bins) + base;
+  ulong missing_base = 0;
+  if (Masked) missing_base = packed_missing_plane(p.rows, p.cols, chunk) + ulong(group / chunk) * p.rows;
+  ulong missing[4] = {};
+  for (uint i = slice.begin + tid; i < slice.end; i += threads) {
+    uint row = histogram_row(row_ids, p, i);
+    uint2 pair;
+    if (Features == 8) pair = *reinterpret_cast<device const uint2*>(words + ulong(row) * chunk);
+    else pair.x = words[ulong(row) * chunk];
+    // Identical to quantize_gradients: rint was applied before storing.
+    long g = rounded ? long(rounded[row]) : gradients[row].x;
+    ulong value = (as_type<ulong>(g) << shift) | 1ul;
+    uint4 lo = uint4(uint(value)), hi = uint4(uint(value >> 32));
+    uint4 valid(1u);
+    if (Masked) {
+      uint absent = uint(bins[missing_base + row]) >> (4u * (group % chunk));
+      valid -= (uint4(absent) >> uint4(0, 1, 2, 3)) & 1u;
+      lo &= 0u - valid;
+      hi &= 0u - valid;
+    }
+    // Keep low and high words in separate arrays for contiguous bins.
+    // Send every low half before consuming the resulting carries.
+    uint4 idx[2], old[2];
+    #pragma unroll
+    for (uint k = 0; k < Features / 4; ++k) {
+      uint4 codes = uint4(as_type<uchar4>(pair[k]));
+      if (Masked) codes = select(uint4(tid & 255u), codes, valid != 0u);
+      idx[k] = codes + uint4(0, 256, 512, 768) + k * 1024u;
+      #pragma unroll
+      for (uint f = 0; f < 4; ++f)
+        old[k][f] = atomic_fetch_add_explicit(local + idx[k][f], lo[f], memory_order_relaxed);
+    }
+    #pragma unroll
+    for (uint k = 0; k < Features / 4; ++k) {
+      #pragma unroll
+      for (uint f = 0; f < 4; ++f) {
+        uint carry = uint(old[k][f] + lo[f] < old[k][f]);
+        atomic_fetch_add_explicit(local + length + idx[k][f], hi[f] + carry, memory_order_relaxed);
+        if (Masked && !valid[f]) missing[f] += value;
+      }
+    }
+  }
+  if (Masked) {
+    uint lane = tid & 31u;
+    for (uint f = 0; f < 4; f += 2) {
+      auto sums = histogram_missing_reduce(ulong2(missing[f], missing[f + 1]), lane);
+      if (!lane) {
+        auto dst = hist + slice.global_begin + (f * 257u + 256u) * 4u;
+        histogram_publish_count(dst, sums.x, mask, shift, unit_hi, false);
+        histogram_publish_count(dst + 257u * 4u, sums.y, mask, shift, unit_hi, false);
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint b = tid; b < length; b += threads) {
+    uint lo = atomic_load_explicit(local + b, memory_order_relaxed);
+    uint hi = atomic_load_explicit(local + length + b, memory_order_relaxed);
+    auto dst = hist + slice.global_begin + (b + (b >> 8)) * 4u;
+    histogram_publish_count(dst, as_type<ulong>(uint2(lo, hi)), mask, shift, unit_hi, slice.single);
   }
 }
 
@@ -642,7 +785,9 @@ inline void histogram_tiled(device const ushort* bins, device const uint* row_id
   slice.features = min(min(p.padding0, MaxFeatures), p.cols - work.feature);
   slice.bins_per_feature = p.bins + 1;
   slice.length = slice.features * p.bins;
-  slice.global_begin = ((ulong(work.node) * max(p.padding1, 1u) + block.y) * p.cols + work.feature) *
+  // Only storage is paired. The first-bin correction reads the original node total.
+  uint slot = (p.tasks & kHistogramPairSlots) ? work.node / 2u : work.node;
+  slice.global_begin = ((ulong(slot) * max(p.padding1, 1u) + block.y) * p.cols + work.feature) *
                        slice.bins_per_feature * 4;
   slice.single = work.single;
   GradCert c = reinterpret_cast<device const GradCert*>(scales + p.groups)[p.group + block.y];
@@ -659,6 +804,10 @@ inline void histogram_tiled(device const ushort* bins, device const uint* row_id
   long unit = unit_active ? gradients[ulong(p.group + block.y) * p.rows].y : 0;
   uint shift_g = 0, shift_h = 0;
   bool cert_i32 = false;
+  constexpr bool counted = Unit && !Present && !FirstBin &&
+      ((Packed == 1 && !Missing && (MaxFeatures == 4 || MaxFeatures == 8)) ||
+       (Packed == 2 && Missing && MaxFeatures == 4));
+  uint count_shift = 0, count_mask = 0;
   if (p.tasks & kHistogramCertI32) {
     ulong or_g = (ulong(c.or_g_hi) << 32) | ulong(c.or_g_lo);
     ulong max_g = (ulong(c.max_g_hi) << 32) | ulong(c.max_g_lo);
@@ -668,6 +817,9 @@ inline void histogram_tiled(device const ushort* bins, device const uint* row_id
     bool fit_g = smax_g <= 0x7ffffffful && smax_g * rows_in_task <= 0x7ffffffful;
     if (unit_active) {
       cert_i32 = fit_g;
+      if (counted && slice.features == MaxFeatures && p.bins == 256u &&
+          (MaxFeatures == 4 || !((p.tasks >> kHistogramPackedShift) & 1u)) && uint(unit) == 0u)
+        count_mask = histogram_count_mask(slice.end - slice.begin, shift_g, max_g, count_shift);
     } else {
       ulong or_h = (ulong(c.or_h_hi) << 32) | ulong(c.or_h_lo);
       ulong max_h = (ulong(c.max_h_hi) << 32) | ulong(c.max_h_lo);
@@ -677,7 +829,7 @@ inline void histogram_tiled(device const ushort* bins, device const uint* row_id
       cert_i32 = fit_g && fit_h;
     }
   }
-  uint words_per_bin = cert_i32 ? 2u : (unit_active ? 3u : 4u);
+  uint words_per_bin = (cert_i32 || count_mask) ? 2u : (unit_active ? 3u : 4u);
   if (MaxFeatures == 8 && slice.features > 4 && slice.length * words_per_bin > LocalWords) {
     constexpr uint SubMax = MaxFeatures == 8 ? 4u : MaxFeatures;
     uint total_features = slice.features;
@@ -694,7 +846,8 @@ inline void histogram_tiled(device const ushort* bins, device const uint* row_id
       if (sub > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
       for (uint i = tid; i < sub_slice.length * words_per_bin && i < LocalWords; i += threads)
         atomic_store_explicit(local + i, 0, memory_order_relaxed);
-      if (sub == 0 && work.single) threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+      if ((Missing || Present) && sub == 0 && work.single)
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
       else threadgroup_barrier(mem_flags::mem_threadgroup);
       if (unit_active) {
         histogram_tiled_body<Packed, Missing, Present, true, false, SubMax, FirstBin>(
@@ -710,8 +863,17 @@ inline void histogram_tiled(device const ushort* bins, device const uint* row_id
     reinterpret_cast<device uint4*>(hist)[slice.global_begin / 4 + tid * slice.bins_per_feature + p.bins] = uint4(0);
   for (uint i = tid; i < slice.length * words_per_bin && i < LocalWords; i += threads)
     atomic_store_explicit(local + i, 0, memory_order_relaxed);
-  if (work.single && !SkipFirstBin) threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+  // Only missing-value variants may update the missing bin again.
+  if ((Missing || Present) && work.single) threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
   else threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (counted && count_mask) {
+    auto rounded = c.has_rounded_plane ?
+        reinterpret_cast<device const float*>(gradients + ulong(p.rows) * p.groups) : nullptr;
+    histogram_counted_unit<MaxFeatures, Packed == 2>(
+        bins, row_ids, gradients + ulong(p.group + block.y) * p.rows, rounded, hist, p, slice, count_mask,
+        count_shift, uint(as_type<ulong>(unit) >> 32), tid, threads, local);
+    return;
+  }
   if (SkipFirstBin) {
     auto words = reinterpret_cast<device const uint*>(bins);
     if (cert_i32)
@@ -792,6 +954,8 @@ HISTOGRAM_TILED_KERNEL(histogram_tiled_dense_w8, 0, false, false, false, 4 * 102
 HISTOGRAM_TILED_KERNEL(histogram_tiled_dense_w8_packed, 1, false, false, false, 4 * 1024, 8)
 HISTOGRAM_TILED_KERNEL(histogram_tiled_dense_w8_unit, 0, false, false, true, 6 * 1024, 8)
 HISTOGRAM_TILED_KERNEL(histogram_tiled_dense_w8_packed_unit, 1, false, false, true, 6 * 1024, 8)
+HISTOGRAM_TILED_KERNEL(histogram_tiled_dense_w8_unit_small, 0, false, false, true, 4 * 1024, 8)
+HISTOGRAM_TILED_KERNEL(histogram_tiled_dense_w8_packed_unit_small, 1, false, false, true, 4 * 1024, 8)
 HISTOGRAM_TILED_MASK_SOURCES(histogram_tiled_missing_c1, false, 4 * 256, 1)
 HISTOGRAM_TILED_MASK_SOURCES(histogram_tiled_missing_c2, false, 4 * 512, 2)
 HISTOGRAM_TILED_MASK_SOURCES(histogram_tiled_missing_w1, false, 4 * 513, 1)
@@ -862,103 +1026,150 @@ kernel void fill_nonzero_bins(device const ushort* bins [[buffer(0)]],
   }
 }
 
-// Fused multi-class root histogram over the column-major nonzero bin list.
-// Processes up to 4 output classes per 256-thread TG in 16 KiB TG SRAM (3 passes
-// for 10 classes), privatizes the top bin to reduce atomic contention, and only
-// clears/flushes active bins [0..cut_counts[f]-1].
+// Each quantized gradient was rounded from a scaled binary32 value. Its
+// integer magnitude therefore has at most 24 significant bits. Store those
+// bits, the exact shift (0..39), and its sign. Bit 30 marks the exceptional
+// H > |G| case, where the certificate bounds both operands to 511.
+kernel void pack_root_gradients(device const long2* gradients [[buffer(0)]],
+                               device const float2* scales [[buffer(1)]],
+                               device uint* codes [[buffer(2)]],
+                               constant HistParams& p [[buffer(3)]],
+                               uint2 id [[thread_position_in_grid]]) {
+  if (id.x >= p.rows) return;
+  uint index = id.y * p.rows + id.x;
+  if (reinterpret_cast<device const GradCert*>(scales + p.groups)[id.y].abs_mismatch > 1u) {
+    // The partition scatter may still copy this slot. The histogram
+    // checks the certificate before deciding whether to decode it.
+    codes[index] = 0;
+    return;
+  }
+  long2 v = gradients[index];
+  ulong magnitude = abs(v.x);
+  uint sign = v.x < 0 ? 0x80000000u : 0u;
+  uint shift = uint(max(0, 40 - int(clz(magnitude))));
+  uint code = (shift << 24) | uint(magnitude >> shift);
+  if (magnitude != ulong(v.y))
+    code = 0x40000000u | (uint(v.y) + uint(magnitude)) | ((uint(v.y) - uint(magnitude)) << 10);
+  codes[index] = sign | code;
+}
+
+// Accumulate the nonnegative pair H+G, H-G. Normally just one is nonzero.
+inline void histogram_csc_add_code(threadgroup atomic_uint* dst, uint code) {
+  uint side = (code >> 31) * 2u;
+  ulong value = ulong(code & 0xffffffu) << (1u + ((code >> 24) & 63u));
+  if (code & 0x40000000u) {
+    value = code & 1023u;
+    add64(dst + (side ^ 2u), long((code >> 10) & 1023u));
+  }
+  add64(dst + side, as_type<long>(value));
+}
+
+inline void histogram_csc_add(threadgroup atomic_uint* dst, long2 value, uint mismatch) {
+  if (!mismatch) {
+    histogram_add_signed(dst, value.x);
+  } else if (mismatch == 1u) {
+    long positive = value.y + value.x, negative = value.y - value.x;
+    if (positive) add64(dst, positive);
+    if (negative) add64(dst + 2, negative);
+  } else {
+    add64(dst, value.x);
+    add64(dst + 2, value.y);
+  }
+}
+
+// One group per (feature, output) uses 4 KiB of local storage. Each
+// output can independently use its |G| certificate, even when other classes
+// in the same round need both gradient and Hessian atomics.
 kernel void histogram_root_csc_multiclass(device const uint* col_ptr [[buffer(0)]],
                                           device const uint* entries [[buffer(1)]],
                                           device const long2* gradients [[buffer(2)]],
                                           device const float2* scales [[buffer(3)]],
                                           device const uint* cut_counts [[buffer(4)]],
                                           device uint4* hist [[buffer(5)]],
-                                          constant HistParams& p [[buffer(6)]],
+                                          device const uint* codes [[buffer(6)]],
+                                          constant HistParams& p [[buffer(7)]],
                                           uint2 block [[threadgroup_position_in_grid]],
                                           uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup atomic_uint local[4 * 1024];
-  uint f = block.x, g0 = block.y * 4;
-  if (f >= p.cols || g0 >= p.groups) return;
-  uint g_cnt = min(4u, p.groups - g0);
-  uint col_begin = col_ptr[f], col_end = col_ptr[f + 1];
+  threadgroup atomic_uint local[1024];
+  uint f = block.x, group = block.y;
+  uint begin = col_ptr[f], end = col_ptr[f + 1];
   uint count = min(cut_counts[f], p.bins);
-  auto certs = reinterpret_cast<device const GradCert*>(scales + p.groups);
-  long2 root_sums[4];
-  bool all_abs = true;
-  for (uint k = 0; k < g_cnt; ++k) {
-    GradCert c = certs[g0 + k];
-    root_sums[k] = long2(as_type<long>((ulong(c.root_g_hi) << 32) | ulong(c.root_g_lo)),
-                         as_type<long>((ulong(c.root_h_hi) << 32) | ulong(c.root_h_lo)));
-    all_abs = all_abs && !c.abs_mismatch;
-  }
-  uint stride = p.bins + 1;
-  if (col_begin == col_end) {
-    for (uint k = 0; k < g_cnt; ++k) {
-      ulong base = (ulong(g0 + k) * p.cols + f) * stride;
-      if (tid == 0) {
-        hist[base] = as_type<uint4>(root_sums[k]);
-        hist[base + p.bins] = uint4(0);
-      } else if (tid < p.bins) {
-        hist[base + tid] = uint4(0);
-      }
-    }
+  GradCert cert = reinterpret_cast<device const GradCert*>(scales + p.groups)[group];
+  ulong base = (ulong(group) * p.cols + f) * (p.bins + 1u);
+  ulong2 total((ulong(cert.root_g_hi) << 32) | cert.root_g_lo,
+               (ulong(cert.root_h_hi) << 32) | cert.root_h_lo);
+  // Feature 0 supplies the reference's ordered parent sum even for a
+  // single leaf. Once a split is impossible the other features need only
+  // preserve the total. No child will request any of their bins.
+  if (f && cert.abs_mismatch <= 1u &&
+      insufficient_cover(as_type<long>(total.y), scales[group].y, as_type<float>(p.padding0))) {
+    if (tid < p.bins) hist[base + tid] = tid ? uint4(0) : as_type<uint4>(total);
+    if (!tid) hist[base + p.bins] = uint4(0);
     return;
   }
-  for (uint k = 0; k < g_cnt; ++k) {
-    uint base_w = k * 1024u;
-    if (tid < 4) atomic_store_explicit(local + base_w + tid, 0, memory_order_relaxed);
-    for (uint i = tid; i < count * 4u; i += 256)
-      atomic_store_explicit(local + base_w + i, 0, memory_order_relaxed);
-  }
+  device const long2* grad = gradients + ulong(group) * p.rows;
+  // Bin zero is scratch for the sum over all other bins.
+  for (uint i = tid; i < max(count, 1u) * 4u; i += 256)
+    atomic_store_explicit(local + i, 0, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint i = col_begin + tid; i < col_end; i += 256) {
-    uint e = entries[i];
-    uint row = e >> 8;
-    uint bin = e & 255u;
-    if (all_abs) {
-      for (uint k = 0; k < g_cnt; ++k) {
-        long gx = reinterpret_cast<device const long*>(gradients + ulong(g0 + k) * p.rows + row)[0];
-        uint off = (k * 256u + bin) * 4u;
-        add64(local + off, gx);
-        if (gx < 0) add64(local + off + 2, as_type<long>(0ul - as_type<ulong>(gx)));
+  // Read independent sparse entries together to overlap the dependent
+  // gradient gathers. A scalar tail covers any remaining partial block.
+  ulong i = ulong(begin) + tid;
+  bool compact = (p.tasks & kHistogramGradientCodes) && cert.abs_mismatch <= 1u;
+  if (compact) {
+    auto packed = codes + group * p.rows;
+    for (; i + 3u * 256u < end; i += 4u * 256u) {
+      uint4 e, g;
+      #pragma unroll
+      for (uint k = 0; k < 4; ++k) e[k] = entries[i + k * 256u];
+      #pragma unroll
+      for (uint k = 0; k < 4; ++k) g[k] = packed[e[k] >> 8];
+      #pragma unroll
+      for (uint k = 0; k < 4; ++k)
+        histogram_csc_add_code(local + (e[k] & 255u) * 4u, g[k]);
+    }
+    for (; i < end; i += 256) {
+      uint e = entries[i];
+      histogram_csc_add_code(local + (e & 255u) * 4u, packed[e >> 8]);
+    }
+  } else {
+    for (; i + 3u * 256u < end; i += 4u * 256u) {
+      uint4 e;
+      long2 values[4];
+      #pragma unroll
+      for (uint k = 0; k < 4; ++k) e[k] = entries[i + k * 256u];
+      #pragma unroll
+      for (uint k = 0; k < 4; ++k) values[k] = grad[e[k] >> 8];
+      #pragma unroll
+      for (uint k = 0; k < 4; ++k) {
+        auto dst = local + (e[k] & 255u) * 4u;
+        histogram_csc_add(dst, values[k], cert.abs_mismatch);
       }
-    } else {
-      for (uint k = 0; k < g_cnt; ++k) {
-        long2 val = gradients[ulong(g0 + k) * p.rows + row];
-        uint off = (k * 256u + bin) * 4u;
-        add64(local + off, val.x);
-        add64(local + off + 2, val.y);
-      }
+    }
+    for (; i < end; i += 256) {
+      uint e = entries[i];
+      uint row = e >> 8;
+      auto dst = local + (e & 255u) * 4u;
+      histogram_csc_add(dst, grad[row], cert.abs_mismatch);
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint lane = tid & 31;
-  for (uint k = 0; k < g_cnt; ++k) {
-    ulong base = (ulong(g0 + k) * p.cols + f) * stride;
-    long2 val(0);
-    if (tid > 0 && tid < count) {
-      uint off = (k * 256u + tid) * 4u;
-      if (all_abs) {
-        long g = load64(local + off);
-        long nsum = load64(local + off + 2);
-        val = long2(g, as_type<long>(as_type<ulong>(g) + (as_type<ulong>(nsum) << 1)));
-      } else {
-        val = long2(load64(local + off), load64(local + off + 2));
-      }
-      hist[base + tid] = as_type<uint4>(val);
-    } else if (tid >= count && tid < p.bins) {
-      hist[base + tid] = uint4(0);
-    }
-    if (tid == 0) hist[base + p.bins] = uint4(0);
-    ulong2 wsum = histogram_missing_reduce(as_type<ulong2>(val), lane);
-    if (lane == 0) {
-      add64(local + k * 1024u, as_type<long>(wsum.x));
-      add64(local + k * 1024u + 2, as_type<long>(wsum.y));
-    }
+  long2 val(0);
+  if (tid > 0 && tid < count) {
+    auto bin = local + tid * 4;
+    val = cert.abs_mismatch <= 1u ? histogram_signed_pair(bin, compact || cert.abs_mismatch == 1u)
+                                   : long2(load64(bin), load64(bin + 2));
+  }
+  if (tid > 0 && tid < p.bins) hist[base + tid] = as_type<uint4>(val);
+  if (tid == 0) hist[base + p.bins] = uint4(0);
+  ulong2 partial = histogram_missing_reduce(as_type<ulong2>(val), tid & 31u);
+  if ((tid & 31u) == 0) {
+    add64(local, as_type<long>(partial.x));
+    add64(local + 2, as_type<long>(partial.y));
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid < g_cnt) {
-    ulong2 nz = as_type<ulong2>(long2(load64(local + tid * 1024u), load64(local + tid * 1024u + 2)));
-    ulong base = (ulong(g0 + tid) * p.cols + f) * stride;
-    hist[base] = as_type<uint4>(as_type<ulong2>(root_sums[tid]) - nz);
+  if (tid == 0) {
+    ulong2 nonzero = as_type<ulong2>(long2(load64(local), load64(local + 2)));
+    hist[base] = as_type<uint4>(total - nonzero);
   }
 }

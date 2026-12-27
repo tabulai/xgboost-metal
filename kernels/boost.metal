@@ -63,6 +63,19 @@ inline float huber_curvature(float slope, float residual) {
   return fabs(a) / sqrt(a * a + b * b);
 }
 
+// Bitonic tiles contain eight 32-lane SIMD groups. Exchange registers
+// within a group, using threadgroup memory only for cross-group strides.
+// All lanes in the tile must participate in the same sequence of strides.
+template <typename T>
+inline T bitonic_peer(T value, threadgroup T* scratch, uint tid, uint stride) {
+  if (stride < 32) return simd_shuffle_xor(value, ushort(stride));
+  scratch[tid] = value;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  T peer = scratch[tid ^ stride];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return peer;
+}
+
 #include "objectives.metal.h"
 #include "distributions.metal.h"
 #include "survival.metal.h"
@@ -178,7 +191,27 @@ inline float ingest_decode_scalar(device const uchar* src, ulong byte_off, uint 
   }
 }
 
-kernel void ingest_contiguous_f32(device const float* src [[buffer(0)]],
+// Packed vector loads require only the source element's alignment.
+// No row/column divmod or byte assembly is needed for contiguous arrays.
+inline float4 ingest_load4(device const uchar* src, uint dtype) {
+  switch (dtype) {
+    case kIngestF32: return *reinterpret_cast<device const packed_float4*>(src);
+    case kIngestF16: return float4(*reinterpret_cast<device const packed_half4*>(src));
+    case kIngestBF16: return as_type<float4>(uint4(*reinterpret_cast<device const packed_ushort4*>(src)) << 16);
+    case kIngestI8: return float4(*reinterpret_cast<device const packed_char4*>(src));
+    case kIngestI16: return float4(*reinterpret_cast<device const packed_short4*>(src));
+    case kIngestI32: return float4(*reinterpret_cast<device const packed_int4*>(src));
+    case kIngestI64: return float4(*reinterpret_cast<device const packed_long4*>(src));
+    case kIngestU8: return float4(*reinterpret_cast<device const packed_uchar4*>(src));
+    case kIngestU16: return float4(*reinterpret_cast<device const packed_ushort4*>(src));
+    case kIngestU32: return float4(*reinterpret_cast<device const packed_uint4*>(src));
+    case kIngestU64: return float4(*reinterpret_cast<device const packed_ulong4*>(src));
+    case kIngestBool: return float4(uchar4(*reinterpret_cast<device const packed_uchar4*>(src)) != 0);
+    default: return float4(NAN);
+  }
+}
+
+kernel void ingest_contiguous(device const uchar* src [[buffer(0)]],
                                   device float* dst [[buffer(1)]],
                                   device atomic_uint* invalid [[buffer(2)]],
                                   constant IngestParams& p [[buffer(3)]],
@@ -186,12 +219,23 @@ kernel void ingest_contiguous_f32(device const float* src [[buffer(0)]],
                                   uint tid [[thread_index_in_threadgroup]]) {
   ulong base = ((ulong(block.y) * p.block_stride + block.x) * 256 + tid) * 4ul;
   ulong total = ulong(p.rows) * p.cols;
-  ulong src_off = ulong(p.data_offset) >> 2;
+  auto input = src + p.data_offset;
   bool bad = false;
-  for (uint k = 0; k < 4; ++k) {
-    ulong idx = base + k;
-    if (idx < total) {
-      float v = src[src_off + idx];
+  if (base + 3ul < total) {
+    uint4 bits = as_type<uint4>(ingest_load4(input + base * p.stride_c, p.dtype_code));
+    uint missing = as_type<uint>(p.missing);
+    uint magnitude = missing & 0x7fffffffu;
+    // NaNs never compare equal, both signs of zero do, and comparing the
+    // remaining bit patterns preserves subnormals on devices that flush.
+    if (magnitude <= 0x7f800000u) {
+      bool4 absent = magnitude ? bits == missing : (bits & 0x7fffffffu) == 0u;
+      bits = select(bits, uint4(as_type<uint>(NAN)), absent);
+    }
+    bad = any((bits & 0x7fffffffu) == 0x7f800000u);
+    reinterpret_cast<device uint4*>(dst)[base >> 2] = bits;
+  } else {
+    for (ulong idx = base; idx < total; ++idx) {
+      float v = ingest_decode_scalar(input, idx * p.stride_c, p.dtype_code);
       if (fp32_equal(v, p.missing)) v = NAN;
       else if (isinf(v)) bad = true;
       dst[idx] = v;
@@ -207,12 +251,12 @@ kernel void ingest_contiguous_f64(device const ulong* src [[buffer(0)]],
                                   constant IngestParams& p [[buffer(3)]],
                                   uint2 block [[threadgroup_position_in_grid]],
                                   uint tid [[thread_index_in_threadgroup]]) {
-  ulong base = ((ulong(block.y) * p.block_stride + block.x) * 256 + tid) * 2ul;
+  ulong base = ((ulong(block.y) * p.block_stride + block.x) * 512ul + tid);
   ulong total = ulong(p.rows) * p.cols;
   ulong src_off = ulong(p.data_offset) >> 3;
   bool bad = false;
   for (uint k = 0; k < 2; ++k) {
-    ulong idx = base + k;
+    ulong idx = base + k * 256u;
     if (idx < total) {
       float v = f64_bits_to_f32(src[src_off + idx]);
       if (fp32_equal(v, p.missing)) v = NAN;
@@ -224,23 +268,24 @@ kernel void ingest_contiguous_f64(device const ulong* src [[buffer(0)]],
   if (simd_is_first() && any_bad) atomic_store_explicit(invalid, 1, memory_order_relaxed);
 }
 
-kernel void ingest_transpose_f32(device const float* columns [[buffer(0)]],
-                                 device float* data [[buffer(1)]],
-                                 device atomic_uint* invalid [[buffer(2)]],
-                                 constant IngestParams& p [[buffer(3)]],
-                                 uint2 block [[threadgroup_position_in_grid]],
-                                 uint2 lane [[thread_position_in_threadgroup]]) {
-  threadgroup float tile[32][33];
+inline float ingest_transpose_value(float value) { return value; }
+inline float ingest_transpose_value(ulong bits) { return f64_bits_to_f32(bits); }
+
+template <typename T>
+inline void ingest_transpose(device const T* columns, device float* data,
+                             device atomic_uint* invalid, constant IngestParams& p,
+                             uint2 block, uint2 lane, threadgroup float (*tile)[33]) {
   ulong tile_index = ulong(block.y) * p.block_stride + block.x;
   uint row_tiles = uint((ulong(p.rows) + 31) / 32);
   uint row_begin = uint(tile_index % row_tiles) * 32;
   ulong column_begin = (tile_index / row_tiles) * 32;
   if (column_begin >= p.cols) return;
-  ulong src_off = ulong(p.data_offset) >> 2;
+  ulong src_off = ulong(p.data_offset) / sizeof(T);
   for (uint j = 0; j < 32; j += 8) {
     uint row = row_begin + lane.x;
     ulong column = column_begin + lane.y + j;
-    tile[lane.y + j][lane.x] = row < p.rows && column < p.cols ? columns[src_off + column * p.rows + row] : NAN;
+    tile[lane.y + j][lane.x] = row < p.rows && column < p.cols ?
+        ingest_transpose_value(columns[src_off + column * p.rows + row]) : NAN;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   bool bad = false;
@@ -256,6 +301,80 @@ kernel void ingest_transpose_f32(device const float* columns [[buffer(0)]],
   }
   uint any_bad = simd_sum(uint(bad));
   if (simd_is_first() && any_bad) atomic_store_explicit(invalid, 1, memory_order_relaxed);
+}
+
+kernel void ingest_transpose_f32(device const float* columns [[buffer(0)]],
+                                 device float* data [[buffer(1)]],
+                                 device atomic_uint* invalid [[buffer(2)]],
+                                 constant IngestParams& p [[buffer(3)]],
+                                 uint2 block [[threadgroup_position_in_grid]],
+                                 uint2 lane [[thread_position_in_threadgroup]]) {
+  threadgroup float tile[32][33];
+  ingest_transpose(columns, data, invalid, p, block, lane, tile);
+}
+
+kernel void ingest_transpose_f64(device const ulong* columns [[buffer(0)]],
+                                 device float* data [[buffer(1)]],
+                                 device atomic_uint* invalid [[buffer(2)]],
+                                 constant IngestParams& p [[buffer(3)]],
+                                 uint2 block [[threadgroup_position_in_grid]],
+                                 uint2 lane [[thread_position_in_threadgroup]]) {
+  threadgroup float tile[32][33];
+  ingest_transpose(columns, data, invalid, p, block, lane, tile);
+}
+
+inline float ingest_strided_value(device const uchar* raw_src, device const uchar* mask_src,
+                                  constant IngestParams& p, uint row, uint col, thread bool& bad) {
+  bool valid = true;
+  if (p.mask_mode == kIngestMaskValidBits) {
+    ulong bit_idx = ulong(long(row) + p.mask_bit_offset);
+    valid = (mask_src[bit_idx >> 3] & uchar(1u << (bit_idx & 7ul))) != 0;
+  } else if (p.mask_mode == kIngestMaskValidBytes) {
+    valid = mask_src[ulong(long(row) + p.mask_bit_offset)] != 0;
+  } else if (p.mask_mode == kIngestMaskInvalidBytes) {
+    valid = mask_src[ulong(long(row) + p.mask_bit_offset)] == 0;
+  }
+  float value = NAN;
+  if (valid) {
+    if (p.dtype_code == kIngestF32) {
+      long byte_off = p.data_offset + long(row) * p.stride_r + long(col) * p.stride_c;
+      value = as_type<float>(ingest_load_u32(raw_src, ulong(byte_off)));
+    } else if (p.dtype_code == kIngestBoolBits) {
+      ulong bit_idx = ulong(p.data_offset + long(row));
+      value = float((raw_src[bit_idx >> 3] & uchar(1u << (bit_idx & 7ul))) != 0);
+    } else {
+      long byte_off = p.data_offset + long(row) * p.stride_r + long(col) * p.stride_c;
+      value = ingest_decode_scalar(raw_src, ulong(byte_off), p.dtype_code);
+    }
+    if (fp32_equal(value, p.missing)) value = NAN;
+    else if (isinf(value)) bad = true;
+  }
+  return value;
+}
+
+kernel void ingest_columns4(device const uchar* data0 [[buffer(0)]],
+                            device const uchar* data1 [[buffer(1)]],
+                            device const uchar* data2 [[buffer(2)]],
+                            device const uchar* data3 [[buffer(3)]],
+                            device const uchar* mask0 [[buffer(4)]],
+                            device const uchar* mask1 [[buffer(5)]],
+                            device const uchar* mask2 [[buffer(6)]],
+                            device const uchar* mask3 [[buffer(7)]],
+                            device float* dst [[buffer(8)]],
+                            device atomic_uint* invalid [[buffer(9)]],
+                            constant IngestParams* cols [[buffer(10)]],
+                            uint row [[thread_position_in_grid]]) {
+  bool bad = false;
+  if (row < cols[0].rows) {
+    float4 values;
+    values.x = ingest_strided_value(data0, mask0, cols[0], row, 0, bad);
+    values.y = ingest_strided_value(data1, mask1, cols[1], row, 0, bad);
+    values.z = ingest_strided_value(data2, mask2, cols[2], row, 0, bad);
+    values.w = ingest_strided_value(data3, mask3, cols[3], row, 0, bad);
+    auto out = dst + ulong(row) * cols[0].dst_cols + cols[0].dst_col_offset;
+    *reinterpret_cast<device packed_float4*>(out) = packed_float4(values);
+  }
+  if (simd_any(bad) && simd_is_first()) atomic_store_explicit(invalid, 1u, memory_order_relaxed);
 }
 
 kernel void ingest_strided_typed(device const uchar* raw_src [[buffer(0)]],
@@ -283,35 +402,36 @@ kernel void ingest_strided_typed(device const uchar* raw_src [[buffer(0)]],
         row = uint(index / p.cols);
         col = uint(index % p.cols);
       }
-      bool valid = true;
-      if (p.mask_mode == kIngestMaskValidBits) {
-        ulong bit_idx = ulong(long(row) + p.mask_bit_offset);
-        valid = (mask_src[bit_idx >> 3] & uchar(1u << (bit_idx & 7ul))) != 0;
-      } else if (p.mask_mode == kIngestMaskValidBytes) {
-        valid = mask_src[ulong(long(row) + p.mask_bit_offset)] != 0;
-      } else if (p.mask_mode == kIngestMaskInvalidBytes) {
-        valid = mask_src[ulong(long(row) + p.mask_bit_offset)] == 0;
-      }
-      float value = NAN;
-      if (valid) {
-        if (p.dtype_code == kIngestF32) {
-          long byte_off = p.data_offset + long(row) * p.stride_r + long(col) * p.stride_c;
-          value = as_type<float>(ingest_load_u32(raw_src, ulong(byte_off)));
-        } else if (p.dtype_code == kIngestBoolBits) {
-          ulong bit_idx = ulong(p.data_offset + long(row));
-          value = float((raw_src[bit_idx >> 3] & uchar(1u << (bit_idx & 7ul))) != 0);
-        } else {
-          long byte_off = p.data_offset + long(row) * p.stride_r + long(col) * p.stride_c;
-          value = ingest_decode_scalar(raw_src, ulong(byte_off), p.dtype_code);
-        }
-        if (fp32_equal(value, p.missing)) value = NAN;
-        else if (isinf(value)) bad = true;
-      }
-      dst[ulong(row) * p.dst_cols + (p.dst_col_offset + col)] = value;
+      dst[ulong(row) * p.dst_cols + p.dst_col_offset + col] =
+          ingest_strided_value(raw_src, mask_src, p, row, col, bad);
     }
   }
   uint any_bad = simd_sum(uint(bad));
   if (simd_is_first() && any_bad) atomic_store_explicit(invalid, 1, memory_order_relaxed);
+}
+
+inline float recode_value(float value, uint2 segment, device const uint* mapping,
+                          device atomic_uint* invalid) {
+  if (!isnan(value) && segment.x != 0xffffffffu) {
+    if (fp32_less(value, 0) || value >= float(segment.y) || !fp32_equal(floor(value), value)) {
+      atomic_fetch_or_explicit(invalid, 1, memory_order_relaxed);
+      value = NAN;
+    } else value = float(mapping[segment.x + uint(value)]);
+  }
+  return value;
+}
+
+// A binary matrix may reload as CSR even if it originated as a data
+// frame. Remapping codes preserves the locations of all stored entries.
+kernel void recode_csr_categories(device const float* input [[buffer(0)]],
+                                  device const uint2* offsets [[buffer(1)]],
+                                  device const uint* mapping [[buffer(2)]],
+                                  device float* output [[buffer(3)]],
+                                  device atomic_uint* invalid [[buffer(4)]],
+                                  device const uint* columns [[buffer(5)]],
+                                  constant uint& count [[buffer(6)]],
+                                  uint i [[thread_position_in_grid]]) {
+  if (i < count) output[i] = recode_value(input[i], offsets[columns[i]], mapping, invalid);
 }
 
 kernel void recode_categories(device const float* input [[buffer(0)]],
@@ -321,15 +441,12 @@ kernel void recode_categories(device const float* input [[buffer(0)]],
                               device atomic_uint* invalid [[buffer(4)]],
                               constant CategoryRecodeParams& p [[buffer(5)]],
                               uint2 id [[thread_position_in_grid]]) {
-  if (id.x >= p.rows || id.y >= p.cols) return;
-  ulong index = ulong(id.x) * p.cols + id.y;
-  float value = input[p.column_major ? ulong(id.y) * p.rows + id.x : index];
-  uint2 segment = offsets[id.y];
-  if (!isnan(value) && segment.x != 0xffffffffu) {
-    if (fp32_less(value, 0) || value >= float(segment.y) || !fp32_equal(floor(value), value)) {
-      atomic_store_explicit(invalid, 1, memory_order_relaxed);
-      value = NAN;
-    } else value = float(mapping[segment.x + uint(value)]);
+  if (id.x >= p.cols || id.y >= p.rows) return;
+  ulong index = ulong(id.y) * p.cols + id.x;
+  float value = recode_value(input[index], offsets[id.x], mapping, invalid);
+  if (p.normalize) {
+    if (fp32_equal(value, p.missing)) value = NAN;
+    else if (isinf(value)) atomic_fetch_or_explicit(invalid, 2, memory_order_relaxed);
   }
   output[index] = value;
 }
@@ -456,6 +573,28 @@ inline uint load_bin(device const ushort* input, ulong index, uint capacity) {
   return value == 65535 ? 0xffffffffu : value;
 }
 
+// Numeric cuts use upper_bound, category codes lower_bound. The last
+// cut need never be tested since either result is clamped to count - 1.
+// Keeping a common search width makes every lane of a column finish
+// together, including when the number of cuts is not a power of two.
+inline uint quantize_bin(float value, device const float* cuts, uint count, bool category) {
+  if (!count || isnan(value)) return 0xffffffffu;
+  if (category) {
+    value = float(int(value));
+    uint candidate = uint(max(value, 0.0f));
+    if (candidate < count && fp32_equal(cuts[candidate], value)) return candidate;
+  }
+  uint key = fp32_order_key(value);
+  uint begin = 0;
+  while (count > 1) {
+    uint step = count >> 1;
+    uint pivot = fp32_order_key(cuts[begin + step - 1]);
+    if (category ? pivot < key : pivot <= key) begin += step;
+    count -= step;
+  }
+  return begin;
+}
+
 kernel void quantize(device const float* data [[buffer(0)]],
                      device const float* cuts [[buffer(1)]],
                      device const uint* counts [[buffer(2)]],
@@ -468,32 +607,8 @@ kernel void quantize(device const float* data [[buffer(0)]],
   float value = data[ulong(id.x) * p.cols + id.y];
   bool has_missing = simd_any(isnan(value));
   if (!(id.x & 31) && has_missing) atomic_store_explicit(missing, 1, memory_order_relaxed);
-  if (categorical[id.y]) {
-    uint bin = 0xffffffffu;
-    if (!isnan(value) && counts[id.y]) {
-      float code = float(int(value));
-      auto column = cuts + ulong(id.y) * p.bins;
-      uint candidate = uint(max(code, 0.0f));
-      if (candidate < counts[id.y] && fp32_equal(column[candidate], code)) bin = candidate;
-      else {
-        uint lo = 0, hi = counts[id.y];
-        while (lo < hi) {
-          uint mid = lo + (hi - lo) / 2;
-          if (fp32_less(column[mid], code)) lo = mid + 1; else hi = mid;
-        }
-        bin = min(lo, counts[id.y] - 1);
-      }
-    }
-    store_bin(bins, ulong(id.y) * p.rows + id.x, bin, p.bins);
-    return;
-  }
-  uint lo = 0, hi = counts[id.y];
-  while (lo < hi) {
-    uint mid = lo + (hi - lo) / 2;
-    if (fp32_greater_equal(value, cuts[ulong(id.y) * p.bins + mid])) lo = mid + 1; else hi = mid;
-  }
-  store_bin(bins, ulong(id.y) * p.rows + id.x,
-            isnan(value) || counts[id.y] == 0 ? 0xffffffffu : min(lo, counts[id.y] - 1), p.bins);
+  uint bin = quantize_bin(value, cuts + ulong(id.y) * p.bins, counts[id.y], categorical[id.y] != 0);
+  store_bin(bins, ulong(id.y) * p.rows + id.x, bin, p.bins);
 }
 
 // Like CUDA's EllpackLoader, prediction reads numerical bin lower bounds.
@@ -636,6 +751,29 @@ kernel void gradients_softmax(device const float* predictions [[buffer(0)]],
 
 #include "gradient_quantization.metal.h"
 
+// The high words wrap modulo 2^32, just like add64.
+template <bool Prefix>
+inline ulong2 histogram_simd_total(ulong2 value) {
+  auto bits = as_type<uint4>(value);
+  if (Prefix) {
+    // The inclusive sum modulo 2^32 falls below this lane's addend
+    // precisely when the lane generated a carry. The high-word prefix
+    // then includes each carry exactly once, even across multiple wraps.
+    uint2 lo = simd_prefix_inclusive_sum(bits.xz);
+    uint2 hi = simd_prefix_inclusive_sum(bits.yw + uint2(lo < bits.xz));
+    return as_type<ulong2>(uint4(lo.x, hi.x, lo.y, hi.y));
+  }
+  // A reduction has no per-lane prefixes. Split its low words into 27
+  // and 5 bits so neither sum of 32 lanes can lose a carry.
+  uint2 lo = simd_sum(bits.xz & 0x07ffffffu);
+  uint2 mid = simd_sum(bits.xz >> 27) + (lo >> 27);
+  uint2 hi = simd_sum(bits.yw);
+  uint4 result;
+  result.xz = (lo & 0x07ffffffu) | (mid << 27);
+  result.yw = hi + (mid >> 5);
+  return as_type<ulong2>(result);
+}
+
 kernel void quantize_gradients(device const Pair* gradient [[buffer(0)]],
                                device const float2* scales [[buffer(1)]],
                                device long2* output [[buffer(2)]],
@@ -651,11 +789,14 @@ kernel void quantize_gradients(device const Pair* gradient [[buffer(0)]],
   long qh0 = p.rows ? long(rint(gradient[block.y].h * scale.y)) : 0;
   ulong mag_g = 0, or_g = 0, mag_h = 0, or_h = 0;
   ulong2 row_sum(0);
-  bool abs_diff = false, unit_diff = false;
+  bool abs_diff = false, unit_diff = false, non_floor = false;
   if (row < p.rows) {
     ulong index = ulong(row) * p.groups + block.y;
     Pair value = gradient[index];
-    long qg = long(rint(value.g * scale.x));
+    float rounded = rint(value.g * scale.x);
+    long qg = long(rounded);
+    if (p.flags & kGradientRoundedPlane)
+      reinterpret_cast<device float*>(output + ulong(p.rows) * p.groups)[index] = rounded;
     long qh = long(rint(value.h * scale.y));
     // Group-major layout makes every single-group histogram read contiguous.
     output[ulong(block.y) * p.rows + row] = long2(qg, qh);
@@ -666,18 +807,18 @@ kernel void quantize_gradients(device const Pair* gradient [[buffer(0)]],
     or_g = ug;
     or_h = uh;
     abs_diff = (qh < 0) || (uh != mag_g);
+    // Softmax clamps the Hessian to 1e-16 once probabilities saturate.
+    // Certify the actual quantized pairs, including any custom gradients.
+    non_floor = abs_diff && (uh < mag_g || uh > 511u);
     unit_diff = (qh != qh0);
   }
   uint4 max_lh = simd_max(uint4(uint(mag_g), uint(mag_g >> 32), uint(mag_h), uint(mag_h >> 32)));
   uint4 or_lh = simd_or(uint4(uint(or_g), uint(or_g >> 32), uint(or_h), uint(or_h >> 32)));
-  uint wf = (simd_any(abs_diff) ? 1u : 0u) | (simd_any(unit_diff) ? 2u : 0u);
+  uint wf = (simd_any(abs_diff) ? 1u : 0u) | (simd_any(unit_diff) ? 2u : 0u) |
+            (simd_any(non_floor) ? 4u : 0u);
   // 64-bit SIMD sum of quantized (qg, qh) for exact root totals.
   uint lane = tid & 31;
-  ulong2 wsum = row_sum;
-  for (ushort delta = 1; delta < 32; delta <<= 1) {
-    ulong2 other = as_type<ulong2>(simd_shuffle_down(as_type<uint4>(wsum), delta));
-    if (lane + delta < 32) wsum += other;
-  }
+  ulong2 wsum = histogram_simd_total<false>(row_sum);
   if (lane == 0) {
     uint w = (tid >> 5) * 2;
     warp_stats[w + 0] = max_lh;
@@ -686,16 +827,12 @@ kernel void quantize_gradients(device const Pair* gradient [[buffer(0)]],
     warp_sums[tid >> 5] = wsum;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid == 0) {
-    uint4 tg_max = uint4(0), tg_or = uint4(0);
-    uint tg_flags = 0;
-    ulong2 tg_sum(0);
-    for (uint w = 0; w < 8; ++w) {
-      tg_max = max(tg_max, warp_stats[w * 2 + 0]);
-      tg_or |= warp_stats[w * 2 + 1];
-      tg_flags |= warp_flags[w];
-      tg_sum += warp_sums[w];
-    }
+  if (tid < 32u) {
+    uint4 tg_max = simd_max(tid < 8 ? warp_stats[tid * 2] : uint4(0));
+    uint4 tg_or = simd_or(tid < 8 ? warp_stats[tid * 2 + 1] : uint4(0));
+    uint tg_flags = simd_or(tid < 8 ? warp_flags[tid] : 0u);
+    ulong2 tg_sum = histogram_simd_total<false>(tid < 8 ? warp_sums[tid] : ulong2(0));
+    if (tid) return;
     auto cert = reinterpret_cast<device atomic_uint*>(
         const_cast<device float2*>(scales) + p.groups) + block.y * 16;
     if (tg_max.x || tg_max.y) {
@@ -710,7 +847,7 @@ kernel void quantize_gradients(device const Pair* gradient [[buffer(0)]],
       atomic_fetch_or_explicit(cert + 6, tg_or.z, memory_order_relaxed);
       atomic_fetch_or_explicit(cert + 7, tg_or.w, memory_order_relaxed);
     }
-    if (tg_flags & 1u) atomic_store_explicit(cert + 8, 1u, memory_order_relaxed);
+    if (tg_flags & 1u) atomic_fetch_or_explicit(cert + 8, (tg_flags & 4u) ? 3u : 1u, memory_order_relaxed);
     if (tg_flags & 2u) atomic_store_explicit(cert + 9, 1u, memory_order_relaxed);
     if (tg_sum.x) add64(cert + 12, as_type<long>(tg_sum.x));
     if (tg_sum.y) add64(cert + 14, as_type<long>(tg_sum.y));
@@ -761,25 +898,11 @@ kernel void plan_histograms(device const uint* counts [[buffer(0)]],
   }
 }
 
-// Fuse partition_atomic_offsets + plan_histograms + built-node fill list.
-kernel void plan_histograms_from_partition(
-    device const PartitionSegment* segments [[buffer(0)]],
-    device uint* counts [[buffer(1)]],
-    device uint* offsets [[buffer(2)]],
-    device const uint* parents [[buffer(3)]],
-    device HistTask* tasks [[buffer(4)]],
-    device HistSubtract* subtraction [[buffer(5)]],
-    device atomic_uint* arguments [[buffer(6)]],
-    device uint* fill_nodes [[buffer(7)]],
-    device atomic_uint* fill_args [[buffer(8)]],
-    constant PartitionParams& pp [[buffer(9)]],
-    constant HistogramPlanParams& p [[buffer(10)]],
-    uint id [[thread_position_in_grid]]) {
-  if (id >= pp.nodes / 2) return;
-  PartitionSegment segment = segments[id];
-  uint left_count = counts[segment.left];
+inline void plan_child_histograms(PartitionSegment segment, uint id, uint left_count,
+    device uint* offsets, device const uint* parents, device HistTask* tasks,
+    device HistSubtract* subtraction, device atomic_uint* arguments,
+    device uint* fill_nodes, device atomic_uint* fill_args, constant HistogramPlanParams& p) {
   uint right_count = segment.end - segment.begin - left_count;
-  counts[segment.right] = right_count;
   offsets[segment.left] = segment.begin;
   offsets[segment.right] = segment.begin + left_count;
   uint small = left_count <= right_count ? segment.left : segment.right;
@@ -815,6 +938,56 @@ kernel void plan_histograms_from_partition(
   }
 }
 
+// Fuse partition_atomic_offsets + plan_histograms + built-node fill list.
+kernel void plan_histograms_from_partition(
+    device const PartitionSegment* segments [[buffer(0)]],
+    device uint* counts [[buffer(1)]],
+    device uint* offsets [[buffer(2)]],
+    device const uint* parents [[buffer(3)]],
+    device HistTask* tasks [[buffer(4)]],
+    device HistSubtract* subtraction [[buffer(5)]],
+    device atomic_uint* arguments [[buffer(6)]],
+    device uint* fill_nodes [[buffer(7)]],
+    device atomic_uint* fill_args [[buffer(8)]],
+    constant PartitionParams& pp [[buffer(9)]],
+    constant HistogramPlanParams& p [[buffer(10)]],
+    uint id [[thread_position_in_grid]]) {
+  if (id >= pp.nodes / 2) return;
+  PartitionSegment segment = segments[id];
+  uint left_count = counts[segment.left];
+  counts[segment.right] = segment.end - segment.begin - left_count;
+  plan_child_histograms(segment, id, left_count, offsets, parents, tasks, subtraction,
+                        arguments, fill_nodes, fill_args, p);
+}
+
+// Smallest positive quantized H for which RN64(H) / scale >= minimum.
+// The threshold is binary32 times a power of two, hence exactly representable
+// and even in binary64. For large integers, include the lower half of its
+// rounding cell. Immediately below a power of two the spacing is halved.
+inline ulong screen_minimum_hessian(float minimum, uint scale_power) {
+  uint bits = as_type<uint>(minimum) & 0x7fffffffu;
+  uint power = bits >> 23;
+  if (power == 255) return ~0ul;
+  if (!power) return 1ul;  // scale_power <= 253 on the fast path
+  uint m = (bits & 0x7fffffu) | 0x800000u;
+  int shift = int(power + scale_power) - 254 - 23;
+  if (shift <= -24) return 1ul;
+  if (shift < 0) return ulong(((m - 1u) >> uint(-shift)) + 1u);
+  if (shift > 40) return ~0ul;
+  int half_ulp = shift - 30 - int(m == 0x800000u);
+  return (ulong(m) << uint(shift)) - (half_ulp < 0 ? 0ul : 1ul << uint(half_ulp));
+}
+
+// Both sides of a valid split consume at least this many integer
+// Hessian units. Comparing to half the total avoids threshold overflow.
+inline bool insufficient_cover(long h, float scale, float minimum) {
+  uint power = (as_type<uint>(scale) >> 23) & 255u;
+  return h <= 0 || (power >= 2u && power <= 253u && minimum >= 0 &&
+                    (ulong(h) >> 1) < screen_minimum_hessian(minimum, power));
+}
+
+inline ScreenInterval fused_parent_interval(long2 total, float2 scale, constant SplitParams& sp);
+
 // Split child pairs into single-owner fused hist+eval tasks and multi-tile/zero
 // fallback tasks in one pass after single-pass partitioning.
 kernel void plan_histograms_fused_eval(
@@ -827,7 +1000,7 @@ kernel void plan_histograms_fused_eval(
     device atomic_uint* arguments [[buffer(6)]],
     device uint* fill_nodes [[buffer(7)]],
     device atomic_uint* fill_args [[buffer(8)]],
-    device HistTask* fused_tasks [[buffer(9)]],
+    device FusedHistTask* fused_tasks [[buffer(9)]],
     device atomic_uint* fused_args [[buffer(10)]],
     device uint* eval_nodes [[buffer(11)]],
     device atomic_uint* eval_args [[buffer(12)]],
@@ -837,7 +1010,10 @@ kernel void plan_histograms_fused_eval(
     device uchar* node_nz_valid [[buffer(16)]],
     constant PartitionParams& pp [[buffer(17)]],
     constant HistogramPlanParams& p [[buffer(18)]],
-    constant uint& fused_max_rows [[buffer(19)]],
+    device const long2* sums [[buffer(19)]],
+    device const float2* scales [[buffer(20)]],
+    constant SplitParams& sp [[buffer(21)]],
+    constant uint& fused_max_rows [[buffer(22)]],
     uint id [[thread_position_in_grid]]) {
   if (id == 0) {
     // fused_state[0]=surv_count, [1]=scored_count, [2..4]=exact_args, [5..7]=surv_args
@@ -870,8 +1046,15 @@ kernel void plan_histograms_fused_eval(
     node_fused[small ^ 1u] = 1u;
     node_nz_valid[small] = 1u;
     node_nz_valid[small ^ 1u] = 1u;
+    // The selector already synthesizes a leaf when its list is empty.
+    // No histogram of these children can be consumed by a later level.
+    float2 scale = scales[sp.group];
+    ScreenInterval built = fused_parent_interval(sums[small], scale, sp);
+    ScreenInterval derived = fused_parent_interval(sums[small ^ 1u], scale, sp);
+    if (built.lo == INFINITY && derived.lo == INFINITY) return;
     uint fslot = atomic_fetch_add_explicit(fused_args, fgroups, memory_order_relaxed) / fgroups;
-    fused_tasks[fslot] = HistTask{small_offset, small_offset + small_count, id, small};
+    fused_tasks[fslot] = FusedHistTask{small_offset, small_offset + small_count, parents[id], small,
+                                       {built, derived}};
     return;
   }
   node_fused[small] = 0u;
@@ -1012,9 +1195,9 @@ kernel void copy_histograms(device const uint* source [[buffer(0)]],
 }
 
 #include "split_statistics.metal.h"
+#include "scalar_gain_fast.metal.h"
 #include "scalar_gain.metal.h"
 #include "scalar_weight_fast.metal.h"
-#include "scalar_gain_fast.metal.h"
 #include "scalar_statistics_fast.metal.h"
 #include "scalar_score_fused.metal.h"
 
@@ -1081,18 +1264,14 @@ kernel void category_sort_blocks(device const uint* histogram [[buffer(0)]],
     // Regularization applies to whole children. Sort individual bins by -G/H.
     weight = scalar_valid_hessian(sum.y, 0) ? cox_float_result(cox_divide_bits(sum.x ^ kCoxSign, sum.y)) : 0;
   }
-  values[tid] = float2(weight, float(bin));
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float2 value = float2(weight, float(bin));
   for (uint k = 2; k <= 256; k <<= 1) for (uint j = k >> 1; j; j >>= 1) {
-    float2 a = values[tid], b = values[tid ^ j];
+    float2 peer = bitonic_peer(value, values, tid, j);
     bool take_min = ((tid & k) == 0) == ((tid & j) == 0);
-    bool ordered = a.x < b.x || (a.x == b.x && a.y <= b.y);
-    float2 next = take_min == ordered ? a : b;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    values[tid] = next;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    bool ordered = value.x < peer.x || (value.x == peer.x && value.y <= peer.y);
+    if (take_min != ordered) value = peer;
   }
-  output[ulong(block.y) * p.sort_stride + bin] = values[tid];
+  output[ulong(block.y) * p.sort_stride + bin] = value;
 }
 
 kernel void category_sort_ranks(device const float2* sorted [[buffer(0)]],
@@ -1107,13 +1286,13 @@ kernel void category_sort_ranks(device const float2* sorted [[buffer(0)]],
 }
 inline void consider_split(thread Split& best, long2 left_int, long2 right_int, float2 scale, float threshold,
                            uint default_left, uint feature, int monotone,
-                           float2 bounds, float parent_gain, constant SplitParams& p) {
+                           float2 bounds, ulong parent_gain, constant SplitParams& p) {
   auto left = scalar_histogram_sum(left_int, scale), right = scalar_histogram_sum(right_int, scale);
   if (!scalar_valid_hessian(left.y, p.min_child_weight) ||
       !scalar_valid_hessian(right.y, p.min_child_weight)) return;
   float lw = scalar_weight(left, p, bounds), rw = scalar_weight(right, p, bounds);
   if ((monotone > 0 && !fp32_less_equal(lw, rw)) || (monotone < 0 && !fp32_greater_equal(lw, rw))) return;
-  float gain = hist_loss_change(left, right, left_int + right_int, scale, lw, rw, bounds, p);
+  float gain = hist_loss_change(left, right, parent_gain, lw, rw, bounds, p);
   if (gain > best.gain) {
     best.gain = gain; best.threshold = threshold; best.feature = feature;
     best.default_left = default_left;
@@ -1144,7 +1323,7 @@ inline void evaluate_feature(device const uint* histogram, device const float2* 
   Split best = {-INFINITY, 0, 0, 0, 0, 0, -1, 0, w, w, cox_float_result(total.x), cox_float_result(total.y)};
   best.parent_weight = w;
   if (allowed[ulong(node) * p.cols + feature]) {
-    float parent_gain = scalar_gain(total, w, p);
+    ulong parent_gain = hist_parent_gain(total, w, bounds[node], p);
     if (p.has_categorical && categorical[feature]) {
       ulong cat_offset = (ulong(node) * p.cols + feature) * p.bins;
       if (count < p.max_cat_to_onehot) {
@@ -1224,91 +1403,29 @@ kernel void evaluate_splits(device const uint* histogram [[buffer(0)]], device c
 }
 
 inline long2 histogram_prefix(long2 value, uint lane) {
-  for (uint delta = 1; delta < 32; delta <<= 1) {
-    auto preceding = as_type<long2>(simd_shuffle_up(as_type<uint4>(value), delta));
-    if (lane >= delta) value += preceding;
-  }
-  return value;
+  return as_type<long2>(histogram_simd_total<true>(as_type<ulong2>(value)));
 }
 inline long2 histogram_broadcast(long2 value, uint lane) {
   return as_type<long2>(simd_broadcast(as_type<uint4>(value), lane));
 }
 
-// CUDA's evaluator assigns one warp to a feature. A Metal SIMD group likewise
-// scans integer histogram bins in parallel, retaining the serial implementation's
-// forward-then-backward candidate order when gains tie.
-kernel void evaluate_splits_simd(device const uint* histogram [[buffer(0)]], device const float2* scales [[buffer(1)]],
-                                 device const float* cuts [[buffer(2)]], device const uint* counts [[buffer(3)]],
-                                 device const float* minima [[buffer(4)]], device const int* monotone [[buffer(5)]],
-                                 device const float2* bounds [[buffer(6)]], device const uchar* allowed [[buffer(7)]],
-                                 device Split* output [[buffer(8)]], device const uchar* categorical [[buffer(9)]],
-                                 device const float2* sorted [[buffer(10)]], device const uint* ranks [[buffer(11)]],
-                                 device uint* categories [[buffer(12)]], device const long2* node_sums [[buffer(13)]],
-                                 constant SplitParams& p [[buffer(14)]],
-                                 uint2 id [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-  if (id.x >= p.cols || id.y >= p.nodes) return;
-  if (p.has_categorical && categorical[id.x]) {
-    if (!lane) evaluate_feature(histogram, scales, cuts, counts, minima, monotone, bounds, allowed, output,
-                                  categorical, sorted, ranks, categories, node_sums, p, id);
-    return;
-  }
-  uint feature = id.x, node = id.y, count = counts[feature];
-  ulong offset = (ulong(node) * p.cols + feature) * (p.bins + 1) * 4;
-  float2 scale = scales[p.group];
-  long2 missing = load_hist_int(histogram, offset + p.bins * 4), local = 0;
-  for (uint b = lane; b < count; b += 32) local += load_hist_int(histogram, offset + b * 4);
-  long2 present = histogram_broadcast(histogram_prefix(local, lane), 31);
-  long2 total_int = p.use_parent_sums ? node_sums[node] : present + missing;
-  missing = total_int - present;
-  auto total = scalar_histogram_sum(total_int, scale);
-  float w = scalar_weight(total, p, bounds[node]);
-  Split best = {-INFINITY, 0, 0, 0, 0, 0, -1, 0, w, w, cox_float_result(total.x), cox_float_result(total.y)};
-  best.parent_weight = w;
-  uint order = 0xffffffffu;
-  if (allowed[ulong(node) * p.cols + feature]) {
-    float parent_gain = scalar_gain(total, w, p);
-    long2 preceding = 0;
-    for (uint begin = 0; begin < count; begin += 32) {
-      uint bin = begin + lane;
-      long2 value = bin < count ? load_hist_int(histogram, offset + bin * 4) : long2(0);
-      auto prefix = histogram_prefix(value, lane);
-      auto left = preceding + prefix;
-      preceding += histogram_broadcast(prefix, 31);
-      if (bin < count) {
-        float previous = best.gain;
-        consider_split(best, left, total_int - left, scale, cuts[ulong(feature) * p.bins + bin], 0,
-                       feature, monotone[feature], bounds[node], parent_gain, p);
-        if (best.gain > previous) order = bin;
-      }
-    }
-    preceding = 0;
-    for (uint begin = 0; begin < ((missing.x != 0 || missing.y != 0) ? count : 0); begin += 32) {
-      uint step = begin + lane;
-      uint bin = count - min(step + 1, count);
-      long2 value = step < count ? load_hist_int(histogram, offset + bin * 4) : long2(0);
-      auto prefix = histogram_prefix(value, lane);
-      auto right = preceding + prefix;
-      preceding += histogram_broadcast(prefix, 31);
-      if (step < count) {
-        float previous = best.gain;
-        float threshold = bin == 0 ? minima[feature] : cuts[ulong(feature) * p.bins + bin - 1];
-        consider_split(best, total_int - right, right, scale, threshold, 1,
-                       feature, monotone[feature], bounds[node], parent_gain, p);
-        if (best.gain > previous) order = count + step;
-      }
-    }
-  }
-  float maximum = simd_max(best.gain);
-  uint first = simd_min(best.gain == maximum ? order : 0xffffffffu);
-  uint winner = simd_min(best.gain == maximum && order == first ? lane : 0xffffffffu);
-  if (lane == winner) output[ulong(node) * p.cols + feature] = best;
+// Each of the eight SIMD groups needs its incoming carry and the
+// complete feature total. Scan the eight subtotals with a leading zero
+// so lane g always holds the exclusive prefix for group g.
+inline long2 histogram_group_scan(threadgroup const long2* sums, uint group, uint lane,
+                                  thread long2& present) {
+  long2 part = lane && lane <= 8 ? sums[lane - 1] : long2(0);
+  long2 prefix = histogram_prefix(part, lane);
+  present = histogram_broadcast(prefix, 8);
+  return histogram_broadcast(prefix, group);
 }
-#include "scalar_sparse.metal.h"
+
 #include "scalar_fused.metal.h"
 #include "scalar_parallel.metal.h"
 #include "scalar_compact.metal.h"
 #include "scalar_root_parallel.metal.h"
 #include "scalar_screen.metal.h"
+#include "scalar_sparse.metal.h"
 #include "histogram_fused_eval.metal.h"
 
 // Split long numeric features across SIMD groups. Integer carries and the
@@ -1365,9 +1482,9 @@ kernel void evaluate_scalar_tiles(device const uint* histogram [[buffer(0)]], de
   constant SplitParams& sp = p.split;
   uint feature = block.x, node = block.y, count = counts[feature];
   if (sp.has_categorical && categorical[feature]) {
-    if (!block.z && !lane)
-      evaluate_feature(histogram, scales, cuts, counts, minima, monotone, bounds, allowed, output,
-                       categorical, sorted, ranks, categories, node_sums, sp, uint2(feature, node));
+    if (!block.z)
+      evaluate_category_simd(histogram, scales, cuts, counts, monotone, bounds, allowed, output,
+                             sorted, ranks, categories, node_sums, sp, uint2(feature, node), lane);
     return;
   }
   auto index = ulong(node) * sp.cols + feature;
@@ -1383,7 +1500,7 @@ kernel void evaluate_scalar_tiles(device const uint* histogram [[buffer(0)]], de
   best.parent_weight = w;
   uint order = 0xffffffffu;
   if (begin < end && allowed[index]) {
-    float parent_gain = scalar_gain(total, w, sp);
+    ulong parent_gain = hist_parent_gain(total, w, bounds[node], sp);
     long2 preceding = carries[carry + block.z];
     for (uint first = begin; first < end; first += 32) {
       uint bin = first + lane;
@@ -1462,11 +1579,7 @@ kernel void select_splits(device const Split* candidates [[buffer(0)]],
     if (other.gain > result.gain) result = other;
   }
   if (result.feature >= 0) {
-    auto sums = split_parent_sums(long2(result.left_sum.g, result.left_sum.h),
-                                  long2(result.right_sum.g, result.right_sum.h), scales[p.group]);
-    result.applied_parent_weight = split_parent_weight(sums, p.reg_alpha, p.reg_lambda,
-                                                       p.max_delta_step, bounds[node]);
-    result.applied_parent_hessian = cox_float_result(sums.y);
+    result.applied_parent_hessian = split_parent_cover(result, scales[p.group].y);
   }
   best[node] = result;
 }
@@ -1499,11 +1612,7 @@ inline void select_split_group(device const Split* candidates, device Split* bes
   if (chosen == 0xffffffffu || isnan(row[0].gain)) chosen = 0;
   Split result = row[chosen];
   if (Applied && result.feature >= 0) {
-    auto sums = split_parent_sums(long2(result.left_sum.g, result.left_sum.h),
-                                  long2(result.right_sum.g, result.right_sum.h), scales[p.group]);
-    result.applied_parent_weight = split_parent_weight(sums, p.reg_alpha, p.reg_lambda,
-                                                       p.max_delta_step, bounds[node]);
-    result.applied_parent_hessian = cox_float_result(sums.y);
+    result.applied_parent_hessian = split_parent_cover(result, scales[p.group].y);
   }
   best[node] = result;
 }
@@ -1536,7 +1645,6 @@ inline bool split_left(float value, float threshold, uint default_left, uint spl
 }
 
 #include "vector_tree.metal.h"
-#include "refresh.metal.h"
 
 // Segmented scans follow the GPU row-partitioner design in CUDA XGBoost. Each
 // threadgroup scans one tile; a second kernel scans its node's tile counts.
@@ -1683,52 +1791,114 @@ kernel void plan_partitions_parallel_bins(PLAN_PARTITION_ARGUMENTS,
 // a child depends on tile arrival; its row set is the stable partition's.
 // Every consumer is order independent: histograms add exact modulo-2^64
 // integers, planners use counts, and the next partition is set based.
+template <bool Plan, uint Rows>
+inline uint partition_scatter(PartitionTask task, PartitionSegment segment,
+                              thread const uint* row, thread const uint* votes,
+                              device atomic_uint* cursors, device uint* output,
+                              uint tid, threadgroup uint* sums, threadgroup uint* bases,
+                              device const uint* codes = nullptr, device uint* ordered = nullptr) {
+  uint lane = tid & 31u, warp = tid >> 5;
+  uint first = warp * (Rows * 32) + lane, count = task.end - task.begin;
+  uint total = 0, prefix = 0;
+  #pragma unroll
+  for (uint k = 0; k < Rows; ++k) total += popcount(votes[k]);
+  if (!lane) sums[warp] = total;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  total = 0;
+  #pragma unroll
+  for (uint i = 0; i < 8 / Rows; ++i) {
+    if (i < warp) prefix += sums[i];
+    total += sums[i];
+  }
+  uint final_left = 0xffffffffu;
+  if (tid == 0) {
+    uint right = count - total;
+    uint left, rbase;
+    if (Plan) {
+      // The last tile knows the exact child counts and can emit the
+      // histogram plan without observing other workgroups' row stores.
+      uint add = kPartitionTileStep + total;
+      uint prior = atomic_fetch_add_explicit(cursors + segment.left, add, memory_order_relaxed);
+      left = prior & (kPartitionTileStep - 1u);
+      if ((prior + add) / kPartitionTileStep == segment.task_end - segment.task_begin) {
+        final_left = left + total;
+        atomic_store_explicit(cursors + segment.left, final_left, memory_order_relaxed);
+      }
+    } else {
+      left = total ? atomic_fetch_add_explicit(cursors + segment.left, total, memory_order_relaxed) : 0;
+    }
+    rbase = right ? atomic_fetch_add_explicit(cursors + segment.right, right, memory_order_relaxed) : 0;
+    bases[0] = segment.begin + left;
+    bases[1] = segment.end - rbase - right;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  #pragma unroll
+  for (uint k = 0; k < Rows; ++k) {
+    uint pos = first + k * 32;
+    if (pos < count) {
+      uint rank = prefix + popcount(votes[k] & ((1u << lane) - 1u));
+      uint dst = (votes[k] & (1u << lane)) ? bases[0] + rank : bases[1] + (pos - rank);
+      output[dst] = row[k];
+      if (ordered) ordered[dst] = codes[row[k]];
+    }
+    prefix += popcount(votes[k]);
+  }
+  return final_left;
+}
+
 // With Bins, a parent whose planner found an equal cut compares the
 // feature-major bin of the same data instead of gathering row-major floats.
-template <bool Bins>
-inline void partition_two_ended_tile(device const float* data, device const uint* rows,
+template <bool Bins, bool Plan = false, uint Rows = 1>
+inline uint partition_two_ended_tile(device const float* data, device const uint* rows,
                                      device const Split* splits, device const PartitionTask* tasks,
                                      device const PartitionSegment* segments, device atomic_uint* cursors,
                                      device uint* output, device const uint* categories,
                                      constant PartitionParams& p, uint block, uint tid,
-                                     threadgroup uint* sums, threadgroup uint* bases,
+                                     threadgroup uint* sums, threadgroup uint* bases, thread uint& segment_id,
                                      device const ushort* bins = nullptr,
-                                     device const uint* bin_splits = nullptr) {
-  PartitionTask task = tasks[block];
-  uint index = task.begin + tid, row = 0;
-  bool valid = index < task.end, left = false;
-  if (valid) {
-    Split split = splits[task.node];
-    row = rows[index];
-    uint bin_split = Bins ? bin_splits[task.node] : 0xffffffffu;
-    if (Bins && bin_split != 0xffffffffu) {
-      uint bin = load_bin(bins, ulong(split.feature) * p.rows + row, 0);
-      left = bin == 0xffffffffu ? bool(split.default_left) : bin <= bin_split;
-    } else {
-      float value = data[ulong(row) * p.cols + uint(split.feature)];
-      left = split_left(value, split.threshold, split.default_left, split.split_type,
-                        split.category_begin, split.category_count, categories);
-    }
+                                     device const uint* bin_splits = nullptr,
+                                     device const uint* codes = nullptr, device uint* ordered = nullptr) {
+  PartitionTask task;
+  if (Bins && (p.padding & kPartitionImplicitTiles)) {
+    // Each SIMD group locates the owning range in the at-most-32 sorted
+    // ends. The controller emits no per-tile records for these frontiers.
+    uint lane = tid & 31u;
+    uint end = lane < (p.nodes >> 1) ? segments[lane].task_end : 0xffffffffu;
+    uint id = simd_sum(uint(end <= block));
+    PartitionSegment segment = segments[id];
+    uint begin = segment.begin + (block - segment.task_begin) * 256u;
+    task = PartitionTask{begin, begin + min(256u, segment.end - begin), id, id};
+  } else {
+    task = tasks[block];
   }
-  uint prefix = simd_prefix_exclusive_sum(uint(left));
-  uint sum = simd_sum(uint(left));
-  if ((tid & 31) == 0) sums[tid / 32] = sum;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint total = 0;
-  for (uint i = 0; i < 8; ++i) {
-    if (i < tid / 32) prefix += sums[i];
-    total += sums[i];
-  }
+  // Each SIMD group handles one contiguous stripe of the tile with
+  // one ballot per 32 rows. Keep task boundaries and within-tile order.
+  uint lane = tid & 31u, warp = tid >> 5;
+  segment_id = task.segment;
   PartitionSegment segment = segments[task.segment];
-  uint right = task.end - task.begin - total;
-  if (tid == 0) {
-    bases[0] = total ? atomic_fetch_add_explicit(cursors + segment.left, total, memory_order_relaxed) : 0;
-    bases[1] = right ? atomic_fetch_add_explicit(cursors + segment.right, right, memory_order_relaxed) : 0;
+  Split split = splits[task.node];
+  uint bin_split = Bins ? bin_splits[task.node] : 0xffffffffu;
+  uint row[Rows], votes[Rows];
+  uint first = warp * (Rows * 32) + lane, count = task.end - task.begin;
+  #pragma unroll
+  for (uint k = 0; k < Rows; ++k) {
+    uint pos = first + k * 32;
+    bool left = false;
+    if (pos < count) {
+      uint index = task.begin + pos;
+      row[k] = p.padding & kPartitionIdentityRows ? index : rows[index];
+      if (Bins && bin_split != 0xffffffffu) {
+        uint bin = load_bin(bins, ulong(split.feature) * p.rows + row[k], 0);
+        left = bin == 0xffffffffu ? bool(split.default_left) : bin <= bin_split;
+      } else {
+        float v = data[ulong(row[k]) * p.cols + uint(split.feature)];
+        left = split_left(v, split.threshold, split.default_left, split.split_type,
+                          split.category_begin, split.category_count, categories);
+      }
+    }
+    votes[k] = uint(simd_vote::vote_t(simd_ballot(left)));
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (!valid) return;
-  output[left ? segment.begin + bases[0] + prefix
-              : segment.end - bases[1] - right + (tid - prefix)] = row;
+  return partition_scatter<Plan, Rows>(task, segment, row, votes, cursors, output, tid, sums, bases, codes, ordered);
 }
 #define PARTITION_TWO_ENDED_ARGUMENTS \
     device const float* data [[buffer(0)]], device const uint* rows [[buffer(1)]], \
@@ -1740,8 +1910,9 @@ kernel void partition_two_ended(PARTITION_TWO_ENDED_ARGUMENTS,
                                 uint block [[threadgroup_position_in_grid]],
                                 uint tid [[thread_index_in_threadgroup]]) {
   threadgroup uint sums[8], bases[2];
+  uint id;
   partition_two_ended_tile<false>(data, rows, splits, tasks, segments, cursors, output, categories,
-                                  p, block, tid, sums, bases);
+                                  p, block, tid, sums, bases, id);
 }
 kernel void partition_two_ended_bins(PARTITION_TWO_ENDED_ARGUMENTS,
                                      device const ushort* bins [[buffer(9)]],
@@ -1749,9 +1920,48 @@ kernel void partition_two_ended_bins(PARTITION_TWO_ENDED_ARGUMENTS,
                                      uint block [[threadgroup_position_in_grid]],
                                      uint tid [[thread_index_in_threadgroup]]) {
   threadgroup uint sums[8], bases[2];
+  uint id;
   partition_two_ended_tile<true>(data, rows, splits, tasks, segments, cursors, output, categories,
-                                 p, block, tid, sums, bases, bins, bin_splits);
+                                 p, block, tid, sums, bases, id, bins, bin_splits);
 }
+kernel void partition_bins_codes(PARTITION_TWO_ENDED_ARGUMENTS,
+                                     device const ushort* bins [[buffer(9)]],
+                                     device const uint* bin_splits [[buffer(10)]],
+                                     device const uint* codes [[buffer(11)]],
+                                     device uint* ordered [[buffer(12)]],
+                                     uint block [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup uint sums[8], bases[2];
+  uint id;
+  partition_two_ended_tile<true>(data, rows, splits, tasks, segments, cursors, output, categories,
+                                 p, block, tid, sums, bases, id, bins, bin_splits, codes, ordered);
+}
+#define PARTITION_PLAN_BINS(name, n) \
+kernel void name(PARTITION_TWO_ENDED_ARGUMENTS, \
+                                    device const ushort* bins [[buffer(9)]], \
+                                    device const uint* bin_splits [[buffer(10)]], \
+                                    device uint* offsets [[buffer(11)]], \
+                                    device const uint* parents [[buffer(12)]], \
+                                    device HistTask* histogram_tasks [[buffer(13)]], \
+                                    device HistSubtract* subtraction [[buffer(14)]], \
+                                    device atomic_uint* arguments [[buffer(15)]], \
+                                    device uint* fill_nodes [[buffer(16)]], \
+                                    device atomic_uint* fill_args [[buffer(17)]], \
+                                    constant HistogramPlanParams& hp [[buffer(18)]], \
+                                    uint block [[threadgroup_position_in_grid]], \
+                                    uint tid [[thread_index_in_threadgroup]]) { \
+  threadgroup uint sums[8], bases[2]; \
+  uint id; \
+  uint left = partition_two_ended_tile<true, true, n>(data, rows, splits, tasks, segments, cursors, output, \
+                                                    categories, p, block, tid, sums, bases, id, bins, bin_splits); \
+  if (left != 0xffffffffu) { \
+    plan_child_histograms(segments[id], id, left, offsets, parents, histogram_tasks, subtraction, \
+                          arguments, fill_nodes, fill_args, hp); \
+  } \
+}
+PARTITION_PLAN_BINS(partition_and_plan_bins, 1)
+PARTITION_PLAN_BINS(partition_and_plan_bins_4, 4)
+#undef PARTITION_PLAN_BINS
 #undef PARTITION_TWO_ENDED_ARGUMENTS
 
 kernel void partition_segment_flags(device const float* data [[buffer(0)]],
@@ -2073,6 +2283,8 @@ kernel void predict_bins(device const float* data [[buffer(0)]],
   }
   output[idx] = sum;
 }
+#include "predict_numeric.metal.h"
+
 // Cooperative threadgroup tree-node caching: loads each shallow/medium tree
 // (<= 256 nodes = 12 KiB SRAM) once per 256-row tile so all 256 rows traverse
 // fast threadgroup SRAM instead of pointer-chasing global memory.
@@ -2621,17 +2833,12 @@ kernel void metric_sort(device const float* predictions [[buffer(0)]],
     if (p.multiclass) y = float(uint(y) == block.y);
     value = float4(predictions[ulong(row) * p.groups + block.y], y * weights[row], (1 - y) * weights[row], 0);
   }
-  values[tid] = value;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint k = 2; k <= 256; k <<= 1) for (uint j = k >> 1; j; j >>= 1) {
-    float4 a = values[tid], b = values[tid ^ j];
+    float4 peer = bitonic_peer(value, values, tid, j);
     bool take_max = ((tid & k) == 0) == ((tid & j) == 0);
-    float4 next = take_max ? (a.x >= b.x ? a : b) : (a.x <= b.x ? a : b);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    values[tid] = next;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!(take_max ? value.x >= peer.x : value.x <= peer.x)) value = peer;
   }
-  output[ulong(block.y) * p.stride + row] = values[tid];
+  output[ulong(block.y) * p.stride + row] = value;
 }
 kernel void metric_merge(device const float4* source [[buffer(0)]],
                          device float4* dest [[buffer(1)]],
@@ -2742,5 +2949,20 @@ kernel void stream_copy(device const float4* input [[buffer(0)]],
 }
 
 #include "radix_sort.metal.h"
+#include "refresh.metal.h"
 #include "sparse_data.metal.h"
 #include "histogram_csr.metal.h"
+// CSR columns are unique within a row. The column-major query scratch
+// has already been filled with NaNs, including rows with no stored values.
+kernel void shap_scatter_xt(device const uint* row_ptr [[buffer(0)]],
+                            device const uint* col_idx [[buffer(1)]],
+                            device const float* values [[buffer(2)]],
+                            device float* xt [[buffer(3)]],
+                            constant ShapTreeParams& p [[buffer(4)]],
+                            uint row [[thread_position_in_grid]]) {
+  if (row >= p.rows) return;
+  for (uint i = row_ptr[row]; i < row_ptr[row + 1]; ++i)
+    xt[ulong(col_idx[i]) * p.rows + row] = values[i];
+}
+
+#include "shap_tree.metal.h"

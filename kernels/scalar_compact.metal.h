@@ -58,31 +58,20 @@ inline void evaluate_compact_subtracted_feature(
   float2 scale = scales[p.group];
   if (tid == 0) {
     auto total = FastStats ? scalar_histogram_sum_fast(total_int, scale) : scalar_histogram_sum(total_int, scale);
-    float2 score;
-    if (FusedScore) score = scalar_weight_gain_fused(total, p, bounds[node]);
-    else {
-      score.x = scalar_weight(total, p, bounds[node]);
-      score.y = scalar_gain_fast(total, score.x, p);
-    }
-    float w = score.x;
+    float w = FusedScore ? scalar_weight_gain_fused(total, p, bounds[node]).x : scalar_weight(total, p, bounds[node]);
     parent[0] = as_type<uint>(w);
     parent[1] = as_type<uint>(cox_float_result(total.x));
     parent[2] = as_type<uint>(cox_float_result(total.y));
-    parent[3] = as_type<uint>(score.y);
+    uint2 gain = as_type<uint2>(hist_parent_gain(total, w, bounds[node], p));
+    parent[3] = gain.x;
+    parent[4] = gain.y;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  long2 preceding = 0, present = 0;
-  uint compact_offset = 0, active_count = 0;
-  for (uint g = 0; g < 8; ++g) {
-    long2 sum = group_sums[g];
-    uint size = group_counts[g];
-    present += sum;
-    active_count += size;
-    if (g < group) {
-      preceding += sum;
-      compact_offset += size;
-    }
-  }
+  long2 present;
+  long2 preceding = histogram_group_scan(group_sums, group, lane, present);
+  uint prefix_count = simd_prefix_exclusive_sum(lane < 8 ? group_counts[lane] : 0u);
+  uint compact_offset = simd_broadcast(prefix_count, group);
+  uint active_count = simd_broadcast(prefix_count, 8);
   if (retained) {
     uint destination = compact_offset + local_rank;
     compact_prefixes[destination] = preceding + prefix;
@@ -101,7 +90,7 @@ inline void evaluate_compact_subtracted_feature(
     // prefix is therefore exactly the original exclusive prefix at this bin.
     long2 before = tid ? compact_prefixes[tid - 1] : long2(0);
     bool nonzero = left.x != before.x || left.y != before.y;
-    float parent_gain = as_type<float>(parent[3]);
+    ulong parent_gain = as_type<ulong>(uint2(parent[3], parent[4]));
     if (nonzero || bin == 0) {
       float previous = best.gain;
       if (FusedScore)
@@ -169,7 +158,7 @@ inline void evaluate_compact_subtracted_feature(
 
 kernel void evaluate_splits_compact_subtracted_gain(COMPACT_SPLIT_ARGUMENTS) {
   threadgroup long2 sums[8], prefixes[256];
-  threadgroup uint sizes[8], bins[256], choices[25], parent[4];
+  threadgroup uint sizes[8], bins[256], choices[25], parent[5];
   evaluate_compact_subtracted_feature<false>(histogram, scales, cuts, counts, minima, monotone,
       bounds, allowed, output, node_sums, p, parent_histogram, subtraction, id, tid,
       sums, sizes, prefixes, bins, choices, parent);
@@ -177,7 +166,7 @@ kernel void evaluate_splits_compact_subtracted_gain(COMPACT_SPLIT_ARGUMENTS) {
 
 kernel void evaluate_splits_compact_subtracted_gain_stats(COMPACT_SPLIT_ARGUMENTS) {
   threadgroup long2 sums[8], prefixes[256];
-  threadgroup uint sizes[8], bins[256], choices[25], parent[4];
+  threadgroup uint sizes[8], bins[256], choices[25], parent[5];
   evaluate_compact_subtracted_feature<true>(histogram, scales, cuts, counts, minima, monotone,
       bounds, allowed, output, node_sums, p, parent_histogram, subtraction, id, tid,
       sums, sizes, prefixes, bins, choices, parent);
@@ -185,7 +174,7 @@ kernel void evaluate_splits_compact_subtracted_gain_stats(COMPACT_SPLIT_ARGUMENT
 
 kernel void evaluate_splits_compact_subtracted_gain_stats_score(COMPACT_SPLIT_ARGUMENTS) {
   threadgroup long2 sums[8], prefixes[256];
-  threadgroup uint sizes[8], bins[256], choices[25], parent[4];
+  threadgroup uint sizes[8], bins[256], choices[25], parent[5];
   evaluate_compact_subtracted_feature<true, true>(histogram, scales, cuts, counts, minima, monotone,
       bounds, allowed, output, node_sums, p, parent_histogram, subtraction, id, tid,
       sums, sizes, prefixes, bins, choices, parent);
@@ -193,7 +182,7 @@ kernel void evaluate_splits_compact_subtracted_gain_stats_score(COMPACT_SPLIT_AR
 
 kernel void evaluate_splits_compact_terminal_gain(COMPACT_SPLIT_ARGUMENTS) {
   threadgroup long2 sums[8], prefixes[256];
-  threadgroup uint sizes[8], bins[256], choices[25], parent[4];
+  threadgroup uint sizes[8], bins[256], choices[25], parent[5];
   evaluate_compact_subtracted_feature<false, false, false>(histogram, scales, cuts, counts, minima, monotone,
       bounds, allowed, output, node_sums, p, parent_histogram, subtraction, id, tid,
       sums, sizes, prefixes, bins, choices, parent);
@@ -201,7 +190,7 @@ kernel void evaluate_splits_compact_terminal_gain(COMPACT_SPLIT_ARGUMENTS) {
 
 kernel void evaluate_splits_compact_terminal_gain_stats(COMPACT_SPLIT_ARGUMENTS) {
   threadgroup long2 sums[8], prefixes[256];
-  threadgroup uint sizes[8], bins[256], choices[25], parent[4];
+  threadgroup uint sizes[8], bins[256], choices[25], parent[5];
   evaluate_compact_subtracted_feature<true, false, false>(histogram, scales, cuts, counts, minima, monotone,
       bounds, allowed, output, node_sums, p, parent_histogram, subtraction, id, tid,
       sums, sizes, prefixes, bins, choices, parent);
@@ -209,7 +198,7 @@ kernel void evaluate_splits_compact_terminal_gain_stats(COMPACT_SPLIT_ARGUMENTS)
 
 kernel void evaluate_splits_compact_terminal_gain_stats_score(COMPACT_SPLIT_ARGUMENTS) {
   threadgroup long2 sums[8], prefixes[256];
-  threadgroup uint sizes[8], bins[256], choices[25], parent[4];
+  threadgroup uint sizes[8], bins[256], choices[25], parent[5];
   evaluate_compact_subtracted_feature<true, true, false>(histogram, scales, cuts, counts, minima, monotone,
       bounds, allowed, output, node_sums, p, parent_histogram, subtraction, id, tid,
       sums, sizes, prefixes, bins, choices, parent);

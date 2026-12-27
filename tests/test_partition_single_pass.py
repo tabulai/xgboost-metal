@@ -31,6 +31,46 @@ def train(X, y, enabled, *, params=None, metadata=None, rounds=2, quantile=False
     return snapshot(model, [data, xgb.DMatrix(X, **query_metadata)]), stats
 
 
+@pytest.mark.parametrize("rows,missing,sample,depth,mode", [
+    (8192, False, 1, 4, 1), (8193, True, 1, 7, 2), (16639, False, 0.63, 8, 2),
+    (32769, True, 1, 9, 1), (65537, False, 1, 10, 2),
+])
+def test_last_partition_tile_plans_the_next_histogram(rows, missing, sample, depth, mode):
+    # A very uneven, row-ordered root produces both all-left and all-right
+    # tiles. Later levels include partial tiles and pruned branches.
+    X, y, _, _ = inputs("missing" if missing else "regression", rows)
+    X[:, 1] = np.arange(rows) >= 285
+    y += X[:, 1] * 20
+    params = dict(max_depth=depth, subsample=sample, metal_histogram_schedule=mode,
+                  metal_histogram_rows=512, metal_features_per_group=4,
+                  metal_fused_hist_eval=1, metal_fused_min_depth=5,
+                  metal_coalesce_encoders=int(mode == 2))
+    models = []
+    for enabled in [0, 1]:
+        result, stats = train(X, y, 1, bins=256, rounds=3,
+                              params=dict(**params, metal_partition_plan_fusion=enabled,
+                                          metal_partition_inline=enabled,
+                                          metal_histogram_direct_root=enabled))
+        models.append(result)
+        for row in stats:
+            assert row["tuning"]["partition_plan_fusion"] == enabled
+            assert row["tuning"]["partition_inline"] == enabled
+            assert row["tuning"]["histogram_direct_root"] == int(enabled and sample == 1)
+    assert_identical(*models)
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+def test_partition_reservation_counter_limit(extra):
+    # The counter has 12 bits and each reservation covers at most 256 rows.
+    rows = 4095 * 256 + extra
+    X = (np.arange(rows, dtype=np.uint32) // 1024 % 16).astype(np.float32).reshape(-1, 1)
+    y = (X[:, 0] > 3).astype(np.float32)
+    control, _ = train(X, y, 1, rounds=1, params=dict(max_depth=2, metal_partition_plan_fusion=0))
+    actual, stats = train(X, y, 1, rounds=1, params=dict(max_depth=2))
+    assert_identical(control, actual)
+    assert stats[0]["tuning"]["partition_plan_fusion"] == int(extra == 0)
+
+
 def compare(X, y, *, expected_active=1, **kwargs):
     expected, controls = train(X, y, 0, **kwargs)
     actual, stats = train(X, y, 1, **kwargs)

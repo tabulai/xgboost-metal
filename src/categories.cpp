@@ -3,6 +3,8 @@
 #include <array>
 #include <cstring>
 #include <numeric>
+#include <unordered_map>
+#include <utility>
 
 namespace metalgb {
 namespace {
@@ -28,6 +30,7 @@ Json category_column(Json const& descriptor) {
   if (descriptor.contains("offsets")) {
     Array offsets(descriptor.at("offsets")), text(descriptor.at("values"));
     require(offsets.size() > 1, "Categorical feature must have at least one category.");
+    names.get_ref<Json::array_t&>().reserve(offsets.size() - 1);
     auto chars = reinterpret_cast<char const*>(text.pointer);
     for (std::size_t i = 0; i + 1 < offsets.size(); ++i) {
       auto begin = offsets.at(i), end = offsets.at(i + 1);
@@ -40,6 +43,7 @@ Json category_column(Json const& descriptor) {
   require(array.shape.size() == 1 && (array.type[1] == 'i' || array.type[1] == 'u'),
           "Category names must be strings or integers; floating-point category names are not supported.");
   require(array.size() > 0, "Categorical feature must have at least one category.");
+  names.get_ref<Json::array_t&>().reserve(array.size());
   auto width = std::stoul(array.type.substr(2));
   bool signed_type = array.type[1] == 'i';
   int type = (width == 1 ? 9 : width == 2 ? 11 : width == 4 ? 13 : 15) + !signed_type;
@@ -166,7 +170,8 @@ Json CategoryStorage::array_interfaces() {
 
 namespace {
 Buffer recode_values(Buffer const& data, u32 rows, u32 cols, Json const& categories,
-                     Json const& reference, bool construction, bool column_major) {
+                     Json const& reference, bool construction, float missing, Command& command,
+                     SparseStorage const* csr = nullptr) {
   require(reference.size() == cols && categories.size() == cols, "Category metadata does not match the feature count.");
   std::vector<std::array<u32, 2>> offsets(cols, {UINT32_MAX, 0});
   std::vector<u32> mapping;
@@ -178,38 +183,69 @@ Buffer recode_values(Buffer const& data, u32 rows, u32 cols, Json const& categor
     require(source.at("type") == target.at("type"), "Category name dtypes do not match the training data.");
     auto const& names = source.at("values");
     auto const& target_names = target.at("values");
-    std::map<Json, u32> codes;
-    for (u32 i = 0; i < target_names.size(); ++i) codes.emplace(target_names[i], i);
+    require(target_names.size() <= UINT32_MAX && names.size() <= UINT32_MAX - mapping.size(),
+            "Category index exceeds 32 bits.");
     offsets[c] = {static_cast<u32>(mapping.size()), static_cast<u32>(names.size())};
-    for (auto const& name : names) {
-      auto it = codes.find(name);
-      require(it != codes.end(), "Found a category not in the training data for feature " + std::to_string(c) + ": " + name.dump());
-      mapping.push_back(it->second);
-    }
+    // Use the declared column type. String keys borrow immutable storage
+    // from the reference, and integers retain their full width.
+    auto append = [&](auto key) {
+      using Key = decltype(key(std::declval<Json const&>()));
+      std::unordered_map<Key, u32> codes;
+      codes.reserve(target_names.size());
+      for (u32 i = 0; i < target_names.size(); ++i) codes.emplace(key(target_names[i]), i);
+      for (auto const& name : names) {
+        auto it = codes.find(key(name));
+        if (it == codes.end())
+          throw std::invalid_argument("Found a category not in the training data for feature " +
+                                      std::to_string(c) + ": " + name.dump());
+        mapping.push_back(it->second);
+      }
+    };
+    if (source.at("type") == 0)
+      append([](Json const& name) -> std::string_view { return name.get_ref<std::string const&>(); });
+    else
+      append([](Json const& name) { return name.get<u64>(); });
   }
   Buffer offset_buffer(offsets.data(), offsets.size() * sizeof(offsets[0]));
   Buffer mapping_buffer(mapping.data(), mapping.size() * sizeof(u32));
-  Buffer output(data.size()), invalid(sizeof(u32)); invalid.zero();
-  CategoryRecodeParams p{rows, cols, static_cast<u32>(column_major)};
-  Command command("recode categorical values");
-  command.dispatch("recode_categories", {data, offset_buffer, mapping_buffer, output, invalid},
-                   p, {div_up(rows, 256), cols, 1});
+  auto output = Buffer::for_overwrite(data.size());
+  Buffer invalid(sizeof(u32));
+  invalid.zero();
+  CategoryRecodeParams p{rows, cols, static_cast<u32>(construction), missing};
+  if (csr) {
+    if (csr->nnz)
+      command.dispatch("recode_csr_categories",
+                       {data, offset_buffer, mapping_buffer, output, invalid, csr->csr_col_idx},
+                       csr->nnz, {div_up(csr->nnz, 256), 1, 1});
+  } else if (rows && cols) {
+    auto width = std::min(cols, 32u);
+    auto height = 256u / width;
+    command.dispatch("recode_categories", {data, offset_buffer, mapping_buffer, output, invalid},
+                     p, {div_up(cols, width), div_up(rows, height), 1}, {width, height, 1});
+  }
   command.wait();
-  require(!invalid.as<u32>()[0], "Categorical input contains an invalid category code.");
+  auto flags = *invalid.as<u32>();
+  require(!(flags & 1), "Categorical input contains an invalid category code.");
+  require(!(flags & 2), "Input data contains infinity or a value too large for float32.");
   return output;
 }
 }
 
 Buffer recode_category_input(Buffer const& values, u32 rows, u32 cols, Json const& categories,
-                             Json const& reference, bool column_major) {
-  return recode_values(values, rows, cols, categories, reference, true, column_major);
+                             Json const& reference, float missing, Command& command) {
+  return recode_values(values, rows, cols, categories, reference, true, missing, command);
 }
 
 Buffer Matrix::data_for_categories(Json const& reference) const {
-  if (!has_categories(reference) || !has_categories(categories) || reference == categories) return data;
+  // Preserve the input layout. Calling dense_data() while holding the
+  // recoding lock would try to acquire the same lock on a sparse matrix.
+  auto const& values = is_sparse() ? sparse_->csr_val : data;
+  if (!has_categories(reference) || !has_categories(categories) || reference == categories) return values;
   std::lock_guard lock(recode_mutex_);
   if (recoded_data_ && recoded_generation_ == generation && recoded_categories_ == reference) return recoded_data_;
-  auto output = recode_values(dense_data(), rows, cols, categories, reference, false, false);
+  Command command("recode categorical values");
+  auto output = recode_values(values, rows, cols, categories, reference, false, kNaN, command,
+                              sparse_.get());
   recoded_categories_ = reference; recoded_generation_ = generation; recoded_data_ = output;
   return output;
 }

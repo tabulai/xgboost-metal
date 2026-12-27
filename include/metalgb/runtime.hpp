@@ -19,6 +19,8 @@ class Buffer {
   explicit Buffer(std::size_t bytes);
   Buffer(void const* data, std::size_t bytes);
   template <class T> explicit Buffer(std::span<T const> data) : Buffer(data.data(), data.size_bytes()) {}
+  // Contents are unspecified until the producer has written every element.
+  static Buffer for_overwrite(std::size_t bytes);
   static std::size_t page_size();
   // Wrap page-aligned host memory zero-copy when possible; falls back to copying.
   static Buffer view_readonly(void const* data, std::size_t bytes, bool* zero_copied = nullptr);
@@ -62,9 +64,11 @@ class Runtime {
   [[nodiscard]] void* queue() const;
   [[nodiscard]] std::uint64_t recommended_working_set() const;
   [[nodiscard]] void* pipeline(std::string_view name);
+  [[nodiscard]] bool fits_threadgroup_memory(std::string_view name);
   static void const* shared_mtl_buffer_contents(void* mtl_buffer);
  private:
   friend class Command;
+  friend class Buffer;
   Runtime();
   ~Runtime();
   struct Impl;

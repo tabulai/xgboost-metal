@@ -4,6 +4,31 @@ import numpy as np
 import pytest
 import xgboost as xgb
 
+from test_gpu_tree import assert_identical, profile, snapshot
+
+
+@pytest.mark.parametrize("bins,missing", [(32, False), (64, True), (256, False), (256, True)])
+@pytest.mark.parametrize("sampled", [False, True])
+def test_packed_vector_histograms(bins, missing, sampled):
+    # An incomplete last word, several row tiles, and different final-column
+    # splits for each target exercise the target strides and selective clears.
+    rng = np.random.default_rng(1089)
+    X = rng.standard_normal((16387, 13), dtype=np.float32)
+    y = np.column_stack([X[:, -1], X[:, -2] * X[:, 3], X[:, -3] - X[:, -1]])
+    if missing:
+        X[::7, -1] = np.nan
+        X[::11, 1::3] = np.nan
+    weights = rng.uniform(0.1, 2.0, len(X)).astype(np.float32) if sampled else None
+    data = xgb.DMatrix(X, label=y, weight=weights)
+    params = dict(max_depth=5, max_bin=bins, multi_strategy="multi_output_tree", seed=130,
+                  subsample=0.7 if sampled else 1.0, metal_features_per_group=4, metal_histogram_rows=512)
+    results = []
+    for width in [0, 16]:
+        model = xgb.train(dict(**params, metal_histogram_packed_bins=width), data, 4)
+        assert profile(model)["tuning"]["histogram_packed_bins"] == width
+        results.append(snapshot(model, [data]))
+    assert_identical(*results)
+
 
 def compare_vector_models(model, reference_file):
     own = json.loads(model.save_raw(raw_format="json"))["learner"]["gradient_booster"]["model"]

@@ -45,17 +45,12 @@ kernel void sampling_magnitudes(device const Pair* gradients [[buffer(0)]],
     value = sqrt(sum);
     magnitude[row] = value;
   }
-  values[tid] = value;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint k = 2; k <= 256; k <<= 1) for (uint j = k >> 1; j; j >>= 1) {
-    float a = values[tid], b = values[tid ^ j];
+    float peer = bitonic_peer(value, values, tid, j);
     bool take_min = ((tid & k) == 0) == ((tid & j) == 0);
-    float next = take_min ? min(a, b) : max(a, b);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    values[tid] = next;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    value = take_min ? min(value, peer) : max(value, peer);
   }
-  sorted[row] = float2(values[tid], 0);
+  sorted[row] = float2(value, 0);
 }
 
 kernel void sampling_prefix(device const float2* sorted [[buffer(0)]], device float* prefix [[buffer(1)]],

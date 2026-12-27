@@ -19,10 +19,12 @@ inline Extended extended_float(float value) {
   if (!magnitude) return Extended{float2(0), 0};
   uint exponent = magnitude >> 23, mantissa = magnitude & 0x7fffffu;
   if (exponent == 255) return Extended{float2(value, 0), 0};
-  int power = exponent ? int(exponent) - 150 : -149;
-  if (exponent) mantissa |= 0x800000u;
+  // A normal binary32 number is already normalized. Replace its biased
+  // exponent by 126 to move the significand into [0.5, 1) exactly.
+  if (exponent) return Extended{float2(as_type<float>((bits & 0x807fffffu) | 0x3f000000u), 0),
+                                int(exponent) - 126};
   float sign = bits & 0x80000000u ? -1.0f : 1.0f;
-  return extended_normalize(float2(sign * float(mantissa), 0), power);
+  return extended_normalize(float2(sign * float(mantissa), 0), -149);
 }
 inline Extended extended_negate(Extended value) { return Extended{-value.significand, value.exponent}; }
 inline Extended extended_add(Extended a, Extended b) {

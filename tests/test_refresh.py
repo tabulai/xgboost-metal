@@ -519,3 +519,52 @@ def test_empty_prediction_shapes_against_reference(reference, booster, objective
         np.testing.assert_array_equal(model.predict(empty, **options), expected[name])
     for i, options in enumerate(requests):
         np.testing.assert_array_equal(model.predict(empty, **options), expected[f"request_{i}"])
+
+
+@pytest.mark.parametrize("rows", [1, 31, 255, 256, 257, 4097, 65537])
+@pytest.mark.parametrize("columns", [False, True])
+def test_refresh_radix_preserves_row_order(rows, columns):
+    rng = np.random.default_rng(387)
+    x = rng.standard_normal((16384, 12), dtype=np.float32)
+    x[:, 0] = rng.integers(0, 15, len(x))
+    y = x[:, 1] * 0.5 + np.where(x[:, 0] < 5, -2.0, 0.5) + x[:, 9]
+    x[::11, 1] = np.nan
+    meta = dict(feature_types=["c"] + ["q"] * 11)
+    model = xgb.train(dict(max_depth=8, base_score=0), xgb.DMatrix(x, label=y, **meta), 3)
+    selected = rng.integers(0, len(x), rows)
+    # Wide exponent spread makes changing the order inside a leaf observable.
+    target = np.ldexp(y[selected], rng.integers(-16, 16, rows)).astype(np.float32)
+    data = xgb.DMatrix(x[selected], label=target, **meta)
+    params = dict(process_type="update", updater="refresh,prune", gamma=0.15,
+                  max_depth=6, metal_refresh_columns=columns)
+    refreshed = [xgb.train(dict(**params, metal_refresh_radix=enabled), data, 3, xgb_model=model)
+                 for enabled in [0, 1]]
+    assert refreshed[0].save_raw() == refreshed[1].save_raw()
+    np.testing.assert_array_equal(refreshed[0].predict(data).view(np.uint32),
+                                  refreshed[1].predict(data).view(np.uint32))
+
+
+@pytest.mark.parametrize("updater", ["refresh", "prune", "refresh,prune", "prune,refresh,prune"])
+@pytest.mark.parametrize("sparse", [False, True])
+def test_fused_update_margins(updater, sparse):
+    X, y = dataset(4097)
+    if sparse:
+        X = pytest.importorskip("scipy.sparse").csr_matrix(np.nan_to_num(X))
+    original = xgb.train(dict(max_depth=5, base_score=0), xgb.DMatrix(X, label=y), 7)
+    data = xgb.DMatrix(X, label=y + 0.75)
+    held_out = xgb.DMatrix(X[:512], label=y[:512])
+    params = dict(process_type="update", updater=updater, max_depth=4, gamma=0.5,
+                  metal_coalesce_encoders=1, metal_compute_fill=1)
+    results = []
+    for enabled in [0, 1]:
+        model = xgb.Booster(dict(**params, metal_gradient_root_fusion=enabled),
+                            [data], model_file=original)
+        scores = []
+        for iteration in range(7):
+            model.update(data, iteration)
+            if iteration in (2, 5):
+                scores.append(model.eval_set([(held_out, "valid"), (data, "train")], iteration))
+            if iteration == 4:
+                model.set_param({"metal_defer_prediction": 0, "updater": updater})
+        results.append((model.save_raw(), scores, model.predict(data).tobytes()))
+    assert results[0] == results[1]

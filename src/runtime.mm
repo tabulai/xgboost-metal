@@ -5,6 +5,7 @@
 #import <Metal/Metal.h>
 #include <mach/vm_page_size.h>
 #include <atomic>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -54,9 +55,46 @@ struct Runtime::Impl {
   std::uint64_t recommended_working_set{0};
   std::map<std::string, PipelineInfo, std::less<>> pipelines;
   std::mutex mutex;
+  id<MTLHeap> storage{nil};
+  std::mutex storage_mutex;
   ~Impl() {
     for (auto const& [name, info] : pipelines) [info.state release];
+    [storage release];
     [library release]; [queue release]; [device release];
+  }
+  // Repeated matrix construction otherwise faults in and zeroes a fresh
+  // allocation on every call. Metal's automatic heap recycles the pages
+  // only after the *native* buffer is released, including all pending GPU
+  // uses. Never alias live buffers or rely on the host reference count.
+  id<MTLBuffer> allocate_storage(std::size_t bytes) {
+    constexpr auto options = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeTracked;
+    // Two 128.5 MiB banks (depth 12, 32 columns, 256 bins) and
+    // their split queues can share the same heap. Smaller jobs grow
+    // it on demand, and the working-set fraction caps smaller devices.
+    // Leave one-off allocations above 256 MiB outside this heap:
+    // a single large sketch buffer would displace reusable storage.
+    if (bytes > (256u << 20)) return nil;
+    auto limit = std::min<std::size_t>(320u << 20, recommended_working_set / 64);
+    if (bytes > limit) return nil;
+    auto layout = [device heapBufferSizeAndAlignWithLength:bytes options:options];
+    if (!layout.size || layout.size > limit) return nil;
+    std::lock_guard lock(storage_mutex);
+    if (!storage || storage.size < layout.size) {
+      MTLHeapDescriptor* desc = [[MTLHeapDescriptor alloc] init];
+      desc.storageMode = MTLStorageModeShared;
+      desc.hazardTrackingMode = MTLHazardTrackingModeTracked;
+      // Leave room for a second vector and small associated metadata
+      // (for example CSR values, column indices and row offsets).
+      auto target = layout.size * 2 + std::min<std::size_t>(layout.size, 1u << 20);
+      desc.size = std::min<std::size_t>(limit, std::bit_ceil(target));
+      auto next = [device newHeapWithDescriptor:desc];
+      [desc release];
+      if (!next) return nil;
+      [storage release];
+      storage = next;
+    }
+    if ([storage maxAvailableSizeWithAlignment:layout.align] < layout.size) return nil;
+    return [storage newBufferWithLength:bytes options:options];
   }
   PipelineInfo lookup_pipeline(std::string_view name) {
     struct LocalSlot {
@@ -133,6 +171,9 @@ void const* Runtime::shared_mtl_buffer_contents(void* mtl_buffer) {
 void* Runtime::pipeline(std::string_view name) {
   return (void*)impl_->lookup_pipeline(name).state;
 }
+bool Runtime::fits_threadgroup_memory(std::string_view name) {
+  return impl_->lookup_pipeline(name).static_tg_mem <= impl_->max_tg_mem;
+}
 std::string Runtime::info() const {
   @autoreleasepool {
     nlohmann::json info{{"USE_METAL", true}, {"USE_CUDA", false}, {"USE_OPENMP", false},
@@ -161,6 +202,20 @@ Buffer::Buffer(std::size_t bytes) : bytes_(bytes) {
 }
 Buffer::Buffer(void const* data, std::size_t bytes) : Buffer(bytes) {
   if (bytes) std::memcpy(this->data(), data, bytes);
+}
+Buffer Buffer::for_overwrite(std::size_t bytes) {
+  if (bytes >= 65536) {
+    @autoreleasepool {
+      if (auto buffer = Runtime::get().impl_->allocate_storage(bytes)) {
+        Buffer result;
+        result.bytes_ = bytes;
+        result.ptr_ = [buffer contents];
+        result.object_ = std::shared_ptr<void>((void*)buffer, [](void* p) { [(id<MTLBuffer>)p release]; });
+        return result;
+      }
+    }
+  }
+  return Buffer(bytes);
 }
 std::size_t Buffer::page_size() { return static_cast<std::size_t>(vm_page_size); }
 Buffer Buffer::view_readonly(void const* data, std::size_t bytes, bool* zero_copied) {
@@ -254,7 +309,8 @@ bool Buffer::reserve(std::size_t bytes, std::size_t preserve_bytes) {
   auto limit = static_cast<std::size_t>(device.maxBufferLength);
   if (bytes > limit) throw std::runtime_error("Requested buffer exceeds Metal maxBufferLength.");
   auto capacity = std::max(bytes, std::max<std::size_t>(64, bytes_ > limit / 2 ? limit : bytes_ * 2));
-  Buffer grown(capacity);
+  // The tail remains uninitialized until the caller appends to it.
+  Buffer grown = for_overwrite(capacity);
   if (preserve_bytes) std::memcpy(grown.data(), data(), preserve_bytes);
   *this = std::move(grown);
   return true;
@@ -425,7 +481,8 @@ void Command::dispatch(std::string_view kernel, std::initializer_list<Buffer> bu
   auto info = rt.impl_->lookup_pipeline(kernel);
   if (threads.x * threads.y * threads.z > info.max_threads)
     throw std::runtime_error("Threadgroup exceeds the Metal pipeline limit.");
-  if (threadgroup_bytes && threadgroup_bytes + info.static_tg_mem > rt.impl_->max_tg_mem)
+  if (info.static_tg_mem > rt.impl_->max_tg_mem ||
+      threadgroup_bytes > rt.impl_->max_tg_mem - info.static_tg_mem)
     throw std::runtime_error("Threadgroup memory exceeds the Metal device limit.");
   auto encoder = (id<MTLComputeCommandEncoder>)begin_compute(kernel);
   [encoder setComputePipelineState:info.state];
@@ -458,9 +515,12 @@ void Command::dispatch_indirect(std::string_view kernel, std::initializer_list<B
     ++encoder_count_;
     return;
   }
-  auto info = Runtime::get().impl_->lookup_pipeline(kernel);
+  auto& rt = Runtime::get();
+  auto info = rt.impl_->lookup_pipeline(kernel);
   if (threads.x * threads.y * threads.z > info.max_threads)
     throw std::runtime_error("Threadgroup exceeds the Metal pipeline limit.");
+  if (info.static_tg_mem > rt.impl_->max_tg_mem)
+    throw std::runtime_error("Threadgroup memory exceeds the Metal device limit.");
   auto encoder = (id<MTLComputeCommandEncoder>)begin_compute(kernel);
   [encoder setComputePipelineState:info.state];
   auto index = bind_buffers(encoder, buffers);
@@ -569,7 +629,8 @@ void Command::replay_concurrent(std::span<Command const* const> lanes) {
         auto info = rt.impl_->lookup_pipeline(std::string_view(op.kernel, op.kernel_len));
         if (op.threads.x * op.threads.y * op.threads.z > info.max_threads)
           throw std::runtime_error("Threadgroup exceeds the Metal pipeline limit.");
-        if (op.threadgroup_bytes && op.threadgroup_bytes + info.static_tg_mem > rt.impl_->max_tg_mem)
+        if (info.static_tg_mem > rt.impl_->max_tg_mem ||
+            op.threadgroup_bytes > rt.impl_->max_tg_mem - info.static_tg_mem)
           throw std::runtime_error("Threadgroup memory exceeds the Metal device limit.");
         if (info.state != cur_pipe) { [encoder setComputePipelineState:info.state]; cur_pipe = info.state; }
         auto index = bind_buffers(encoder, std::span<Buffer const>(op.buffers, op.num_buffers));

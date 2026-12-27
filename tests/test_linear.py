@@ -361,3 +361,44 @@ def test_linear_round_count_is_configured_before_continuation(reference):
     expected, directory = reference(X, y, params, model=out / "model.ubj", continue_rounds=4)
     compare(model, d, expected, directory)
     assert model.num_boosted_rounds() == 4
+
+
+@pytest.mark.parametrize("cols", [4, 7, 32, 65])
+@pytest.mark.parametrize("objective", ["reg:squarederror", "binary:logistic", "multi:softmax"])
+def test_linear_packed_prediction_and_cache(cols, objective):
+    from test_gpu_tree import profile
+
+    rng = np.random.default_rng(993)
+    x = rng.standard_normal((1031, cols), dtype=np.float32)
+    y = x[:, 0] + x[:, 1] * np.float32(0.5)
+    x[::3, ::4] = np.nan
+    params = dict(booster="gblinear", objective=objective, updater="coord_descent")
+    if objective == "multi:softmax":
+        params.update(num_class=3)
+        y = np.digitize(y, [-0.5, 0.5]).astype(np.float32)
+    elif objective == "binary:logistic":
+        y = (y > 0).astype(np.float32)
+    train = xgb.DMatrix(x, label=y)
+    control, model = [xgb.train(dict(params, metal_linear_packed=packed), train, 4) for packed in [0, 1]]
+    assert model.save_raw() == control.save_raw()
+    query = xgb.DMatrix(x)
+    for options in [{}, {"output_margin": True}, {"_metal_proba": True}, {}]:
+        expected = control.predict(xgb.DMatrix(x), **options)
+        pred = model.predict(query, **options)
+        assert pred.tobytes() == expected.tobytes() and pred.shape == expected.shape
+        pred.fill(np.nan)
+        count = profile(model)["command_buffers"]
+        strict = model.predict(query, strict_shape=True, **options)
+        assert strict.tobytes() == expected.tobytes() and strict.ndim == 2
+        assert profile(model)["command_buffers"] == count
+    groups = params.get("num_class", 1)
+    for offset in [0.25, -0.5, None]:
+        margin = np.full((len(x), groups), offset, dtype=np.float32) if offset else np.empty(0, np.float32)
+        query.set_base_margin(margin)
+        assert model.predict(query).tobytes() == control.predict(xgb.DMatrix(x, base_margin=margin)).tobytes()
+    for candidate in [model, control]:
+        candidate.update(train, 4)
+    assert model.predict(query).tobytes() == control.predict(xgb.DMatrix(x)).tobytes()
+    for candidate in [model, control]:
+        candidate.set_param("base_score", 0.35)
+    assert model.predict(query).tobytes() == control.predict(xgb.DMatrix(x)).tobytes()

@@ -1,4 +1,4 @@
-"""Depth-nine/ten GPU growth preserves the CPU driver's batch boundary."""
+"""Deep GPU growth preserves the CPU driver's batch boundary."""
 import itertools
 import json
 
@@ -159,3 +159,85 @@ def test_deep_workspace_growth_reset_and_driver_switches(workspace, persistent):
         traces.append(trace)
     for expected, actual in zip(*traces):
         assert_identical(expected, actual)
+
+
+@pytest.mark.parametrize("depth,pruned,async_rounds", [(11, False, 0), (12, False, 2), (12, True, 2)])
+def test_wide_driver_matches_host_across_multiple_scan_chunks(depth, pruned, async_rounds):
+    values = np.repeat(np.arange(2**depth, dtype=np.uint32), 2)
+    X = ((values[:, None] >> np.arange(depth, dtype=np.uint32)) & 1).astype(np.float32)
+    y = values.astype(np.float32) - 2**(depth - 1)
+    if pruned:
+        y[(values % 6) == 1] -= 1
+    results = []
+    for enabled in [0, 1]:
+        data = xgb.DMatrix(X, label=y)
+        model = xgb.Booster(dict(max_depth=depth, max_bin=2, base_score=0, reg_lambda=0,
+                                 metal_gpu_tree=enabled, metal_async_rounds=async_rounds), [data])
+        model.update(data, 0)
+        stats = profile(model)
+        assert_path([stats], enabled)
+        if enabled:
+            assert stats["tuning"]["gpu_tree_levels"] == depth
+            assert stats["tuning"]["async_rounds"] == async_rounds
+        tree = document_tree(model)
+        left = np.array(tree["left_children"])
+        expanded = left[left >= 0]
+        np.testing.assert_array_equal(expanded, 2 * np.arange(len(expanded)) + 1)
+        assert len(left) == 2 ** (depth + 1) - 1 - (2 * ((2**depth + 4) // 6) if pruned else 0)
+        results.append(snapshot(model, [data, xgb.DMatrix(X)]))
+    assert_identical(*results)
+
+
+@pytest.mark.parametrize("options", [dict(max_cached_hist_node=4095), dict(colsample_bynode=0.5),
+                                     dict(colsample_bylevel=0.5), dict(max_depth=13)])
+def test_wide_driver_requires_a_whole_level_and_bounded_storage(options):
+    X, y = full_frontier_data()
+    data = xgb.DMatrix(np.tile(X, (4, 1)), label=np.tile(y, 4))
+    params = dict(max_depth=12, max_bin=2, base_score=0, metal_gpu_tree=1)
+    model = xgb.Booster({**params, **options}, [data])
+    model.update(data, 0)
+    assert_path([profile(model)], 0)
+
+
+@pytest.mark.parametrize("depth,kind,async_rounds", [
+    (11, "sparse", 0), (12, "sparse", 2), (11, "sparse_sample", 2), (12, "sparse_multi", 0),
+    (12, "uniform", 0), (11, "uniform", 2), (12, "gradient_based", 2),
+    (12, "sample_monotone", 0), (11, "sample_multi", 0), (12, "sample_custom", 2),
+    (11, "multi", 0), (12, "multi", 2), (12, "parallel", 2), (11, "sample_parallel", 0),
+])
+def test_wide_driver_handles_sparse_sampled_and_batched_trees(depth, kind, async_rounds):
+    rng = np.random.default_rng(734)
+    X = rng.normal(size=(16385, 16)).astype(np.float32)
+    y = 0.3 * X[:, 0] - X[:, 1] * X[:, 2] + X[:, 3] ** 2
+    options = dict(max_depth=depth, max_bin=32, seed=294, metal_async_rounds=async_rounds)
+    if "multi" in kind:
+        y = X[:, :3].argmax(axis=1)
+        options.update(objective="multi:softprob", num_class=3)
+    if "parallel" in kind:
+        options.update(num_parallel_tree=3, colsample_bytree=0.7)
+    if "sample" in kind or kind in ("uniform", "gradient_based"):
+        options.update(subsample=0.7, colsample_bytree=0.8)
+        if kind == "gradient_based":
+            options.update(sampling_method=kind)
+    if "monotone" in kind:
+        options.update(monotone_constraints="(1,-1,0,1)")
+    if "sparse" in kind:
+        X[rng.random(X.shape) < 0.85] = 0
+        X = pytest.importorskip("scipy.sparse").csr_matrix(X)
+
+    def custom(prediction, matrix):
+        return prediction - matrix.get_label(), np.ones_like(prediction)
+
+    results = []
+    for enabled in [0, 1]:
+        data = xgb.DMatrix(X, label=y)
+        model = xgb.Booster(dict(**options, metal_gpu_tree=enabled), [data])
+        for i in range(3):
+            model.update(data, i, fobj=custom if "custom" in kind else None)
+        stats = profile(model)
+        assert_path([stats], enabled)
+        if enabled:
+            assert stats["tuning"]["gpu_tree_levels"] == depth
+            assert stats["tuning"]["sparse_pipeline"] == int("sparse" in kind)
+        results.append(snapshot(model, [data, xgb.DMatrix(X)]))
+    assert_identical(*results)

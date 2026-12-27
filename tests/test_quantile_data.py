@@ -511,3 +511,40 @@ def test_continuation_preserves_input_category_encoding(reference, tmp_path, boo
     np.testing.assert_array_equal(matrix.get_data().data.view(np.uint32), before.view(np.uint32))
     check_data(matrix, files, "train")
     check_predictions(model, xgb.DMatrix(frame, enable_categorical=True), expected)
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_quantize_all_cut_counts(sparse):
+    rows, cols = 1057, 257
+    X = (np.arange(rows)[:, None] % np.arange(1, cols + 1)).astype(np.float32)
+    X -= np.float32(0.25)
+    tiny = np.finfo(np.float32).smallest_subnormal
+    X[:, 5] = np.resize(np.array([-2 * tiny, -tiny, -0.0, tiny, 2 * tiny, 1], np.float32), rows)
+    X[cols::17, ::4] = np.nan
+    query = X.copy()
+    query[0] = -1000
+    query[-1] = 1000
+    query[1::3] = np.nextafter(query[1::3], np.float32(-np.inf))
+    query[2::3] = np.nextafter(query[2::3], np.float32(np.inf))
+
+    def matrix(values, **kwargs):
+        if sparse:
+            r, c = np.nonzero(~np.isnan(values))
+            ptr = np.r_[0, np.bincount(r, minlength=rows).cumsum()]
+            values = xgb.CSRMatrix((values[r, c], c, ptr), shape=values.shape)
+        return xgb.QuantileDMatrix(values, max_bin=cols, **kwargs)
+
+    training = matrix(X)
+    indptr, cuts = training.get_quantile_cut()
+    result = matrix(query, ref=training).get_data()
+    expected = np.empty_like(query)
+    for f, (start, end) in enumerate(zip(indptr, indptr[1:])):
+        column = cuts[int(start) + 1:int(end)]
+        assert len(column) == f + 1
+        idx = np.minimum(np.searchsorted(column, query[:, f], side="right"), len(column) - 1)
+        lower = np.nextafter(column[0], np.float32(-np.inf))
+        expected[:, f] = np.where(idx, column[idx - 1], lower)
+    present = ~np.isnan(query)
+    np.testing.assert_array_equal(result.indptr[1:], np.cumsum(present.sum(axis=1)))
+    np.testing.assert_array_equal(result.indices, np.nonzero(present)[1])
+    np.testing.assert_array_equal(result.data.view(np.uint32), expected[present].view(np.uint32))

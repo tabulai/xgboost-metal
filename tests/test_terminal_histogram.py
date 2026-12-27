@@ -140,3 +140,90 @@ def test_bank_reuse_reset_and_runtime_switches_preserve_outputs(workspace, persi
         runs.append(snapshots)
     for expected, actual in zip(*runs):
         assert_identical(expected, actual)
+
+
+@pytest.mark.parametrize("missing,weighted", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("tile_rows", [256, 2048, 16384])
+@pytest.mark.parametrize("depth", [2, 3])
+def test_terminal_fused_sibling_storage(missing, weighted, tile_rows, depth):
+    # At the last evaluated level, tie every cut within each child.
+    # Over 32 tied survivors require exact scoring of both siblings.
+    # Asymmetric children exercise single- and multi-tile pairs together.
+    rng = np.random.default_rng(1571)
+    X = rng.integers(0, 256, size=(16384, 13)).astype(np.float32)
+    X[:, 0] = np.arange(len(X)) >= 4096
+    X[:, 1] = np.arange(len(X)) % 4 == 0
+    if missing:
+        X[::11, 2::2] = np.nan
+    h = np.ones(len(X), np.float32)
+    if weighted:
+        h[::3] = 0.5
+    g = X[:, 0] * 4 - 2
+    if depth == 3:
+        g += X[:, 1] * 2 - 1
+    g *= h
+    results = []
+    for enabled in [0, 1]:
+        params = dict(max_depth=depth, reg_lambda=0, metal_histogram_first_bin=0,
+                      metal_fused_hist_eval=1, metal_fused_min_depth=1,
+                      metal_histogram_rows=tile_rows, metal_features_per_group=4,
+                      metal_histogram_unit_hessian=1, metal_split_node_cutoff=0,
+                      metal_terminal_histogram_elision=enabled)
+        result, stats = fit(X, g, 1, bins=256, params=params, rounds=2, custom=lambda pred, dm: (g, h))
+        assert all(t["tuning"]["fused_hist_eval"] for t in stats)
+        assert all(t["tuning"]["terminal_histogram_elision"] == enabled for t in stats)
+        results.append(result)
+    assert_identical(*results)
+
+
+@pytest.mark.parametrize("layout", ["dense", "missing", "present", "csr", "flattened"])
+@pytest.mark.parametrize("tile_rows", [256, 4096])
+def test_terminal_screened_sibling_storage(layout, tile_rows):
+    rng = np.random.default_rng(1620)
+    X = rng.integers(0, 256, size=(16385, 23)).astype(np.float32)
+    y = X[:, 0] * X[:, 1] - X[:, 5]
+    if layout in ("missing", "present"):
+        X[::3, 2::3] = np.nan
+    if layout in ("csr", "flattened"):
+        from test_phase3_sparse import _dmatrix_from_csr_mode
+        sp = pytest.importorskip("scipy.sparse")
+        X[rng.random(X.shape) < 0.9] = 0
+        data = _dmatrix_from_csr_mode(sp.csr_matrix(X), y)
+    else:
+        data = xgb.DMatrix(X, label=y)
+    traces, scratch = [], []
+    for enabled in [0, 1]:
+        params = dict(max_depth=6, max_bin=256, base_score=0, metal_fused_hist_eval=0,
+                      metal_histogram_present=int(layout == "present"),
+                      metal_csr_row_histogram=int(layout != "flattened"),
+                      metal_histogram_rows=tile_rows, metal_terminal_histogram_elision=enabled)
+        model = xgb.Booster(params, [data])
+        for i in range(3):
+            model.update(data, i)
+        tuning = profile(model)["tuning"]
+        assert tuning["terminal_histogram_pairs"] == enabled
+        scratch.append(tuning["gpu_tree_scratch_bytes"])
+        traces.append(snapshot(model, [data]))
+    assert scratch[0] - scratch[1] == 16 * X.shape[1] * 257 * 16
+    assert_identical(*traces)
+
+
+@pytest.mark.parametrize("fused", [0, 1])
+def test_terminal_pair_storage_respects_driver_budget(fused):
+    # 768 complete histogram slots alone need over 256 MiB. Reusing
+    # terminal slots fits 512 slots and the split queues in that budget.
+    rng = np.random.default_rng(1621)
+    X = rng.integers(0, 256, size=(8193, 88)).astype(np.float32)
+    y = X[:, 0] - X[:, 1] + np.sin(X[:, 2])
+    data = xgb.DMatrix(X, label=y)
+    snapshots = []
+    for enabled in [0, 1]:
+        params = dict(max_depth=10, max_bin=256, base_score=0, metal_fused_hist_eval=fused,
+                      metal_fused_min_depth=7, metal_terminal_histogram_elision=enabled)
+        model = xgb.Booster(params, [data])
+        model.update(data, 0)
+        tuning = profile(model)["tuning"]
+        assert tuning["gpu_tree"] == tuning["terminal_histogram_pairs"] == enabled
+        assert tuning["gpu_tree_scratch_bytes"] <= 256 * 1024 * 1024
+        snapshots.append(snapshot(model, [data]))
+    assert_identical(*snapshots)

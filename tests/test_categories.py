@@ -6,6 +6,54 @@ import pandas as pd
 import pytest
 import xgboost as xgb
 
+from test_gpu_tree import assert_identical, profile, snapshot
+
+
+@pytest.mark.parametrize("onehot", [False, True])
+@pytest.mark.parametrize("missing", [False, True])
+def test_packed_categorical_histograms(onehot, missing):
+    rng = np.random.default_rng(1107)
+    X = rng.standard_normal((16387, 9), dtype=np.float32)
+    X[:, -1] = rng.integers(0, 37, len(X))
+    y = (X[:, -1] % 4) * 3 + X[:, 2] - X[:, 1] * X[:, 3]
+    if missing:
+        X[::11, -1] = np.nan
+        X[::5, 2] = np.nan
+    data = xgb.DMatrix(X, label=y, feature_types=["q"] * 8 + ["c"], enable_categorical=True)
+    results = []
+    for width in [0, 4, 16]:
+        params = dict(max_depth=5, max_bin=256, max_cat_to_onehot=64 if onehot else 1,
+                      metal_features_per_group=4, metal_histogram_rows=512,
+                      metal_histogram_packed_bins=width, metal_parallel_splits=int(width != 0))
+        model = xgb.train(params, data, 4)
+        assert profile(model)["tuning"]["histogram_packed_bins"] == width
+        results.append(snapshot(model, [data]))
+    for result in results[1:]:
+        assert_identical(results[0], result)
+
+
+@pytest.mark.parametrize("count,threshold", [(2, 1), (31, 17), (33, 33), (65, 64), (257, 201)])
+@pytest.mark.parametrize("one_hot", [False, True])
+@pytest.mark.parametrize("missing", [False, True])
+def test_category_scan_preserves_serial_candidate_order(count, threshold, one_hot, missing):
+    # Repeated weights tie at SIMD and sorting block boundaries. Duplicate
+    # features also force selection to preserve the lowest feature index.
+    code = np.tile(np.arange(count, dtype=np.float32), 17)
+    X = np.column_stack([code, code, np.arange(len(code)) % 7]).astype(np.float32)
+    y = (code % 3 == 1).astype(np.float32)
+    if missing:
+        X[::11, :2] = np.nan
+        y[::11] = 2
+    results = []
+    for parallel in [0, 1]:
+        data = xgb.DMatrix(X, label=y, feature_types=["c", "c", "q"], enable_categorical=True)
+        params = dict(max_depth=4, reg_lambda=0, max_bin=32, base_score=0,
+                      max_cat_to_onehot=count + 1 if one_hot else 1, max_cat_threshold=threshold,
+                      metal_parallel_splits=parallel)
+        model = xgb.train(params, data, 3)
+        results.append(snapshot(model, [data]))
+    assert_identical(*results)
+
 
 @pytest.mark.parametrize("cardinality,onehot,bins", [(3, 4, 16), (8, 4, 16), (37, 1, 8), (301, 4, 16)])
 @pytest.mark.parametrize("missing", [False, True])
@@ -231,3 +279,129 @@ def test_legacy_signed_category_bytes():
     np.testing.assert_array_equal(legacy.predict(data), model.predict(data))
     restored = json.loads(legacy.save_raw(raw_format="json"))
     assert restored["learner"]["gradient_booster"]["model"]["cats"]["enc"][0]["utf8_bytes"] == raw
+
+
+@pytest.mark.parametrize("size,absent", [(5, False), (5, True), (129, True), (32768, True)])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_pandas_codes_and_mixed_columns(size, absent, reverse):
+    # Pandas chooses int8, int16, or int32 codes according to cardinality.
+    keys = np.arange(size, dtype=np.int64) + 2**55
+    codes = np.arange(1103, dtype=np.int32) % size
+    codes[-1] = size - 1
+    if absent:
+        codes[::13] = -1
+    frame = pd.DataFrame({
+        "code": pd.Categorical.from_codes(codes, keys),
+        "values": pd.array(codes, dtype="Int32"),
+        "flag": codes % 5 == 0,
+        "negative": -np.arange(len(codes), dtype=np.float64),
+    })
+    frame.iloc[::7, 1] = pd.NA
+    if reverse:
+        frame = frame.iloc[::-1]
+    saved = frame.copy(deep=True)
+    data = xgb.DMatrix(frame, enable_categorical=True)
+    assert data.feature_types == ["c", "int", "i", "float"]
+    ref = np.column_stack([
+        np.where(codes < 0, np.nan, codes),
+        np.where(np.arange(len(codes)) % 7 == 0, np.nan, codes),
+        codes % 5 == 0,
+        -np.arange(len(codes)),
+    ]).astype("f4")
+    if reverse:
+        ref = ref[::-1]
+    expected = xgb.DMatrix(ref).get_data()
+    result = data.get_data()
+    for field in ("indptr", "indices", "data"):
+        np.testing.assert_array_equal(getattr(result, field), getattr(expected, field))
+    pd.testing.assert_frame_equal(frame, saved)
+
+
+@pytest.mark.parametrize("key_type", ["int64", "uint64", "text"])
+@pytest.mark.parametrize("missing", [0.0, 1.0, np.inf, -np.inf])
+def test_reference_recode_precedes_missing_filter(key_type, missing):
+    # Reversed codes 0 and 2 change whether a value matches the sentinel.
+    # The numeric keys are distinct even though float64 rounds them together.
+    names = ["é", "x", "z"] if key_type == "text" else (
+        np.array([2**61 + i for i in range(3)], dtype=key_type)
+    )
+    if key_type == "int64":
+        names = -names
+    n = 1027
+    raw = np.arange(n) % 3
+    numeric = np.where(raw == 2, missing, raw).astype(np.float32)
+    col = pd.Categorical.from_codes(np.where(np.arange(n) % 29 == 0, -1, raw), names)
+    frame = pd.DataFrame({"a": col, "b": numeric, "c": raw, "d": raw > 0})
+    target = xgb.DMatrix(frame, missing=missing, enable_categorical=True)
+    other = frame.copy()
+    other["a"] = other["a"].cat.reorder_categories(names[::-1])
+    got = xgb.DMatrix(other, feature_types=target.get_categories(),
+                      missing=missing, enable_categorical=True)
+    assert got.feature_types == target.feature_types
+    ref = target.get_data()
+    result = got.get_data()
+    for name in ("indptr", "indices", "data"):
+        np.testing.assert_array_equal(getattr(result, name), getattr(ref, name))
+    other.iloc[5, 1] = -np.inf if missing == np.inf else np.inf
+    with pytest.raises(xgb.core.XGBoostError, match="infinity"):
+        xgb.DMatrix(other, feature_types=target.get_categories(),
+                    missing=missing, enable_categorical=True)
+
+
+@pytest.mark.parametrize("kind", ["regression", "multiclass", "dropout", "empty"])
+def test_sparse_binary_reordered_categories(tmp_path, kind):
+    # The data frame starts dense. Binary reload chooses CSR because only
+    # two of 34 features have values. Dictionary lookup must preserve the
+    # positions in this CSR and must not rematerialize it under its own lock.
+    rows, cols = 1193, 34
+    rng = np.random.default_rng(372)
+    codes = np.arange(rows) % 5
+    names = ["a", "b", "c", "d", "e"]
+    frame = pd.DataFrame(np.full((rows, cols), np.nan, dtype=np.float32),
+                         columns=[f"v{i}" for i in range(cols)])
+    frame["v0"] = pd.Categorical.from_codes(codes, names)
+    frame["v2"] = rng.standard_normal(rows, dtype=np.float32)
+    y = (codes > 2).astype(np.float32)
+    params = dict(max_depth=3, seed=73, max_cat_to_onehot=1)
+    if kind == "multiclass":
+        y = codes % 3
+        params.update(objective="multi:softprob", num_class=3)
+    if kind == "dropout":
+        params.update(rate_drop=0.5)
+    train = xgb.DMatrix(frame, label=y, enable_categorical=True)
+    query = frame.copy()
+    query["v0"] = frame["v0"].cat.reorder_categories(["d", "a", "e", "c", "b"])
+    if kind == "empty":
+        query["v0"] = pd.Categorical.from_codes(np.full(rows, -1), names[::-1])
+        query["v2"] = np.float32(np.nan)
+    dense = xgb.DMatrix(query, label=y, enable_categorical=True)
+    path = tmp_path / "categories.buffer"
+    dense.save_binary(path)
+    sparse = xgb.DMatrix(str(path))
+    before = sparse.get_data()
+    assert before.nnz == (0 if kind == "empty" else 2 * rows)
+    results = []
+    for valid in [sparse, dense]:
+        history = {}
+        model = xgb.train(params, train, 7, evals=[(valid, "valid")],
+                          evals_result=history, verbose_eval=False)
+        results.append((history, model.save_raw()))
+    assert results[0] == results[1]
+    for options in [{}, {"output_margin": True}, {"pred_leaf": True},
+                    {"iteration_range": (2, 4)}]:
+        np.testing.assert_array_equal(model.predict(sparse, **options), model.predict(dense, **options))
+    if kind == "regression":
+        for options in [{"pred_contribs": True}, {"pred_contribs": True, "approx_contribs": True},
+                        {"pred_interactions": True}]:
+            np.testing.assert_allclose(model.predict(sparse, **options), model.predict(dense, **options),
+                                       atol=2e-6, rtol=2e-6)
+        # Reuse the same sparse matrix under another dictionary, then go
+        # back to the first. Leaf prediction always reads the input values.
+        frame["v0"] = frame["v0"].cat.reorder_categories(names[::-1])
+        alt = xgb.train(params, xgb.DMatrix(frame, label=y, enable_categorical=True), 5)
+        for booster in (alt, model):
+            np.testing.assert_array_equal(booster.predict(sparse, pred_leaf=True),
+                                          booster.predict(dense, pred_leaf=True))
+    after = sparse.get_data()
+    for field in ("indptr", "indices", "data"):
+        np.testing.assert_array_equal(getattr(after, field), getattr(before, field))

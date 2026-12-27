@@ -226,3 +226,119 @@ def test_summary_models_match_cpu(monkeypatch, reference, strategy, quantile):
         ptr, values = data.get_quantile_cut()
         np.testing.assert_array_equal(ptr, expected_cuts['indptr'])
         np.testing.assert_array_equal(values.view(np.uint32), expected_cuts['values'].view(np.uint32))
+
+
+@pytest.mark.parametrize("quantile", [False, True])
+@pytest.mark.parametrize("bins", [128, 256, 1024])
+def test_common_bin_counts_parallelize_mixed_integer_summaries(monkeypatch, quantile, bins):
+    monkeypatch.delenv("METALGB_FORCE_PARALLEL_SUMMARY")
+    rng = np.random.default_rng(185)
+    X = rng.normal(size=(8193, 21)).astype(np.float32)
+    X[::19, 0] = np.nan
+    X[:, 1] = np.resize(np.array([0.0, -0.0, 0.5], np.float32), len(X))
+    X[:, 2] = np.nan
+    y = X[:, 3] - 0.75 * X[:, 4]
+    actual = compare(monkeypatch, X, y, bins, quantile)
+    assert actual[2]["tuning"]["quantile_summary_group"] == 256
+
+
+@pytest.mark.parametrize("rows,bins", [(8193, 8), (65537, 64), (100003, 256), (262159, 257)])
+def test_integer_carry_schedule_matches_ordered_reducer(monkeypatch, rows, bins):
+    monkeypatch.delenv("METALGB_FORCE_PARALLEL_SUMMARY")
+    rng = np.random.default_rng(916)
+    X = rng.standard_normal((rows, 8), dtype=np.float32)
+    # Combine full carries, unions that fit at the same level, different
+    # tail lengths and a column that stops carrying partway through.
+    X[:, 1] = rng.integers(-7, 8, rows)
+    X[rows // 2:, 2] = rng.integers(-10, 11, rows - rows // 2)
+    X[::7, 3] = np.nan
+    X[rows // 3:, 4] = np.nan
+    X[:, 5] = np.resize(np.array([-0.0, 3, 0.0, -2], np.float32), rows)
+    X[:, 6] = np.nan
+    X[:, 7] = np.arange(rows, dtype=np.float32)[::-1]
+    cuts = []
+    for serial in ["1", "0"]:
+        monkeypatch.setenv("METALGB_SERIAL_SKETCH", serial)
+        matrix = xgb.QuantileDMatrix(X, max_bin=bins)
+        cuts.append(matrix.get_quantile_cut())
+    np.testing.assert_array_equal(cuts[0][0], cuts[1][0])
+    np.testing.assert_array_equal(cuts[0][1].view(np.uint32), cuts[1][1].view(np.uint32))
+
+
+@pytest.mark.parametrize("bins,tiles", [(17, 16), (257, 32), (257, 99)])
+def test_unit_run_boundaries(reference, bins, tiles):
+    """A run can continue through empty tiles and end inside a partial tile."""
+    rows = tiles * 128 + 17
+    X = np.random.default_rng(182).normal(size=(rows, 11)).astype(np.float32)
+    X[:123, 0] = np.nan
+    X[123:, 0] = 2
+    X[128:-132, 0] = np.nan
+    X[-3:, 0] = -1
+    X[::2, 1], X[1::2, 1] = -0.0, 0.0
+    X[127:1027, 2] = 7
+    X[1027:1539, 2] = -3
+    X[1026:1029, 2] = np.nan
+    X[:, 3] = np.nan
+    X[:, 4] = np.repeat(np.arange(tiles + 1), 128)[:rows]
+    X[::7, 4] = np.nan
+    X[126:131, 10] = np.nextafter(np.float32(0), np.float32(1))
+    y = X[:, 5]
+    params = dict(max_bin=bins, base_score=0)
+    _, out = reference(X, y, params, rounds=0, quantile=True, cuts=True)
+    matrices = [X]
+    try:
+        import scipy.sparse as sp
+    except ImportError:
+        pass
+    else:
+        # Keep explicit zeroes and omit only missing entries.
+        present = np.nonzero(~np.isnan(X))
+        matrices.append(sp.csr_matrix((X[present], present), shape=X.shape))
+    with np.load(out / "cuts.npz") as expected:
+        for data in matrices:
+            for weight in (None, np.ones(rows, dtype=np.float32)):
+                matrix = xgb.QuantileDMatrix(data, max_bin=bins, weight=weight)
+                ptr, values = matrix.get_quantile_cut()
+                np.testing.assert_array_equal(ptr, expected["indptr"])
+                np.testing.assert_array_equal(values.view(np.uint32), expected["values"].view(np.uint32))
+
+
+@pytest.mark.parametrize("bins", [7, 64, 193, 256, 1024])
+def test_merge_strip_boundaries(monkeypatch, bins):
+    # Overlapping runs, disjoint tails, equal keys on strip boundaries and
+    # short final batches make the merge cursor start on either side of a tie.
+    rng = np.random.default_rng(92814)
+    rows = 65539
+    x = rng.integers(-3 * bins, 3 * bins, size=(rows, 9)).astype(np.float32)
+    x[:, 0] = np.arange(rows, dtype=np.float32)
+    x[:, 1] = x[::-1, 0]
+    x[:, 2] = np.resize(np.arange(3 * bins + 1, dtype=np.float32), rows)
+    x[:, 3] = np.resize(np.array([0, -0., 3, -1, -0., 1], dtype=np.float32), rows)
+    x[::3, 4] = np.nan
+    x[rows // 2:, 5] = np.nan
+    x[:, 6] *= np.finfo(np.float32).smallest_subnormal
+    x[:, 7] = np.where(np.arange(rows) < 50123, 1, x[:, 7])
+    cuts = []
+    for serial in ["1", "0"]:
+        monkeypatch.setenv("METALGB_SERIAL_SKETCH", serial)
+        cuts.append(xgb.QuantileDMatrix(x, max_bin=bins).get_quantile_cut())
+    np.testing.assert_array_equal(cuts[0][0], cuts[1][0])
+    np.testing.assert_array_equal(cuts[0][1].view(np.uint32), cuts[1][1].view(np.uint32))
+
+
+@pytest.mark.parametrize("bins", [31, 64, 127, 256, 513, 1024, 4096])
+@pytest.mark.parametrize("quantile", [False, True])
+def test_distinct_batches_and_neighboring_ties(monkeypatch, bins, quantile):
+    rng = np.random.default_rng(621)
+    rows = 65539
+    x = np.stack([rng.permutation(rows) for _ in range(12)], axis=1).astype(np.float32)
+    # Mix full distinct batches with compressed runs, ties introduced
+    # by sorting, a partial final batch, and both signs of zero.
+    x[1::2, 2] = x[:rows - 1:2, 2]
+    x[::337, 3] = -7
+    x[rows // 3:, 4] = np.nan
+    x[::19, 5] = 0.0
+    x[7::19, 5] = -0.0
+    x[:, 6] *= np.finfo(np.float32).smallest_subnormal
+    y = rng.standard_normal(rows, dtype=np.float32)
+    compare(monkeypatch, x, y, bins, quantile)

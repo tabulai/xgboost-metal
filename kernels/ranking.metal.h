@@ -24,17 +24,13 @@ kernel void ranking_order_tiles(device const float* primary [[buffer(0)]],
                                  uint block [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
   threadgroup uint values[256];
   auto tile = tiles[block];
-  values[tid] = tid < tile.size ? uint(tile.begin + tid) : 0xffffffffu;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint value = tid < tile.size ? uint(tile.begin + tid) : 0xffffffffu;
   for (uint k = 2; k <= 256; k <<= 1) for (uint j = k >> 1; j; j >>= 1) {
-    uint a = values[tid], b = values[tid ^ j];
+    uint peer = bitonic_peer(value, values, tid, j);
     bool take_min = ((tid & k) == 0) == ((tid & j) == 0);
-    uint next = ranking_before(a, b, primary, secondary, p.mode) == take_min ? a : b;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    values[tid] = next;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ranking_before(value, peer, primary, secondary, p.mode) != take_min) value = peer;
   }
-  if (tid < tile.size) output[tile.begin + tid] = values[tid];
+  if (tid < tile.size) output[tile.begin + tid] = value;
 }
 kernel void ranking_order_merge(device const float* primary [[buffer(0)]],
                                  device const float* secondary [[buffer(1)]],

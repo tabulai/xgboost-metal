@@ -47,9 +47,24 @@ kernel void linear_weight_total(device const SurvivalSum* partial [[buffer(0)]],
   auto total = survival_block_reduce(sum, scratch, tid);
   if (!tid) mass[0] = total.value;
 }
-kernel void linear_partial(device const float* data [[buffer(0)]], device const Pair* gradient [[buffer(1)]],
+inline Pair linear_apply_residual(Pair pair, ulong row, device const float* data,
+                                    LinearUpdate update, constant LinearParams& p) {
+  #pragma clang fp contract(off)
+  if (update.value == 0 || pair.h < 0) return pair;
+  float change;
+  if (update.feature == p.cols) change = pair.h * update.value;
+  else {
+    float value = data[ulong(update.feature) * p.rows + row];
+    if (isnan(value)) return pair;
+    change = (pair.h * value) * update.value;
+  }
+  pair.g += change;
+  return pair;
+}
+
+kernel void linear_partial(device const float* data [[buffer(0)]], device Pair* gradient [[buffer(1)]],
                             device SurvivalSum* partial [[buffer(2)]], device const uint* feature_order [[buffer(3)]],
-                            constant LinearParams& p [[buffer(4)]],
+                            device const LinearUpdate* update [[buffer(4)]], constant LinearParams& p [[buffer(5)]],
                             uint2 block [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
   #pragma clang fp contract(off)
   threadgroup SurvivalSum scratch[256];
@@ -60,6 +75,10 @@ kernel void linear_partial(device const float* data [[buffer(0)]], device const 
   ulong end = min(ulong(p.rows), (ulong(block.x) + 1) * tile_rows);
   for (ulong row = ulong(block.x) * tile_rows + tid; row < end; row += 256) {
     auto pair = gradient[row * p.groups + p.group];
+    if (p.all_features & 4u) {
+      pair = linear_apply_residual(pair, row, data, update[0], p);
+      gradient[row * p.groups + p.group].g = pair.g;
+    }
     if (bias) {
       if (pair.h >= 0) sum = sum + SurvivalSum{sr(pair.g), sr(pair.h)};
     } else {
@@ -138,16 +157,7 @@ kernel void linear_residual(device const float* data [[buffer(0)]], device Pair*
   #pragma clang fp contract(off)
   if (row >= p.rows || update->value == 0) return;
   ulong index = ulong(row) * p.groups + p.group;
-  auto pair = gradient[index];
-  if (pair.h < 0) return;
-  float change;
-  if (update->feature == p.cols) change = pair.h * update->value;
-  else {
-    float value = data[ulong(update->feature) * p.rows + row];
-    if (isnan(value)) return;
-    change = (pair.h * value) * update->value;
-  }
-  gradient[index].g = pair.g + change;
+  gradient[index].g = linear_apply_residual(gradient[index], row, data, update[0], p).g;
 }
 kernel void linear_thrifty_sort(device const float* scores [[buffer(0)]],
                                 device uint* order [[buffer(1)]],
@@ -271,4 +281,30 @@ kernel void linear_predict(device const float* data [[buffer(0)]], device const 
     }
     output[index] = sum;
   }
+}
+
+// Four independent input and coefficient loads. The sequential FMAs keep
+// the scalar path's rounding and missing-value behavior. Packed loads also
+// work for odd row strides and matrices narrower than the model.
+kernel void linear_predict_packed(device const float* data [[buffer(0)]],
+                                   device const float* weights [[buffer(1)]],
+                                   device const float* base [[buffer(2)]],
+                                   device const float* margins [[buffer(3)]],
+                                   device float* output [[buffer(4)]],
+                                   constant PredictParams& p [[buffer(5)]],
+                                   uint row [[thread_position_in_grid]]) {
+  if (row >= p.rows) return;
+  float sum = weights[p.trees] + (p.has_margin ? margins[row] : base[0]);
+  auto values = data + ulong(row) * p.cols;
+  uint f = 0;
+  for (; p.cols - f >= 4; f += 4) {
+    float4 x = *reinterpret_cast<device const packed_float4*>(values + f);
+    float4 w = *reinterpret_cast<device const packed_float4*>(weights + f);
+    #pragma unroll
+    for (uint j = 0; j < 4; ++j)
+      if (!isnan(x[j])) sum = fma(x[j], w[j], sum);
+  }
+  for (; f < p.cols; ++f)
+    if (!isnan(values[f])) sum = fma(values[f], weights[f], sum);
+  output[row] = sum;
 }

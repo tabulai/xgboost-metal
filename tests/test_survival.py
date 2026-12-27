@@ -173,6 +173,10 @@ def test_survival_exchange_and_continuation(reference, tmp_path, objective, dist
     np.testing.assert_allclose(imported.predict(data), expected["prediction"], rtol=3e-6, atol=3e-6)
 
 
+def test_cox_prefixes_are_bit_exact(native_gpu_test):
+    native_gpu_test("cox_scan_test")
+
+
 def test_cox_recursive_scan(reference):
     rng = np.random.default_rng(503)
     X = rng.integers(0, 17, size=(65537, 3)).astype(np.float32)

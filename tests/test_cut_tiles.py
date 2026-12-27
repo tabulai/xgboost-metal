@@ -241,3 +241,81 @@ def test_full_model_matches_cpu(reference, monkeypatch, bins, strategy, quantile
         ptr, values = data.get_quantile_cut()
         np.testing.assert_array_equal(ptr, cuts['indptr'])
         np.testing.assert_array_equal(values.view(np.uint32), cuts['values'].view(np.uint32))
+
+
+@pytest.mark.parametrize("bins", [2, 19, 255, 256])
+@pytest.mark.parametrize("case", ["full", "overflow", "negative_zero", "weight"])
+def test_distinct_cuts(monkeypatch, bins, case):
+    rng = np.random.default_rng(123)
+    values = np.linspace(-30, 50, bins, dtype=np.float32)
+    values[0] = np.nextafter(np.float32(0), np.float32(-1))
+    X = values[rng.integers(0, bins, (8193, 33))]
+    X[::7, 0] = np.nan
+    X[:, 3] = np.nan
+    X[:, 7] = np.nextafter(np.float32(0), np.float32(1))
+    X[::3, 7] = 0
+    X[:bins, -1] = values
+    if case == "overflow":
+        X[-1, -1] = 98
+    elif case == "negative_zero":
+        X[-1, 7] = -0.0
+    y = rng.standard_normal(len(X), dtype=np.float32)
+    metadata = {"weight": 0.5 + rng.random(len(X), dtype=np.float32)} if case == "weight" else {}
+    if case == "weight":
+        X[-1, -1] = 98  # the extra value has no weight
+        metadata["weight"][-1] = -0.0
+    params = dict(max_bin=bins, max_depth=3, base_score=0, seed=991)
+    monkeypatch.setenv("METALGB_SERIAL_SKETCH", "1")
+    expected = snapshot(make_matrix(X, y, bins, True, **metadata), params)
+    monkeypatch.delenv("METALGB_SERIAL_SKETCH")
+    actual = snapshot(make_matrix(X, y, bins, True, **metadata), params)
+    assert actual[2]["tuning"]["quantile_direct"] == (case in ("full", "weight"))
+    assert actual[0] == expected[0] and actual[3] == expected[3]
+    for own, wanted in zip(actual[1], expected[1]):
+        np.testing.assert_array_equal(own, wanted)
+
+
+@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize("cols", [1, 3, 13, 31, 32])
+def test_related_distinct_keys(monkeypatch, weighted, cols):
+    # Related exponents and mantissas can have the same initial slot.
+    # All 256 distinct keys should fit, independently of insertion order.
+    rng = np.random.default_rng(271828)
+    X = rng.integers(-128, 128, (16385, cols)).astype(np.float32) / 16
+    y = X[:, 0] + X[:, -1]
+    metadata = {"weight": rng.uniform(0.05, 1, len(y)).astype(np.float32)} if weighted else {}
+    params = dict(max_bin=256, max_depth=3, base_score=0)
+    monkeypatch.setenv("METALGB_SERIAL_SKETCH", "1")
+    expected = snapshot(make_matrix(X, y, 256, True, **metadata), params)
+    monkeypatch.delenv("METALGB_SERIAL_SKETCH")
+    for _ in range(3):
+        actual = snapshot(make_matrix(X, y, 256, True, **metadata), params)
+        assert actual[2]["tuning"]["quantile_direct"]
+        assert actual[0] == expected[0] and actual[3] == expected[3]
+        for own, wanted in zip(actual[1], expected[1]):
+            np.testing.assert_array_equal(own, wanted)
+
+
+@pytest.mark.parametrize("cols", [8, 31, 32, 65])
+@pytest.mark.parametrize("quantile", [False, True])
+def test_direct_dictionary_slot_order_and_missing(monkeypatch, cols, quantile):
+    rng = np.random.default_rng(291)
+    x = rng.integers(0, 255, (8465, cols), dtype=np.uint8).astype(np.float32)
+    for c in range(cols):
+        x[:, c] = (x[:, c] % (1 + c * 17 % 255)) - (c % 5)
+    x[:, 0] = np.nan
+    x[::17, ::3] = np.nan
+    x[-1, -1] = np.nan
+    x[::11, 1] = np.finfo(np.float32).smallest_subnormal
+    y = rng.normal(size=len(x)).astype(np.float32)
+    records = []
+    for dictionary in [False, True]:
+        if dictionary:
+            monkeypatch.delenv("METALGB_SERIAL_CUTS", raising=False)
+        else:
+            monkeypatch.setenv("METALGB_SERIAL_CUTS", "1")
+        data = make_matrix(x, y, 256, quantile)
+        records.append(snapshot(data, dict(max_bin=256, max_depth=3, base_score=0, seed=7)))
+    assert records[0][0] == records[1][0]
+    for a, b in zip(records[0][1], records[1][1]):
+        np.testing.assert_array_equal(a, b)

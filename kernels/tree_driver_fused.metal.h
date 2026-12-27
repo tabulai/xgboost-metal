@@ -99,6 +99,7 @@ inline void tree_driver_fused_prepare(TreeDriverState state,
   histogram[0].subtract = uint(p.histogram.subtract && parents);
   partition[0] = p.partition;
   partition[0].nodes = 2 * parents;
+  if (state.depth != 1) partition[0].padding &= ~kPartitionIdentityRows;
   parent_count[0] = parents;
 
   // These are tightly packed 12-byte argument records, not Metal uint3

@@ -9,14 +9,16 @@ Buffer Learner::sampling_buffer(std::string key, std::size_t bytes) {
 }
 
 Learner::SampledGradients Learner::sample_gradients(Buffer const& gradient, u32 rows, u32 group,
-                                                   u32 sample_rows, bool prepare, u32 targets, u32 source_groups) {
+                                                   u32 sample_rows, bool prepare, u32 targets, u32 source_groups,
+                                                   Command* prologue) {
   SamplingParams p{rows, source_groups ? source_groups : groups, group, sample_rows, static_cast<u32>(rng_()),
                     str("sampling_method", "uniform") == "gradient_based" ? 1u : 0u,
                     0, targets, number("subsample", 1), 0, 0, 0};
-  return sample_gradients(gradient, p, prepare, false);
+  return sample_gradients(gradient, p, prepare, false, prologue);
 }
 
-Learner::SampledGradients Learner::sample_gradients(Buffer const& gradient, SamplingParams p, bool prepare, bool replay) {
+Learner::SampledGradients Learner::sample_gradients(Buffer const& gradient, SamplingParams p, bool prepare, bool replay,
+                                                   Command* prologue) {
   auto rows = p.rows, targets = std::max(p.padding, 1u);
   auto buffer = [&](std::string name, std::size_t bytes) {
     return sampling_buffer(replay ? "replay_" + name : name, bytes);
@@ -27,7 +29,9 @@ Learner::SampledGradients Learner::sample_gradients(Buffer const& gradient, Samp
   auto scales = buffer("scales", checked_product(targets, sizeof(Pair) + sizeof(GradCert)));
   auto magnitude = sampling_buffer("magnitude", p.method && p.sample_rows ? checked_product(rows, sizeof(float)) : 0);
   auto threshold = sampling_buffer("threshold", sizeof(float));
-  Command command("row sampling", integer("metal_coalesce_encoders", 0), integer("metal_compute_fill", 0));
+  std::optional<Command> owned;
+  if (!prologue) owned.emplace("row sampling", integer("metal_coalesce_encoders", 0), integer("metal_compute_fill", 0));
+  auto& command = prologue ? *prologue : *owned;
   if (p.method && p.sample_rows && prepare) {
     auto stride = div_up(rows, 256) * 256;
     require(stride <= (std::size_t{1} << 31), "Sampling sort exceeds the dispatch index range.");
@@ -68,7 +72,7 @@ Learner::SampledGradients Learner::sample_gradients(Buffer const& gradient, Samp
   command.dispatch("gradient_partial_sums", {values, partial}, quantize, {div_up(rows, kGradientRowsPerTile), targets, 1});
   command.dispatch("gradient_scales", {partial, scales}, quantize, {2, targets, 1});
   command.dispatch("quantize_gradients", {values, scales, quantized}, quantize, {div_up(rows, 256), targets, 1});
-  record("sampling", command.wait());
+  if (owned) record("sampling", command.wait());
   return {values, quantized, scales, p};
 }
 }  // namespace metalgb

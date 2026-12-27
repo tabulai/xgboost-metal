@@ -27,9 +27,9 @@ inline ulong scalar_root_magnitude(long value) {
   return (whole + ulong(tail > midpoint || (tail == midpoint && (whole & 1)))) << shift;
 }
 inline ScalarRootCertificate scalar_root_certificate(device const uint* histogram, ScalarRootRange range,
-                                                       uint capture, uint tid) {
+                                                       uint capture, uint tid, uint stride = 256) {
   auto value = scalar_root_zero();
-  for (ulong step = tid; step < range.count; step += 256) {
+  for (ulong step = tid; step < range.count; step += stride) {
     ulong bin = range.reverse ? range.count - step - 1 : step;
     auto pair = load_hist_int(histogram, range.offset + 4 * bin);
     ulong2 magnitude(scalar_root_magnitude(pair.x), scalar_root_magnitude(pair.y));
@@ -133,6 +133,20 @@ kernel void select_dense_root_split(device const Split* candidates [[buffer(0)]]
   feature = simd_min(wg == wmax ? wf : 0xffffffffu);
   Split result = candidates[feature];
   bool numeric = result.feature >= 0 && !result.split_type;
+  // Quantization bounds each absolute sum below 2^63. Ten common
+  // trailing zeros leave at most 53 significant bits in every bin, ordered
+  // partial sum and complementary child. The scorer's weight and cover are
+  // then already exact for the root. Other inputs retain the ordered proof.
+  if (numeric && p.padding0) {
+    auto cert = reinterpret_cast<device const GradCert*>(scales + p.padding0)[p.group];
+    if (!((cert.or_g_lo | cert.or_h_lo) & 1023u)) {
+      if (!tid) {
+        result.applied_parent_hessian = result.total_h;
+        best[0] = result;
+      }
+      return;
+    }
+  }
   ScalarRootRange root{0, counts[0], 0}, selected{0, 0, 0};
   uint capture = 0;
   bool separate = false;
@@ -178,17 +192,11 @@ kernel void select_dense_root_split(device const Split* candidates [[buffer(0)]]
       child = scalar_root_ordered(histogram, selected, scale, 0, proof, lane).sum;
     }
     if (!lane) {
-      ulong2 other(cox_add_bits(values.sum.x, child.x ^ kCoxSign),
-                     cox_add_bits(values.sum.y, child.y ^ kCoxSign));
-      ulong2 applied(cox_add_bits(child.x, other.x), cox_add_bits(child.y, other.y));
-      result.applied_parent_weight = split_parent_weight(applied, p.reg_alpha, p.reg_lambda, p.max_delta_step, bounds[0]);
-      result.applied_parent_hessian = cox_float_result(applied.y);
+      ulong other = cox_add_bits(values.sum.y, child.y ^ kCoxSign);
+      result.applied_parent_hessian = cox_float_result(cox_add_bits(child.y, other));
     }
   } else if (!lane && result.feature >= 0) {
-    auto sums = split_parent_sums(long2(result.left_sum.g, result.left_sum.h),
-                                  long2(result.right_sum.g, result.right_sum.h), scale);
-    result.applied_parent_weight = split_parent_weight(sums, p.reg_alpha, p.reg_lambda, p.max_delta_step, bounds[0]);
-    result.applied_parent_hessian = cox_float_result(sums.y);
+    result.applied_parent_hessian = split_parent_cover(result, scale.y);
   }
   if (!lane) best[0] = result;
 }

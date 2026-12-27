@@ -1,8 +1,5 @@
 """Certified float32 split screening preserves exact split choices and model bytes."""
 import itertools
-import shutil
-import subprocess
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -14,8 +11,6 @@ from test_histogram_missing import inputs, layout
 from test_sampling import compare as compare_reference
 from test_sampling import dataset as reference_dataset
 from test_split_subtraction_fusion import fit
-
-ROOT = Path(__file__).resolve().parents[1]
 
 
 def compare(X, y, *, params=None, expected_active=1, expected_cutoff=None, **kwargs):
@@ -32,22 +27,37 @@ def compare(X, y, *, params=None, expected_active=1, expected_cutoff=None, **kwa
     return actual, stats
 
 
-def test_native_enclosures_and_kernel_records(tmp_path_factory):
+def test_native_enclosures_and_kernel_records(native_gpu_test):
     """Fuzz the float32 enclosures against every exact scorer family and diff kernel records."""
-    cmake = shutil.which("cmake")
-    if cmake is None or shutil.which("xcrun") is None:
-        pytest.skip("The native harness needs cmake and the Metal toolchain.")
-    build = tmp_path_factory.mktemp("split-screening-native")
-    configure = [cmake, "-S", str(ROOT), "-B", str(build), "-DCMAKE_BUILD_TYPE=Release", "-DMETALGB_BUILD_TESTS=ON"]
-    if shutil.which("ninja"):
-        configure += ["-G", "Ninja"]
-    for command in (configure, [cmake, "--build", str(build), "--target", "split_screening_bounds_test"]):
-        completed = subprocess.run(command, capture_output=True, text=True, timeout=900)
-        assert completed.returncode == 0, completed.stdout[-4000:] + completed.stderr[-4000:]
-    completed = subprocess.run([str(build / "split_screening_bounds_test"), "250000"], capture_output=True,
-                               text=True, timeout=900)
-    assert completed.returncode == 0, completed.stdout + completed.stderr
-    assert completed.stdout.strip().endswith("OK")
+    native_gpu_test("split_screening_bounds_test", "250000")
+
+
+@pytest.mark.parametrize("missing", [False, True])
+@pytest.mark.parametrize("case", ["unit", "ties", "fractional", "extreme"])
+def test_fused_sibling_screening_matches_unscreened_splits(missing, case):
+    # Include a partial feature group, duplicate columns and a full range of
+    # cut positions on both sides of the first split. The constant-gradient
+    # children tie at more positions than one SIMD group can hold.
+    rng = np.random.default_rng(454)
+    X = rng.integers(0, 256, size=(16389, 19)).astype(np.float32)
+    X[:, 0] %= 2
+    X[:, -1] = X[:, 1]
+    g = X[:, 0] * 2 - 1
+    h = np.ones_like(g)
+    if case != "ties":
+        g += (X[:, 1] - 128) / 128
+    if case == "fractional":
+        g[::13] = np.ldexp(g[::13], -37)
+        h[::17] = np.float32(0.375)
+    if case == "extreme":
+        g = np.ldexp(g, 28)
+    if missing:
+        X[::5, 1::2] = np.nan
+    params = dict(max_depth=6, reg_lambda=0, metal_features_per_group=4,
+                  metal_histogram_rows=1024, metal_histogram_first_bin=0,
+                  metal_fused_hist_eval=1, metal_fused_min_depth=1)
+    _, stats = compare(X, g, bins=256, rounds=2, params=params, custom=lambda pred, dm: (g, h))
+    assert all(item["tuning"]["fused_hist_eval"] for item in stats)
 
 
 @pytest.mark.parametrize("kind,bins", list(itertools.product(["dense", "missing", "csr"], [2, 33, 256])))

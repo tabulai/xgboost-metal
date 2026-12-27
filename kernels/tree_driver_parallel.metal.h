@@ -217,106 +217,123 @@ kernel void tree_driver_select_apply_prepare_parallel(device TreeDriverState* st
     device TreeDriverDispatch* subtract_args [[buffer(25)]],
     device ulong* zero_bytes [[buffer(26)]],
     device TreeDriverDispatch* zero_args [[buffer(27)]],
-    constant TreeDriverParams& p [[buffer(28)]],
+    device const float* cuts [[buffer(28)]],
+    device const uint* cut_counts [[buffer(29)]],
+    constant TreeDriverParams& p [[buffer(30)]],
     uint tid [[thread_index_in_threadgroup]],
-    uint threads [[threads_per_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint group [[simdgroup_index_in_threadgroup]],
     uint groups [[simdgroups_per_threadgroup]]) {
-  threadgroup uint chosen_feat[kTreeDriverSlots];
-  threadgroup uint ranks[kTreeDriverSlots];
-  threadgroup uint totals[32];
-  threadgroup atomic_uint first_error;
+  // The fused selector is used only through level five (32 slots).
+  threadgroup uint chosen_feat[kTreeSelectSlots], chosen_bin[kTreeSelectSlots];
+  static_assert(kTreeSelectSlots <= 32, "The selected frontier must fit in one SIMD group.");
   TreeDriverState local_state = state[0];
   uint frontier = local_state.frontier_count, depth = local_state.depth, created = local_state.node_count;
-  bool overflow = !local_state.error && frontier > kTreeDriverSlots;
+  bool overflow = !local_state.error && frontier > kTreeSelectSlots;
   bool active = !local_state.error && !overflow;
-  if (!tid) atomic_store_explicit(&first_error, 0xffffffffu, memory_order_relaxed);
+  bool plan = p.control_flags & kTreeDriverPlanPartitions;
+  bool preselected = p.control_flags & kTreeDriverPreselected;
+  uint stride = preselected ? 1u : p.split.cols;
   if (active) {
     for (uint slot = group; slot < frontier; slot += groups) {
-      device const Split* row = candidates + ulong(slot) * p.split.cols;
-      float gain = -INFINITY;
-      uint feature = 0xffffffffu;
-      for (uint f = lane; f < p.split.cols; f += 32) {
-        float other = row[f].gain;
-        if (other > gain || (other == gain && f < feature)) { gain = other; feature = f; }
-      }
-      float maximum = simd_max(gain);
-      uint chosen = simd_min(gain == maximum ? feature : 0xffffffffu);
-      if (!lane) {
+      device const Split* row = candidates + ulong(slot) * stride;
+      uint chosen = 0;
+      if (!preselected) {
+        float gain = -INFINITY;
+        uint feature = 0xffffffffu;
+        for (uint f = lane; f < stride; f += 32) {
+          float other = row[f].gain;
+          if (other > gain || (other == gain && f < feature)) { gain = other; feature = f; }
+        }
+        float maximum = simd_max(gain);
+        chosen = simd_min(gain == maximum ? feature : 0xffffffffu);
         if (chosen == 0xffffffffu || isnan(row[0].gain)) chosen = 0;
-        chosen_feat[slot] = chosen;
+      }
+      if (!lane) chosen_feat[slot] = chosen;
+      if (plan) {
+        // The matrix certified sorted cuts. Use the first cut matching
+        // the float predicate, just as plan_partitions_parallel_bins does.
+        int feature = row[chosen].feature;
+        uint match = 0xffffffffu;
+        if (feature >= 0 && !row[chosen].split_type) {
+          uint n = cut_counts[feature];
+          auto column = cuts + ulong(feature) * p.split.bins;
+          float threshold = row[chosen].threshold;
+          for (uint k = lane; k + 1 < n; k += 32)
+            if (fp32_equal(column[k], threshold)) match = min(match, k);
+        }
+        match = simd_min(match);
+        if (!lane) chosen_bin[slot] = match;
       }
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint accepted = 0;
-  for (uint base = 0; active && base < frontier; base += threads) {
-    uint slot = base + tid;
-    bool expand = false, evaluate = false;
-    if (slot < frontier) {
-      device const Split* best_slot = candidates + ulong(slot) * p.split.cols + chosen_feat[slot];
-      float gain = best_slot->gain;
-      expand = best_slot->feature >= 0 && gain > 0.0f &&
-               fp32_greater_equal(gain, p.min_gain) && depth < p.max_depth;
-      evaluate = expand && depth + 1 < p.max_depth &&
-                 max(best_slot->left_h, best_slot->right_h) >= 2.0f * p.split.min_child_weight;
-    }
-    uint increment = uint(expand) + (uint(evaluate) << 16);
-    uint rank = simd_prefix_exclusive_sum(increment);
-    uint sum = simd_sum(increment);
-    if (!lane) totals[group] = sum;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint chunk = 0;
-    rank += accepted;
-    for (uint i = 0; i < groups; ++i) {
-      uint total = totals[i];
-      if (i < group) rank += total;
-      chunk += total;
-    }
-    if (slot < frontier) {
-      ranks[slot] = rank | (uint(expand) << 31) | (uint(evaluate) << 30);
-      uint id = ids[slot], position = created + 2 * (rank & 0xffffu), error = 0xffffffffu;
-      if (id >= position || id >= p.node_capacity) error = 2 * slot;
-      else if (expand && (position > p.node_capacity || p.node_capacity - position < 2)) error = 2 * slot + 1;
-      if (error != 0xffffffffu) atomic_fetch_min_explicit(&first_error, error, memory_order_relaxed);
-    }
-    accepted += chunk;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+  // Feature selection needs one SIMD group per node, but all selected
+  // nodes fit in a single group. It can assign sibling IDs, compact the
+  // frontier and resolve the first error entirely with SIMD collectives.
+  if (group) return;
+  uint slot = lane;
+  bool valid = active && slot < frontier;
+  uint id = 0;
+  Split best_val;
+  bool expand = false, evaluate = false;
+  if (valid) {
+    id = ids[slot];
+    best_val = candidates[ulong(slot) * stride + chosen_feat[slot]];
+    expand = best_val.feature >= 0 && best_val.gain > 0.0f &&
+             fp32_greater_equal(best_val.gain, p.min_gain) && depth < p.max_depth;
+    evaluate = expand && depth + 1 < p.max_depth &&
+               max(best_val.left_h, best_val.right_h) >= 2.0f * p.split.min_child_weight;
   }
-  uint error = atomic_load_explicit(&first_error, memory_order_relaxed);
-  for (uint slot = tid; active && slot < frontier && slot <= error / 2; slot += threads) {
-    uint id = ids[slot];
-    Split best_val = candidates[ulong(slot) * p.split.cols + chosen_feat[slot]];
-    if (slot == error / 2) {
-      if (error & 1) {
-        history[id] = best_val;
-        flags[id] = kTreeDriverEvaluated;
-      }
-      break;
-    }
-    uint packed = ranks[slot], rank = packed & 0xffffu;
-    bool expand = packed >> 31;
+  uint increment = uint(expand) + (uint(evaluate) << 16);
+  uint rank = simd_prefix_exclusive_sum(increment);
+  uint accepted = simd_sum(increment);
+  uint left = created + 2 * (rank & 0xffffu);
+  uint error = 0xffffffffu;
+  if (valid) {
+    if (id >= left || id >= p.node_capacity) error = 2 * slot;
+    else if (expand && (left > p.node_capacity || p.node_capacity - left < 2)) error = 2 * slot + 1;
+  }
+  error = simd_min(error);
+  uint first = 0, tiles = 0, total_tiles = 0;
+  if (plan) {
+    uint count = evaluate ? counts[slot] : 0;
+    tiles = count / 256 + uint(count % 256 != 0);
+    first = simd_prefix_exclusive_sum(tiles);
+    total_tiles = simd_sum(tiles);
+  }
+  if (valid && 2 * slot < error) {
+    // A capacity error still records evaluation, without creating children.
+    expand = expand && 2 * slot + 1 < error;
     history[id] = best_val;
     flags[id] = expand ? kTreeDriverEvaluated | kTreeDriverExpanded : kTreeDriverEvaluated;
-    if (!expand) continue;
-    uint left = created + 2 * rank;
-    flags[left] = 0;
-    flags[left + 1] = 0;
-    if (!(packed & (1u << 30))) continue;
-    rank = (packed >> 16) & 0x3fffu;
-    uint child = 2 * rank;
-    next_ids[child] = left;
-    next_ids[child + 1] = left + 1;
-    next_sums[child] = best_val.left_sum;
-    next_sums[child + 1] = best_val.right_sum;
-    selected_splits[rank] = best_val;
-    selected_counts[rank] = counts[slot];
-    selected_offsets[rank] = offsets[slot];
-    selected_children[rank] = int2(int(child), int(child + 1));
-    parent_histograms[rank] = slot;
+    if (expand) {
+      flags[left] = 0;
+      flags[left + 1] = 0;
+      if (evaluate) {
+        uint selected = rank >> 16, child = 2 * selected;
+        next_ids[child] = left;
+        next_ids[child + 1] = left + 1;
+        next_sums[child] = best_val.left_sum;
+        next_sums[child + 1] = best_val.right_sum;
+        selected_splits[selected] = best_val;
+        if (plan) {
+          // Reuse the three unused planner input bindings for its outputs:
+          // the next bank's cursors, cut indices and partition segments.
+          selected_counts[child] = selected_counts[child + 1] = 0;
+          selected_offsets[selected] = chosen_bin[slot];
+          uint begin = offsets[slot];
+          reinterpret_cast<device PartitionSegment*>(selected_children)[selected] =
+              PartitionSegment{begin, begin + counts[slot], first, first + tiles, child, child + 1};
+        } else {
+          selected_counts[selected] = counts[slot];
+          selected_offsets[selected] = offsets[slot];
+          selected_children[selected] = int2(int(child), int(child + 1));
+        }
+        parent_histograms[selected] = slot;
+      }
+    }
   }
-  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
   if (tid) return;
   local_state.frontier_count = 0;
   local_state.depth = depth + 1;
@@ -328,32 +345,24 @@ kernel void tree_driver_select_apply_prepare_parallel(device TreeDriverState* st
     local_state.frontier_count = 2 * (accepted >> 16);
   }
   tree_driver_fused_prepare(local_state, split, histogram, partition, parent_count, plan_histogram_args, histogram_args, plan_partition_args, partition_args, partition_scan_args, evaluate_args, select_args, subtract_args, zero_bytes, zero_args, p);
+  if (plan && !local_state.error) {
+    partition[0].padding |= kPartitionImplicitTiles;
+    partition_args[0].x = total_tiles;
+  }
   state[0] = local_state;
 }
 
-// Applied parent statistics are read only by the host replay and the
-// asynchronous node emission of expanded nodes, which runs after this pass. Deferred selection leaves them unset; this pass then applies the
-// same helpers to each expanded node's recorded split (whose integer child
-// sums select copied unchanged), once per tree and in parallel, instead of
-// one dependent binary64 division chain per level. GPU-driver bounds are
-// uniformly unbounded (the host fills every slot with -inf/+inf), so slot
-// zero's bounds equal the ones each selection read.
+// Only expanded nodes need the cover recomputed from the two child
+// Hessians. Their original parent weights are retained by the model.
 kernel void tree_driver_applied_statistics(device const TreeDriverState* state [[buffer(0)]],
                                            device Split* history [[buffer(1)]],
                                            device const uint* flags [[buffer(2)]],
                                            device const float2* scales [[buffer(3)]],
-                                           device const float2* bounds [[buffer(4)]],
-                                           constant TreeDriverParams& p [[buffer(5)]],
+                                           constant TreeDriverParams& p [[buffer(4)]],
                                            uint id [[thread_position_in_grid]]) {
   TreeDriverState result = state[0];
   if (result.error || id >= result.node_count || id >= p.node_capacity) return;
   if (!id && (p.control_flags & kTreeDriverDenseRoot)) return;
   if (!(flags[id] & kTreeDriverExpanded)) return;
-  Split split = history[id];
-  auto sums = split_parent_sums(long2(split.left_sum.g, split.left_sum.h),
-                                long2(split.right_sum.g, split.right_sum.h), scales[p.split.group]);
-  history[id].applied_parent_weight = split_parent_weight(sums, p.split.reg_alpha, p.split.reg_lambda,
-                                                          p.split.max_delta_step,
-                                                          bounds[(p.control_flags & kTreeDriverMonotone) ? id : 0]);
-  history[id].applied_parent_hessian = cox_float_result(sums.y);
+  history[id].applied_parent_hessian = split_parent_cover(history[id], scales[p.split.group].y);
 }

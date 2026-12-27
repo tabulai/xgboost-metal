@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -14,6 +15,7 @@
 #include <optional>
 #include <random>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -25,10 +27,25 @@ Json parse_json(std::string_view value, bool ieee_numbers = false);
 std::string dump_json(Json const& value, int indent = -1);
 float missing_value(Json const& config);
 void require(bool condition, std::string const& message);
+// In per-element validation loops a successful check must not allocate a
+// temporary std::string for each label, index or feature.
+inline void require(bool condition, char const* message) {
+  if (!condition) throw std::invalid_argument(message);
+}
 void warning(std::string_view message);
 std::size_t checked_product(std::size_t a, std::size_t b);
 void prefix_sum_u32(Command& command, Buffer const& counts, Buffer const& offsets, u32 n,
                     std::vector<Buffer>& keepalive);
+
+// An in-place query can encode conversion and prediction in sequence.
+// Keep all borrowed views alive until the shared command has completed.
+struct DenseIngest {
+  Command command{"dense input", true};
+  std::vector<Buffer> keepalive;
+  Buffer invalid{sizeof(u32)};
+  DenseIngest() { invalid.zero(); }
+  double wait();
+};
 
 struct IngestColumnSpec {
   std::uintptr_t data_ptr{};
@@ -64,12 +81,18 @@ Json category_column(Json const& descriptor);
 Json serialize_categories(Json const& categories);
 Json deserialize_categories(Json const& encoded);
 Buffer recode_category_input(Buffer const& values, u32 rows, u32 cols,
-                             Json const& categories, Json const& reference, bool column_major);
+                             Json const& categories, Json const& reference, float missing, Command& command);
 struct CategoryStorage {
   Json columns;
   std::vector<Buffer> buffers;
   explicit CategoryStorage(Json const& values) : columns(values) {}
   [[nodiscard]] Json array_interfaces();
+};
+
+struct CsrRootBins {
+  Buffer offsets, rows, chunks;
+  u32 chunk_count{0};
+  bool seen{false};
 };
 
 struct SparseStorage {
@@ -78,6 +101,8 @@ struct SparseStorage {
   Buffer csr_col_idx;   // nnz * u32 (strictly ascending unique column IDs per row)
   Buffer csr_val;       // nnz * float
   Buffer csr_bins;      // nnz * u16 or u32 (quantized bins per nonzero)
+  mutable CsrRootBins root_bins;  // row IDs grouped by (column, bin)
+  mutable Buffer csr_lookup;   // offsets and occupancy masks for repeated split tests
   mutable Buffer csc_col_ptr;  // (cols + 1) * u32 (built lazily on GPU)
   mutable Buffer csc_row_idx;  // nnz * u32 (strictly ascending row IDs per column)
   mutable Buffer csc_val;      // nnz * float
@@ -100,6 +125,7 @@ struct Matrix : std::enable_shared_from_this<Matrix> {
   std::vector<std::int32_t> category_sorted_idx;
   Buffer labels, weights, sketch_weights, margins, lower_bounds, upper_bounds;
   u32 max_bin{0}, histogram_bins{0};
+  bool direct_cuts{false};
   u32 cut_tile_size{0}, cut_tile_count{0};
   u32 summary_group_size{0}, summary_batch_count{0};
   u32 weighted_summary_stages{0}, weighted_summary_batch_count{0};
@@ -113,11 +139,12 @@ struct Matrix : std::enable_shared_from_this<Matrix> {
   Matrix();
   Matrix(u32 rows, u32 cols, std::vector<float> values, float missing = kNaN);
   Matrix(u32 rows, u32 cols, Buffer values, float missing = kNaN, bool column_major = false);
-  static std::shared_ptr<Matrix> dense(Json const& array, float missing);
-  static std::shared_ptr<Matrix> columnar(Json const& array, float missing);
-  static std::shared_ptr<Matrix> from_ingest_2d(IngestColumnSpec const& spec, float missing);
+  static std::shared_ptr<Matrix> dense(Json const& array, float missing, DenseIngest* pending = nullptr);
+  static std::shared_ptr<Matrix> columnar(Json const& array, float missing, DenseIngest* pending = nullptr);
+  static std::shared_ptr<Matrix> from_ingest_2d(IngestColumnSpec const& spec, float missing,
+                                                DenseIngest* pending = nullptr);
   static std::shared_ptr<Matrix> from_ingest_columns(std::span<IngestColumnSpec const> columns,
-                                                     u32 rows, float missing);
+                                                     u32 rows, float missing, DenseIngest* pending = nullptr);
   static std::shared_ptr<Matrix> sparse(Json const& indptr, Json const& indices, Json const& values,
                                       std::size_t dimension, bool csc, float missing,
                                       int sparse_mode = -1);
@@ -129,6 +156,8 @@ struct Matrix : std::enable_shared_from_this<Matrix> {
   [[nodiscard]] bool is_sparse() const noexcept { return static_cast<bool>(sparse_); }
   [[nodiscard]] Buffer dense_data() const;
   void ensure_csc() const;
+  [[nodiscard]] CsrRootBins csr_root_bins() const;
+  [[nodiscard]] Buffer csr_partition_index() const;
   void ensure_dense_bins();
   [[nodiscard]] SparsePage raw_csr() const;
   void filter_missing(float missing);
@@ -136,7 +165,8 @@ struct Matrix : std::enable_shared_from_this<Matrix> {
   void set_info(std::string const& field, std::vector<float> values,
                 std::array<std::size_t, 2> shape = {SIZE_MAX, 1});
   [[nodiscard]] std::vector<float> const& get_info(std::string_view field) const;
-  void refresh_metadata();
+  void refresh_metadata(std::string_view changed = {});
+  // Returns dense row-major values or the CSR value array in stored order.
   [[nodiscard]] Buffer data_for_categories(Json const& reference) const;
   void quantize(u32 bins, Matrix const* reference = nullptr);
   void finish_quantile();
@@ -157,10 +187,12 @@ struct Matrix : std::enable_shared_from_this<Matrix> {
   // change. Histograms sum bin 0 privately when it dominates (zeros of
   // nonnegative features).
   [[nodiscard]] double first_bin_share() const;
-  void make_quantile_cuts(MatrixParams const& params);
+  // A nonempty return maps provisional dense bin slots to final ranks.
+  Buffer make_quantile_cuts(MatrixParams const& params);
   void export_cuts();
   [[nodiscard]] std::shared_ptr<Matrix> slice(std::span<int const> indices, bool allow_groups) const;
   void append(Matrix const& batch);
+  void finish_batches();
   void decode_quantiles(Buffer const& output, bool representative, bool numeric_only = false) const;
  private:
   bool cuts_categorical_{false}, quantized_types_changed_{false};
@@ -233,6 +265,12 @@ class Learner {
     std::uint64_t candidates{}, certified{}, uncertain{}, exact{}, groups{}, exact_groups{};
   } split_screening;
 
+  struct FeatureScore {
+    double gain{}, cover{};
+    u32 count{};
+  };
+  std::span<FeatureScore const> feature_scores();
+
   Learner();
   ~Learner();
   void prepare_objective(std::string_view name);
@@ -253,12 +291,14 @@ class Learner {
   void initialize(Matrix const& data, bool custom = false);
   void update(Matrix& data, int iteration, Array const* grad = nullptr, Array const* hess = nullptr,
               Array const* value_grad = nullptr, Array const* value_hess = nullptr);
-  Prediction predict(Matrix const& data, Json const& config);
+  Prediction predict(Matrix const& data, Json const& config, DenseIngest* pending = nullptr);
   [[nodiscard]] std::string evaluate(int iteration, std::span<std::shared_ptr<Matrix> const> data,
                                      std::span<std::string const> names);
+  void save_model(std::vector<std::uint8_t>& out, std::string_view format, bool with_config = false);
   [[nodiscard]] Json model();
+  void copy_from(Learner& source);
   void load_model(Json const& model);
-  [[nodiscard]] Json config();
+  [[nodiscard]] Json config(bool include_rng = true);
   void load_config(Json const& config);
   [[nodiscard]] std::vector<std::string> dump(std::string_view format, bool with_stats);
   [[nodiscard]] std::unique_ptr<Learner> slice(int begin, int end, int step);
@@ -273,6 +313,9 @@ class Learner {
   Buffer round_output(std::size_t bytes);
   Buffer hist_pool(std::size_t bytes);
  private:
+  [[nodiscard]] Json model_metadata(bool include_trees);
+  std::vector<FeatureScore> feature_scores_;
+  std::size_t scored_trees_{0};
   std::vector<Tree> trees_to_update_;
   bool update_original_weights_{false};
   std::vector<std::string> tree_updaters_{"grow_metal_hist"};
@@ -284,7 +327,8 @@ class Learner {
   // reused only when no host reference remains, so a margin buffer returned
   // to a caller is never rewritten.
   struct RoundBuffers {
-    Buffer gradient, partial, scale, quantized, value_partial, value_scale, value_quantized, root_hist;
+    Buffer gradient, partial, scale, quantized, value_partial, value_scale, value_quantized, root_hist, root_codes;
+    std::vector<Buffer> cox;
   } round_buffers_;
   std::vector<Buffer> margin_pool_, round_output_pool_, metric_pool_, hist_pool_;
   Buffer pooled_buffer(std::vector<Buffer>& pool, std::size_t bytes);
@@ -309,13 +353,15 @@ class Learner {
   std::map<std::string, Buffer, std::less<>> sampling_workspace_;
   Buffer sampling_buffer(std::string key, std::size_t bytes);
   SampledGradients sample_gradients(Buffer const& gradient, u32 rows, u32 group,
-                                    u32 sample_rows, bool prepare, u32 targets = 1, u32 source_groups = 0);
-  SampledGradients sample_gradients(Buffer const& gradient, SamplingParams params, bool prepare, bool replay);
+                                    u32 sample_rows, bool prepare, u32 targets = 1, u32 source_groups = 0,
+                                    Command* prologue = nullptr);
+  SampledGradients sample_gradients(Buffer const& gradient, SamplingParams params, bool prepare, bool replay,
+                                    Command* prologue = nullptr);
   void configure_tree();
   [[nodiscard]] bool has_refresh() const;
   void validate_tree_updaters() const;
   void modify_tree(Tree& tree, Matrix const& data, Buffer const& gradient, float eta,
-                   std::string_view updater, bool compact = false);
+                   std::string_view updater, bool compact, Command* prologue, bool prune_after);
   Buffer refresh_buffer(std::string key, std::size_t bytes);
   Buffer linear_model_, linear_mass_, linear_previous_;
   std::map<std::string, Buffer, std::less<>> linear_workspace_;
@@ -325,12 +371,25 @@ class Learner {
   bool linear_configuration_dirty_{true}, linear_converged_{false};
   void configure_linear();
   void upload_linear();
-  void update_linear(Matrix const& data, Buffer const& gradient);
+  void encode_linear_prediction(Command& command, Matrix const& data, PredictParams const& p, Buffer const& output);
+  void update_linear(Matrix const& data, Buffer const& gradient, std::unique_ptr<Command> command);
+  static bool needs_prediction_transform(u32 objective, u32 groups, bool evaluation);
   Prediction predict_linear(Matrix const& data, Json const& config);
   [[nodiscard]] Json linear_config() const;
   [[nodiscard]] std::vector<std::string> dump_linear(std::string_view format);
   Buffer linear_buffer(std::string key, std::size_t bytes);
   Buffer forest_nodes_, forest_trees_, forest_categories_, forest_weights_, forest_leaf_weights_, base_buffer_;
+  Buffer prediction_nodes_;
+  bool regular_scalar_forest_{false}, regular_vector_forest_{false};
+  // Dropout weights change every iteration, but the raw leaf reached by
+  // each training row in an already published tree is immutable.
+  struct DropoutCache {
+    std::weak_ptr<Matrix const> matrix;
+    std::uint64_t generation{};
+    Buffer leaves;
+    u32 trees{};
+  } dropout_cache_;
+  u32 encode_dropout_prediction(Command& command, Matrix const& data, Buffer const& output);
   std::vector<float> tree_weights_;
   std::vector<std::size_t> dropped_trees_;
   struct DropoutParams {
@@ -344,16 +403,39 @@ class Learner {
   void normalize_trees(std::size_t added);
   Buffer shap_paths_, shap_leaves_, shap_categories_, node_means_;
   std::size_t shap_size_{std::numeric_limits<std::size_t>::max()};
+  std::size_t shap_mean_size_{std::numeric_limits<std::size_t>::max()};
   std::size_t shap_path_count_{0}, shap_category_count_{0}, shap_mean_count_{0};
   u32 shap_leaf_count_{0};
+  // Compact zero-division tree-walk Quadrature-TreeSHAP buffers.
+  Buffer shap_tree_nodes_, shap_tree_metas_, shap_cat_nodes_, shap_tree_categories_;
+  Buffer shap_tree_leaf_values_, shap_quad2_, shap_quad3_, shap_quad4_, shap_quad5_, shap_quad8_;
+  Buffer shap_xt_buf_, shap_outt_buf_;
+  std::size_t shap_tree_size_{std::numeric_limits<std::size_t>::max()};
+  std::size_t shap_tree_node_count_{0}, shap_tree_meta_count_{0};
+  std::size_t shap_cat_node_count_{0}, shap_tree_cat_count_{0};
+  std::size_t shap_tree_leaf_val_count_{0}, shap_quad_vec_count_{0};
+  std::size_t shap_quad2_vec_count_{0}, shap_quad3_vec_count_{0}, shap_quad4_vec_count_{0};
+  std::size_t shap_quad5_vec_count_{0}, shap_quad8_vec_count_{0};
+  u32 shap_max_stack_depth_{0}, shap_max_distinct_{0}, shap_model_flags_{0};
+  bool shap_tree_supported_{true};
+  struct ShapQuadSpec { double z_prev, z_c, w_c; u32 kind; };
+  struct ShapTreeExp { u32 group, round, tree_id; double expectation; };
+  std::vector<ShapQuadSpec> shap_quad_specs_;
+  std::vector<ShapTreeExp> shap_tree_expectations_;
+  std::vector<ShapTreeMeta> shap_tree_metas_host_;
+  std::vector<u32> shap_tree_max_stack_depths_, shap_tree_max_quad_depths_, shap_tree_max_distincts_;
+  std::vector<u32> shap_tree_flags_, shap_tree_node_counts_;
   std::size_t forest_size_{std::numeric_limits<std::size_t>::max()};
   std::size_t forest_node_count_{0}, forest_category_count_{0}, forest_leaf_count_{0};
   std::weak_ptr<Matrix const> validated_matrix_;
   std::uint64_t validated_generation_{0};
   u32 validated_objective_{0}, validated_classes_{0};
-  std::weak_ptr<Matrix const> metric_validated_matrix_;
-  std::uint64_t metric_validated_generation_{0};
-  u32 metric_validated_groups_{0}, metric_validated_mask_{0};
+  struct MetricValidation {
+    std::weak_ptr<Matrix const> matrix;
+    std::uint64_t generation;
+    u32 groups, mask;
+  };
+  std::vector<MetricValidation> metric_validations_;
   struct DeferredPrediction {
     // Retain the exact tail-prediction inputs. No command is submitted until a
     // consumer either combines it with gradients or flushes it synchronously.
@@ -371,10 +453,21 @@ class Learner {
     Buffer margins;
     u32 rounds{0};
     std::optional<DeferredPrediction> deferred;
+    Buffer transformed{};
+    u32 transform_kind{0};
+    std::optional<std::uint64_t> weighted_generation{};
+
+    void set_margins(Buffer const& values, u32 version,
+                     std::optional<std::uint64_t> generation = std::nullopt) {
+      margins = values;
+      rounds = version;
+      transformed = {};
+      weighted_generation = generation;
+    }
   };
   std::vector<PredictionCache> prediction_caches_;
   PredictionCache& prediction_cache(Matrix const& data);
-  Buffer encode_deferred_prediction(PredictionCache& cache, Command& command);
+  Buffer encode_deferred_prediction(DeferredPrediction& deferred, Command& command);
   void finish_deferred_prediction(PredictionCache& cache);
   void flush_prediction_caches();
   bool configuration_dirty_{false}, base_score_changed_{false};
@@ -423,6 +516,14 @@ class Learner {
   std::vector<SurvivalOrder> survival_orders_;
   void upload_model();
   void upload_shap();
+  void upload_shap_means();
+  void upload_shap_tree();
+  void ensure_shap_quad2();
+  void ensure_shap_quad3();
+  void ensure_shap_quad4();
+  void ensure_shap_quad5();
+  void ensure_shap_quad8();
+  void invalidate_shap();
   [[nodiscard]] std::vector<float> score_margins(std::vector<float> const& scores) const;
   std::vector<float> estimate_quantiles(Matrix const& data);
   std::vector<float> estimate_distribution(Matrix const& data);
@@ -432,16 +533,22 @@ class Learner {
                               Buffer const& gradient, GradientParams const& params);
   [[nodiscard]] std::string default_metric() const;
   [[nodiscard]] SurvivalParams aft_parameters(u32 rows) const;
+  [[nodiscard]] Buffer cached_survival_order(Matrix const& data) const;
   Buffer survival_order(Command& command, Matrix const& data);
   Buffer survival_scan(Command& command, Buffer const& input, u32 rows);
   void survival_gradients(Command& command, Matrix const& data, Buffer const& prediction,
                           Buffer const& gradient, GradientParams const& params);
   double survival_metric(Matrix const& data, Buffer const& prediction, u32 type);
-  double metric(Matrix const& data, Buffer const& prediction, std::string const& name);
+  // ROC and PR integrals for one set of predictions share the sorted input
+  // and the prefix sums of positive and negative label mass.
+  struct AucOrder { Buffer keys, summaries, prefixes, totals; };
+  using MetricResult = std::function<double()>;
+  MetricResult encode_metric(Command& command, Matrix const& data, Buffer const& prediction,
+                             std::string const& name, AucOrder& order);
   Tree grow(Matrix& data, Buffer const& gradients, Buffer const& scales, u32 group, float eta,
             bool compact = false, u32 targets = 1, u32 outputs = 1, Command* root_command = nullptr,
             GpuTreeRound* async_round = nullptr, Buffer const& precomputed_root = {},
-            int workspace_slot = -1);
+            int workspace_slot = -1, Buffer const& gradient_codes = {});
   void update_vector_leaves(Tree& tree, Matrix const& data, Buffer const& gradient, Buffer const& scales, float eta);
 };
 }  // namespace metalgb
