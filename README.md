@@ -89,7 +89,75 @@ execution target clear in shared application code.
 
 ## Benchmarks
 
+### M4 Max comparison, December 26, 2026
+
+On an Apple M4 Max, the optimized Metal build had a **10.88× median training speedup over stock XGBoost 3.4.1** across ten workloads with comparable timings from separate runs. In a [58-workload comparison with the previous Metal build](#optimized-metal-vs-previous-metal), median training time fell by **40.5%**.
+
+#### Optimized Metal vs stock XGBoost 3.4.1
+
+Each row shows median training time for 100 boosting rounds. Stock XGBoost used 16 OpenMP threads. Speedup is the stock CPU time divided by the optimized GPU time, calculated before rounding.
+
+| Training workload | Stock CPU | Optimized Metal GPU | Speedup |
+| --- | ---: | ---: | ---: |
+| MNIST, depth 6 | 22.783 s | 0.659 s | **34.56×** |
+| Fashion-MNIST, depth 6 | 28.941 s | 1.063 s | **27.21×** |
+| Dense regression, depth 6 | 222.57 ms | 36.19 ms | **6.15×** |
+| 15% missing, depth 6 | 316.63 ms | 40.52 ms | **7.81×** |
+| Dense regression, depth 8 | 463.92 ms | 55.10 ms | **8.42×** |
+| 15% missing, depth 8 | 647.58 ms | 64.11 ms | **10.10×** |
+| Dense regression, depth 10 | 953.91 ms | 98.41 ms | **9.69×** |
+| 15% missing, depth 10 | 1,367.66 ms | 117.33 ms | **11.66×** |
+| Dense regression, depth 12 | 2,192.09 ms | 176.41 ms | **12.43×** |
+| 15% missing, depth 12 | 3,030.84 ms | 224.42 ms | **13.51×** |
+
+The median speedup across the eight regression workloads was **9.90×**. The geometric mean across all ten workloads was **12.20×**.
+
+The [December 18 CPU results](#m4-max-100-round-training-benchmarks) and [December 26 Metal results](benchmarks/results/2026-12-26/paired-100.json) came from the same machine running macOS 26.6.2. The CPU medians use three fits per workload and the GPU medians use twelve. Both regression runs timed `xgb.train` on identical prebuilt 65,536 × 32 inputs with 256 bins after a 20-round warmup.
+
+The image tests timed `XGBClassifier.fit`, including matrix preparation. The CPU warmed up for three rounds on 4,096 images and Metal for 20 rounds on all 60,000. Using the [repeat Metal timings](benchmarks/results/2026-12-26/paired-repeat-100.json) with the same CPU medians gives **30.36×** for MNIST and **21.80×** for Fashion-MNIST.
+
+For inference, warmed `predict_proba` on 10,000 MNIST images took **2.18 ms** on optimized Metal versus **14.27 ms** in the [December 17 CPU measurements](#m4-max-benchmark-details), a **6.55×** speedup.
+
+**Prediction quality at 100 rounds**
+
+| Dataset | Stock accuracy | Metal accuracy | Stock log loss | Metal log loss |
+| --- | ---: | ---: | ---: | ---: |
+| MNIST | 97.84% | 98.00% | 0.068454 | 0.064656 |
+| Fashion-MNIST | 89.85% | 90.08% | 0.288365 | 0.295221 |
+
+Regression predictions matched stock 3.4.1 bit for bit at depths 6 and 8. At depths 10 and 12, predictions differed. For example, dense depth-10 RMSE was 0.7397 on stock and 0.7774 on Metal. All eight regression prediction arrays matched the [upstream XGBoost 3.6.0-dev CPU reference](docs/compatibility.md) at `7b151b5`.
+
+#### Optimized Metal vs previous Metal
+
+The previous Metal build was based on `a05992c` with the existing TreeSHAP changes. Across 58 workloads at 100 rounds, training and end-to-end time improved on every workload. First prediction improved on 57.
+
+| Step | Median speedup | Median time saved | Workloads at least 1.30× faster |
+| --- | ---: | ---: | ---: |
+| Training | 1.68× | 40.5% | 56/58 |
+| First prediction | 2.10× | 52.5% | 55/58 |
+| Data preparation through first prediction | 1.83× | 45.3% | 57/58 |
+
+The two Metal builds produced byte-identical JSON and UBJ models and prediction arrays across **1,768 timed fits**, including the repeat measurements and 1,000-round image tests. Exact TreeSHAP contributions and interactions had median speedups of 1.18× and 1.24×. The [full report](docs/performance-2026-12-26.md) includes individual timings, first-use costs and the numerical tolerance for feature interactions.
+
+<details>
+<summary>Selected training and prediction timings from the 37 standard workloads</summary>
+
+Across the standard suite, median time fell by 39.2% for training, 47.0% for first prediction and 39.5% end to end.
+
+| Workload | Previous fit | Optimized fit | Training speedup | First prediction speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Dense regression, depth 6 | 58.79 ms | 36.19 ms | 1.62× | 1.84× |
+| Dense regression, depth 10 | 134.81 ms | 98.41 ms | 1.37× | 3.03× |
+| Dense regression, depth 12 | 522.15 ms | 176.41 ms | 2.96× | 3.47× |
+| 15% missing, depth 12 | 581.26 ms | 224.42 ms | 2.59× | 3.93× |
+| Wide sparse regression | 516.49 ms | 137.44 ms | 3.76× | 2.97× |
+
+</details>
+
 ### M4 Max 100-round training benchmarks
+
+<details>
+<summary>Historical comparison from December 18, 2026 · PR #5 and stock XGBoost 3.4.1</summary>
 
 Compared the PR #5 Metal build (`6a94863`) with the previous Metal build (`24db1f9`) and stock XGBoost 3.4.1 on the same Apple M4 Max running macOS 26.6.2. Stock XGBoost used 16 OpenMP threads. Each time is the median of three 100-round fits per build, run in fresh processes with rotating build order.
 
@@ -114,6 +182,8 @@ The two Metal builds produced **bit-for-bit identical UBJ and JSON models and pr
 | --- | ---: | ---: | ---: | ---: |
 | MNIST | 98.00% | 97.84% | 0.064656 | 0.068454 |
 | Fashion MNIST | 90.08% | 89.85% | 0.295224 | 0.288365 |
+
+</details>
 
 ### Controlled regression: Metal GPU vs stock CPU
 
