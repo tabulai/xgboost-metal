@@ -36,17 +36,33 @@ inline long2 fused_unit_prefix(long2 value) {
   return as_type<long2>(uint4(p.x << 5, p.y + (p.x >> 27), 0u, p.z));
 }
 
-inline long2 fused_load_local_bin(threadgroup atomic_uint* local, threadgroup atomic_uint* local_counts,
-                                  uint f, uint b, uint bins, bool unit_active, bool abs_active, bool doubled, long unit) {
-  uint idx = f * bins + b;
-  if (unit_active) {
-    long g = load64(local + idx * 2u);
-    ulong cnt = ulong(atomic_load_explicit(local_counts + idx, memory_order_relaxed));
-    return long2(g, as_type<long>(cnt * as_type<ulong>(unit)));
+// Wait-free per-node split publication with strict best-gain filtering.
+// node_sync[node].y tracks max gkey; node_sync[node].x tracks the linked-list head.
+// Only threads whose gkey matches or beats best_gain_cell both before and after
+// storing scored_splits[slot] link into the per-node list, keeping list lengths tiny
+// with zero CAS contention.
+inline void fused_publish_scored_split(
+    uint node, uint gkey, uint tie, Split cand,
+    device atomic_uint* fused_state, device atomic_uint* node_cut,
+    device Split* scored_splits, device uint2* scored_meta,
+    device atomic_uint* node_sync, constant FusedHistEvalParams& fp) {
+  device atomic_uint* best_gain_cell = node_sync + node * 2u + 1u;
+  uint prev_best = atomic_load_explicit(best_gain_cell, memory_order_relaxed);
+  if (gkey < prev_best) return;
+  if (gkey > prev_best) {
+    prev_best = atomic_fetch_max_explicit(best_gain_cell, gkey, memory_order_relaxed);
+    if (gkey < prev_best) return;
+    if (fp.scr.node_cut && gkey > prev_best) {
+      uint cut_key = fp32_order_key(screen_safe_cutoff(cand.gain));
+      atomic_fetch_max_explicit(node_cut + fp.scr.cut_offset + node, cut_key, memory_order_relaxed);
+    }
   }
-  uint off = idx * 4u;
-  if (abs_active) return histogram_signed_pair(local + off, doubled);
-  return long2(load64(local + off), load64(local + off + 2u));
+  uint slot = atomic_fetch_add_explicit(fused_state + 1, 1u, memory_order_relaxed);
+  if (slot >= fp.scored_cap) return;
+  scored_splits[slot] = cand;
+  if (gkey < atomic_load_explicit(best_gain_cell, memory_order_relaxed)) return;
+  uint prev = atomic_exchange_explicit(node_sync + node * 2u, slot + 1u, memory_order_relaxed);
+  scored_meta[slot] = uint2(tie, prev);
 }
 
 inline void fused_stage_chunk(uint f_mask, uint bin, uint f_class, float f_hi, long2 left,
@@ -125,313 +141,90 @@ inline bool fused_emit_survivors(uint node, uint feature, float final_cutoff,
   return base + n_keep > surv_cap;
 }
 
-template <bool Terminal, bool Unit, bool SkipFirstBin, bool Missing = false>
-inline void histogram_and_screen_w4_body(
-    device const uint* packed_words, device const uint* row_ids,
-    device const long2* gradients, device const float2* scales,
-    device const FusedHistTask* fused_tasks, device uint* histogram,
-    device uint* parent_histogram, device const uint* counts, device const uchar* allowed,
-    device const long2* node_sums, device atomic_uint* node_cut,
-    device atomic_uint* fused_state, device ScreenSurvivor* survivors,
-    device ScreenExactPair* exact_pairs, constant SplitParams& sp,
-    device const uchar* parent_nz_mask, device const uchar* parent_nz_valid,
-    device uchar* child_nz_mask, device const uint* node_counts, device const uint* codes,
-    constant FusedHistEvalParams& fp,
-    uint block, uint blocks, uint tid, threadgroup atomic_uint* local) {
+// Unified bank-conflict-free SOA local bin load (single Phase-2 copy, minimal live registers):
+// - Unit && !Terminal (local[4 * 1024] = 16 KiB, 2 TGs/core):
+//   - counted: local[0..1023]=lo, local[1024..2047]=hi (zeroes only 8 KiB, 8 vs 12 atomics/row)
+//   - uncounted unit: local[0..1023]=g_lo, [1024..2047]=g_hi, [2048..3071]=cnt
+//   - non-unit (Missing fallback): local[0..1023]=g_lo, [1024..2047]=g_hi, [2048..3071]=h_lo, [3072..4095]=h_hi
+// - Unit && Terminal (local[4 * 1024] = 16 KiB, Phase-2 dominated small leaves):
+//   - SOA g_lo/g_hi/cnt (zero counted decode/register overhead in Phase 2, 4B rounded1 in Phase 1b)
+// - Unit == false, SkipFirstBin == false (local[4 * 1024] = 16 KiB):
+//   - SOA: local[0..1023]=a_lo, [1024..2047]=b_lo, [2048..3071]=a_hi, [3072..4095]=b_hi
+// - SkipFirstBin == true (local[4 * 1024]): AOS 4 words/bin at (f*bins + b)*4.
+template <bool Unit, bool SkipFirstBin, bool AllowCounted>
+inline long2 fused_load_local_bin(threadgroup const uint* local, uint f, uint b, uint bins,
+                                  uint abs_mode, bool counted, bool unit_active,
+                                  uint count_mask, uint count_shift, uint unit_hi, long unit) {
+  if (SkipFirstBin) {
+    uint off = (f * bins + b) * 4u;
+    ulong a = as_type<ulong>(uint2(local[off], local[off + 1u]));
+    ulong c = as_type<ulong>(uint2(local[off + 2u], local[off + 3u]));
+    if (abs_mode == 2u) {
+      ulong h = (a + c) >> 1;
+      return as_type<long2>(ulong2(a - h, h));
+    }
+    if (abs_mode == 1u) return as_type<long2>(ulong2(a + c, a - c));
+    return as_type<long2>(ulong2(a, c));
+  }
+  uint idx = f * 256u + b;
+  if (Unit) {
+    uint lo = local[idx];
+    uint hi = local[1024u + idx];
+    if (AllowCounted && counted) {
+      uint count = lo & count_mask;
+      long g = as_type<long>(uint2(lo & ~count_mask, hi));
+      if (count_shift) g >>= count_shift;
+      return as_type<long2>(uint4(as_type<uint2>(g), 0u, count * unit_hi));
+    }
+    uint b_lo = local[2048u + idx];
+    if (unit_active) return long2(as_type<long>(uint2(lo, hi)), as_type<long>(ulong(b_lo) * as_type<ulong>(unit)));
+    uint b_hi = local[3072u + idx];
+    return as_type<long2>(uint4(lo, hi, b_lo, b_hi));
+  }
+  uint a_lo = local[idx];
+  uint b_lo = local[1024u + idx];
+  uint a_hi = local[2048u + idx];
+  uint b_hi = local[3072u + idx];
+  if (!abs_mode) return as_type<long2>(uint4(a_lo, a_hi, b_lo, b_hi));
+  ulong pos = as_type<ulong>(uint2(a_lo, a_hi));
+  ulong neg = as_type<ulong>(uint2(b_lo, b_hi));
+  if (abs_mode == 2u) {
+    ulong h = (pos + neg) >> 1;
+    return as_type<long2>(ulong2(pos - h, h));
+  }
+  return as_type<long2>(ulong2(pos + neg, pos - neg));
+}
+
+template <bool Terminal, bool Unit, bool SkipFirstBin, bool Missing>
+inline void histogram_and_screen_w4_phase2(
+    device const float2* scales, device const FusedHistTask& ft,
+    device uint* histogram, device uint* parent_histogram,
+    device const uchar* allowed, device const long2* node_sums,
+    device atomic_uint* node_cut, device atomic_uint* fused_state,
+    device ScreenSurvivor* survivors, device ScreenExactPair* exact_pairs,
+    constant SplitParams& sp, device uchar* child_nz_mask,
+    device const uint* node_counts, constant FusedHistEvalParams& fp,
+    GradCert cert, uint abs_mode, bool counted, bool unit_active,
+    uint count_mask, uint count_shift, uint unit_hi, long unit,
+    uint feature0, uint features,
+    thread const uint* counts4, uint p_mask, uint tid,
+    threadgroup atomic_uint* local) {
+  constexpr bool AllowCounted = Unit && !Terminal;
   constant HistParams& hp = fp.hp;
   constant ScreenParams& scr = fp.scr;
-  uint groups = (hp.cols + 3u) >> 2;
-  uint pair_slot, group;
-  if (SkipFirstBin) {
-    // Assign the same eight groups of features to consecutive sibling
-    // pairs. Nearby row gathers can then reuse packed bin cache lines.
-    // The planner emits exactly one block for each (pair, group).
-    uint pairs = blocks / groups;
-    uint width = min(groups, 8u);
-    uint start = (block / (pairs * width)) * width;
-    uint offset = block - start * pairs;
-    width = min(width, groups - start);
-    pair_slot = offset / width;
-    group = start + (offset - pair_slot * width);
-  } else {
-    pair_slot = block / groups;
-    group = block - pair_slot * groups;
-  }
-  device const FusedHistTask& ft = fused_tasks[pair_slot];
-  uint feature0 = group * 4u;
-  uint features = min(4u, hp.cols - feature0);
+  auto local_u = reinterpret_cast<threadgroup const uint*>(local);
   uint parent_node = ft.parent, built_node = ft.built, derived_node = built_node ^ 1u;
   uint built_slot = Terminal ? built_node / 2u : built_node;
-
-  uint counts4[4];
-  #pragma unroll
-  for (uint f = 0; f < 4; ++f) counts4[f] = f < features ? counts[feature0 + f] : 0u;
-
-  uint p_mask = 0xfu;
-  if (SkipFirstBin) {
-    bool use_parent = (fp.pad1 == 0u) && (parent_nz_valid[parent_node] != 0u);
-    p_mask = 0u;
-    #pragma unroll
-    for (uint f = 0; f < 4; ++f) {
-      if (counts4[f] > 1u && (!use_parent || parent_nz_mask[ulong(parent_node) * hp.cols + feature0 + f] != 0u))
-        p_mask |= (1u << f);
-    }
-    if (p_mask == 0u) {
-      if (!Terminal) {
-        if (tid < features) {
-          child_nz_mask[ulong(built_node) * hp.cols + feature0 + tid] = 0u;
-          child_nz_mask[ulong(derived_node) * hp.cols + feature0 + tid] = 0u;
-        }
-        bool need_derived_zero = node_counts[derived_node] > 2u * fp.fused_max_rows;
-        if (need_derived_zero && tid >= 128u) {
-          uint f = (tid >> 5) & 3u, lane = tid & 31u;
-          if (f < features) {
-            uint feature = feature0 + f, count = counts4[f];
-            ulong entries = ulong(sp.cols) * (sp.bins + 1u);
-            ulong out_bin_base = ulong(derived_node) * entries + ulong(feature) * (sp.bins + 1u);
-            auto hist4 = reinterpret_cast<device uint4*>(histogram);
-            if (lane == 0) {
-              if (count > 0) hist4[out_bin_base] = as_type<uint4>(node_sums[derived_node]);
-              hist4[out_bin_base + sp.bins] = uint4(0);
-            }
-            for (uint b = 1u + lane; b < count; b += 32) hist4[out_bin_base + b] = uint4(0);
-          }
-        }
-      }
-      return;
-    }
-  }
-
-  GradCert cert = reinterpret_cast<device const GradCert*>(scales + hp.groups)[hp.group];
-  bool unit_active = Unit && !cert.unit_mismatch;
-  bool coded = SkipFirstBin && !Unit && (hp.tasks & kHistogramGradientCodes) && cert.abs_mismatch <= 1u;
-  bool doubled = coded || (SkipFirstBin && !Unit && cert.abs_mismatch == 1u);
-  bool abs_active = doubled || (!Unit && !cert.abs_mismatch);
-  long unit = unit_active ? gradients[ulong(hp.group) * hp.rows].y : 0;
-  auto local_counts = local + 2u * (features * hp.bins);
-  auto local_miss = local + 3u * 1024u;
-  ulong mask_base = 0;
-  uint mask_shift = 0;
-  auto mask_shorts = reinterpret_cast<device const ushort*>(packed_words);
   ulong entries = ulong(sp.cols) * (sp.bins + 1u);
   auto hist4 = reinterpret_cast<device uint4*>(histogram);
-  auto hist_atomic = reinterpret_cast<device atomic_uint*>(histogram);
-  if (Missing) {
-    uint chunk_m = hp.tasks >> kHistogramPackedShift;
-    mask_base = packed_missing_plane(hp.rows, hp.cols, chunk_m) + ulong(group / chunk_m) * hp.rows;
-    mask_shift = 4u * (group % chunk_m);
-  }
 
-  // Phase 1a (256 threads): clear only active bins [0..count_f-1] (or [1..count_f-1]).
-  if (SkipFirstBin && tid == 0) atomic_store_explicit(local + 0, 0u, memory_order_relaxed);
-  if (Missing) {
-    if (unit_active) {
-      if (tid < 16u) atomic_store_explicit(local_miss + tid, 0u, memory_order_relaxed);
-    } else if (tid < features) {
-      hist4[ulong(built_slot) * entries + ulong(feature0 + tid) * (sp.bins + 1u) + sp.bins] = uint4(0);
-    }
-  }
-  for (uint f = 0; f < features; ++f) {
-    if (SkipFirstBin && !(p_mask & (1u << f))) continue;
-    uint cf = counts4[f];
-    if (unit_active) {
-      if (tid < cf) {
-        uint idx = f * hp.bins + tid;
-        atomic_store_explicit(local + idx * 2u, 0u, memory_order_relaxed);
-        atomic_store_explicit(local + idx * 2u + 1u, 0u, memory_order_relaxed);
-        atomic_store_explicit(local_counts + idx, 0u, memory_order_relaxed);
-      }
-    } else {
-      uint b = SkipFirstBin ? (tid + 1u) : tid;
-      if (b < cf) {
-        uint off = (f * hp.bins + b) * 4u;
-        atomic_store_explicit(local + off + 0u, 0u, memory_order_relaxed);
-        atomic_store_explicit(local + off + 1u, 0u, memory_order_relaxed);
-        atomic_store_explicit(local + off + 2u, 0u, memory_order_relaxed);
-        atomic_store_explicit(local + off + 3u, 0u, memory_order_relaxed);
-      }
-    }
-  }
-  if (Missing && !unit_active) threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-  else threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  // Phase 1b (256 threads): accumulate built child rows into 16 KiB TG SRAM.
-  uint chunk = hp.tasks >> kHistogramPackedShift;
-  ulong packed_base = ulong(group / chunk) * hp.rows * chunk + (group % chunk);
-  device const long2* group_grads = gradients + ulong(hp.group) * hp.rows;
-  if (Missing) {
-    ulong2 miss[4] = {ulong2(0), ulong2(0), ulong2(0), ulong2(0)};
-    if (unit_active && features == 4 && hp.bins == 256) {
-      for (uint i = ft.begin + tid; i < ft.end; i += 256) {
-        uint row = row_ids[i];
-        uint absent = (uint(mask_shorts[mask_base + row]) >> mask_shift) & 15u;
-        uint word = packed_words[packed_base + ulong(row) * chunk];
-        ulong bits = as_type<ulong>(reinterpret_cast<device const long*>(group_grads + row)[0]);
-        histogram_masked_unit4(local, local_counts, miss, word, absent, bits, tid);
-      }
-    } else {
-      for (uint i = ft.begin + tid; i < ft.end; i += 256) {
-        uint row = row_ids[i];
-        uint absent = (uint(mask_shorts[mask_base + row]) >> mask_shift) & 15u;
-        uint word = packed_words[packed_base + ulong(row) * chunk];
-        if (unit_active) {
-          long gx = reinterpret_cast<device const long*>(group_grads + row)[0];
-          #pragma unroll
-          for (uint f = 0; f < 4u; ++f, word >>= 8) {
-            if (f >= features) break;
-            if ((absent >> f) & 1u) {
-              miss[f] += ulong2(as_type<ulong>(gx), 1ul);
-            } else {
-              uint idx = f * hp.bins + (word & 255u);
-              add64(local + idx * 2u, gx);
-              atomic_fetch_add_explicit(local_counts + idx, 1u, memory_order_relaxed);
-            }
-          }
-        } else {
-          long2 val = group_grads[row];
-          #pragma unroll
-          for (uint f = 0; f < 4u; ++f, word >>= 8) {
-            if (f >= features) break;
-            if ((absent >> f) & 1u) {
-              miss[f] += as_type<ulong2>(val);
-            } else {
-              uint off = (f * hp.bins + (word & 255u)) * 4u;
-              add64(local + off, val.x);
-              add64(local + off + 2u, val.y);
-            }
-          }
-        }
-      }
-    }
-    uint mlane = tid & 31u;
-    for (uint f = 0; f < features; ++f) {
-      ulong2 val = histogram_missing_reduce(miss[f], mlane);
-      if (unit_active) val.y *= as_type<ulong>(unit);
-      if (mlane == 0 && (val.x != 0 || val.y != 0)) {
-        if (unit_active) {
-          add64(local_miss + f * 4u, as_type<long>(val.x));
-          add64(local_miss + f * 4u + 2u, as_type<long>(val.y));
-        } else {
-          ulong moff = (ulong(built_slot) * entries + ulong(feature0 + f) * (sp.bins + 1u) + sp.bins) * 4ul;
-          add64(hist_atomic + moff, as_type<long>(val.x));
-          add64(hist_atomic + moff + 2ul, as_type<long>(val.y));
-        }
-      }
-    }
-  } else if (SkipFirstBin) {
-    uint word_mask = ((p_mask & 1u) ? 0x000000ffu : 0u) | ((p_mask & 2u) ? 0x0000ff00u : 0u) |
-                     ((p_mask & 4u) ? 0x00ff0000u : 0u) | ((p_mask & 8u) ? 0xff000000u : 0u);
-    uint thread_nz = 0u;
-    for (uint i = ft.begin + tid; i < ft.end; i += 256u) {
-      uint row = row_ids[i];
-      uint word = packed_words[packed_base + ulong(row) * chunk] & word_mask;
-      thread_nz |= word;
-      if (!word) continue;
-      if (coded) {
-        uint code = codes[(hp.tasks & kHistogramOrderedCodes) ? i : hp.group * hp.rows + row];
-        uint side = (code >> 31) * 2u;
-        ulong main = ulong(code & 0xffffffu) << (1u + ((code >> 24) & 63u));
-        if (code & 0x40000000u) {
-          main = code & 1023u;
-          histogram_add_side4<true>(local, word, hp.bins, side ^ 2u, (code >> 10) & 1023u);
-        }
-        histogram_add_side4<true>(local, word, hp.bins, side, main);
-      } else if (abs_active) {
-        long gx = group_grads[row].x;
-        if (doubled) {
-          ulong h = as_type<ulong>(group_grads[row].y);
-          ulong other = h - abs(gx);
-          uint side = gx < 0 ? 2u : 0u;
-          if (other) histogram_add_side4<true>(local, word, hp.bins, side ^ 2u, other);
-          histogram_add_side4<true>(local, word, hp.bins, side, h + abs(gx));
-        } else {
-          histogram_add_signed4<true>(local, word, hp.bins, gx);
-        }
-      } else {
-        long2 val = group_grads[row];
-        #pragma unroll
-        for (uint f = 0; f < 4; ++f, word >>= 8) {
-          uint bin = word & 255u;
-          if (!bin) continue;
-          uint off = (f * hp.bins + bin) * 4u;
-          add64(local + off, val.x);
-          add64(local + off + 2u, val.y);
-        }
-      }
-    }
-    uint warp_nz = simd_or(thread_nz);
-    if ((tid & 31) == 0 && warp_nz) {
-      uint mask = uint((warp_nz & 255u) != 0) | (uint((warp_nz & 0xff00u) != 0) << 1) |
-                  (uint((warp_nz & 0xff0000u) != 0) << 2) | (uint((warp_nz >> 24) != 0) << 3);
-      atomic_fetch_or_explicit(local + 0, mask, memory_order_relaxed);
-    }
-  } else if (unit_active && features == 4 && hp.bins == 256) {
-    for (uint i = ft.begin + tid; i < ft.end; i += 256) {
-      uint row = row_ids[i];
-      uint word = packed_words[packed_base + ulong(row) * chunk];
-      ulong bits = as_type<ulong>(reinterpret_cast<device const long*>(group_grads + row)[0]);
-      uint lo = uint(bits), hi = uint(bits >> 32);
-      uint b0 = word & 255u;
-      uint b1 = 256u + ((word >> 8) & 255u);
-      uint b2 = 512u + ((word >> 16) & 255u);
-      uint b3 = 768u + (word >> 24);
-      uint o0 = atomic_fetch_add_explicit(local + b0 * 2u, lo, memory_order_relaxed);
-      uint o1 = atomic_fetch_add_explicit(local + b1 * 2u, lo, memory_order_relaxed);
-      uint o2 = atomic_fetch_add_explicit(local + b2 * 2u, lo, memory_order_relaxed);
-      uint o3 = atomic_fetch_add_explicit(local + b3 * 2u, lo, memory_order_relaxed);
-      atomic_fetch_add_explicit(local + b0 * 2u + 1u, hi + uint(o0 + lo < o0), memory_order_relaxed);
-      atomic_fetch_add_explicit(local + b1 * 2u + 1u, hi + uint(o1 + lo < o1), memory_order_relaxed);
-      atomic_fetch_add_explicit(local + b2 * 2u + 1u, hi + uint(o2 + lo < o2), memory_order_relaxed);
-      atomic_fetch_add_explicit(local + b3 * 2u + 1u, hi + uint(o3 + lo < o3), memory_order_relaxed);
-      atomic_fetch_add_explicit(local_counts + b0, 1u, memory_order_relaxed);
-      atomic_fetch_add_explicit(local_counts + b1, 1u, memory_order_relaxed);
-      atomic_fetch_add_explicit(local_counts + b2, 1u, memory_order_relaxed);
-      atomic_fetch_add_explicit(local_counts + b3, 1u, memory_order_relaxed);
-    }
-  } else {
-    for (uint i = ft.begin + tid; i < ft.end; i += 256) {
-      uint row = row_ids[i];
-      uint word = packed_words[packed_base + ulong(row) * chunk];
-      if (unit_active) {
-        long gx = reinterpret_cast<device const long*>(group_grads + row)[0];
-        #pragma unroll
-        for (uint f = 0; f < 4; ++f, word >>= 8) {
-          if (f >= features) break;
-          uint idx = f * hp.bins + (word & 255u);
-          add64(local + idx * 2u, gx);
-          atomic_fetch_add_explicit(local_counts + idx, 1u, memory_order_relaxed);
-        }
-      } else if (abs_active) {
-        long gx = reinterpret_cast<device const long*>(group_grads + row)[0];
-        #pragma unroll
-        for (uint f = 0; f < 4; ++f, word >>= 8) {
-          if (f >= features) break;
-          uint off = (f * hp.bins + (word & 255u)) * 4u;
-          histogram_add_signed(local + off, gx);
-        }
-      } else {
-        long2 val = group_grads[row];
-        #pragma unroll
-        for (uint f = 0; f < 4; ++f, word >>= 8) {
-          if (f >= features) break;
-          uint off = (f * hp.bins + (word & 255u)) * 4u;
-          add64(local + off, val.x);
-          add64(local + off + 2u, val.y);
-        }
-      }
-    }
-  }
-  if (Missing && !unit_active) threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-  else threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  // Phase 2: 8 concurrent warps (warps 0..3 = built, warps 4..7 = derived).
   bool is_derived = (tid >= 128u);
   uint f = (tid >> 5) & 3u;
   uint lane = tid & 31u;
   if (f >= features) return;
   uint feature = feature0 + f;
   uint count = counts4[f];
-  uint all_nz = SkipFirstBin ? atomic_load_explicit(local + 0, memory_order_relaxed) : 0xfu;
+  uint all_nz = SkipFirstBin ? local_u[0] : 0xfu;
   bool has_nz = !SkipFirstBin || ((all_nz & (1u << f)) != 0);
 
   uint node = is_derived ? derived_node : built_node;
@@ -441,9 +234,7 @@ inline void histogram_and_screen_w4_body(
   ulong parent_word_base = (ulong(parent_node) * entries + feat_off) * 4ul;
   long2 node_miss(0);
   if (Missing) {
-    long2 built_miss = unit_active ?
-        long2(load64(local_miss + f * 4u), load64(local_miss + f * 4u + 2u)) :
-        screen_load_bin(histogram, (ulong(built_slot) * entries + feat_off + sp.bins) * 4ul);
+    long2 built_miss = screen_load_bin(histogram, (ulong(built_slot) * entries + feat_off + sp.bins) * 4ul);
     node_miss = is_derived ?
         (screen_load_bin(parent_histogram, parent_word_base + ulong(sp.bins) * 4ul) - built_miss) :
         built_miss;
@@ -471,6 +262,7 @@ inline void histogram_and_screen_w4_body(
   ScreenInterval gain = ft.gain[uint(is_derived)];
   if (gain.lo == INFINITY) return;
   bool open = (allowed[index] != 0);
+  if (Terminal && !open) return;
 
   bool node_cut_enabled = scr.node_cut != 0;
   device atomic_uint* cell = node_cut_enabled ? node_cut + scr.cut_offset + node : node_cut;
@@ -493,8 +285,6 @@ inline void histogram_and_screen_w4_body(
   long2 node_bin0(0);
 
   if (SkipFirstBin) {
-    // Both built and derived stream top-down over bins 1..count-1 and derive bin 0
-    // independently from total_int - suffix_carry (zero dependency between warps!).
     uint n_nz = count > 1u ? (count - 1u) : 0u;
     uint n_chunks = (n_nz + 31u) >> 5;
     long2 suffix_carry(0);
@@ -504,8 +294,8 @@ inline void histogram_and_screen_w4_body(
       uint bin = s + 1u;
       long2 v(0);
       if (in_range) {
-        long2 bv = has_nz ? fused_load_local_bin(local, local_counts, f, bin, hp.bins,
-                                                 unit_active, abs_active, doubled, unit) : long2(0);
+        long2 bv = has_nz ? fused_load_local_bin<Unit, true, false>(local_u, f, bin, hp.bins, abs_mode, false,
+                                                                    unit_active, 0u, 0u, 0u, unit) : long2(0);
         v = is_derived ? (screen_load_bin(parent_histogram, parent_word_base + ulong(bin) * 4ul) - bv) : bv;
         if (!Terminal) hist4[out_bin_base + bin] = as_type<uint4>(v);
       }
@@ -537,12 +327,8 @@ inline void histogram_and_screen_w4_body(
     node_bin0 = total_int - suffix_carry;
     if (!Terminal) {
       if (lane == 0) {
-        // For a dense feature every right child is a subset of bins
-        // 1..count-1. With certified nonnegative Hessians their total
-        // bounds every descendant's right cover. Keep the histogram live
-        // if a descendant can still require a multi-tile subtraction.
         bool out_nz = true;
-        if (abs_active || (unit_active && unit > 0)) {
+        if (abs_mode || (unit_active && unit > 0)) {
           out_nz = suffix_carry.y != 0;
           if (fs.valid && sp.min_child_weight >= 0 && node_counts[node] <= 2u * fp.fused_max_rows &&
               ulong(suffix_carry.y) < fs.minimum_h) out_nz = false;
@@ -600,8 +386,8 @@ inline void histogram_and_screen_w4_body(
       bool in_range = bin < count;
       long2 v(0);
       if (in_range) {
-        long2 bv = fused_load_local_bin(local, local_counts, f, bin, hp.bins,
-                                        unit_active, abs_active, doubled, unit);
+        long2 bv = fused_load_local_bin<Unit, false, AllowCounted>(local_u, f, bin, hp.bins, abs_mode, counted,
+                                                                   unit_active, count_mask, count_shift, unit_hi, unit);
         v = is_derived ? (screen_load_bin(parent_histogram, parent_word_base + ulong(bin) * 4ul) - bv) : bv;
         if (!Terminal) hist4[out_bin_base + bin] = as_type<uint4>(v);
       }
@@ -647,9 +433,7 @@ inline void histogram_and_screen_w4_body(
                           held_left, surv_n, overflow);
       }
     }
-    // Without a unit certificate the built missing bin is already in
-    // device memory. Do not rewrite it while the other SIMD group reads it.
-    if (!Terminal && lane == 0 && (!Missing || unit_active || is_derived))
+    if (!Terminal && lane == 0 && (!Missing || is_derived))
       hist4[out_bin_base + sp.bins] = Missing ? as_type<uint4>(node_miss) : uint4(0);
   }
 
@@ -661,8 +445,6 @@ inline void histogram_and_screen_w4_body(
                                            fused_state, survivors, lane);
     if (need_exact) {
       if (Terminal) {
-        // The derived SIMD group is the sole reader of this parent
-        // feature. Its lanes can replace their bins after screening.
         auto dst = is_derived ? reinterpret_cast<device uint4*>(parent_histogram) : hist4;
         ulong base = ulong(is_derived ? parent_node : built_slot) * entries + feat_off;
         simdgroup_barrier(mem_flags::mem_device);
@@ -671,13 +453,13 @@ inline void histogram_and_screen_w4_body(
           if (SkipFirstBin && b == 0) {
             v = node_bin0;
           } else {
-            long2 bv = has_nz ? fused_load_local_bin(local, local_counts, f, b, hp.bins,
-                                                     unit_active, abs_active, doubled, unit) : long2(0);
+            long2 bv = has_nz ? fused_load_local_bin<Unit, SkipFirstBin, AllowCounted>(local_u, f, b, hp.bins, abs_mode, counted,
+                                                                                       unit_active, count_mask, count_shift, unit_hi, unit) : long2(0);
             v = is_derived ? (screen_load_bin(parent_histogram, parent_word_base + ulong(b) * 4ul) - bv) : bv;
           }
           dst[base + b] = as_type<uint4>(v);
         }
-        if (lane == 0 && (!Missing || unit_active || is_derived))
+        if (lane == 0 && (!Missing || is_derived))
           dst[base + sp.bins] = Missing ? as_type<uint4>(node_miss) : uint4(0);
       }
       if (lane == 0) {
@@ -686,6 +468,406 @@ inline void histogram_and_screen_w4_body(
       }
     }
   }
+}
+
+template <bool Terminal, bool Unit, bool SkipFirstBin, bool Missing, uint LocalWords>
+inline void histogram_and_screen_w4_body(
+    device const uint* packed_words, device const uint* row_ids,
+    device const long2* gradients, device const float2* scales,
+    device const FusedHistTask* fused_tasks, device uint* histogram,
+    device uint* parent_histogram, device const uint* counts, device const uchar* allowed,
+    device const long2* node_sums, device atomic_uint* node_cut,
+    device atomic_uint* fused_state, device ScreenSurvivor* survivors,
+    device ScreenExactPair* exact_pairs, constant SplitParams& sp,
+    device const uchar* parent_nz_mask, device const uchar* parent_nz_valid,
+    device uchar* child_nz_mask, device const uint* node_counts, device const uint* codes,
+    constant FusedHistEvalParams& fp,
+    uint block, uint blocks, uint tid, threadgroup atomic_uint* local) {
+  constant HistParams& hp = fp.hp;
+  uint groups = (hp.cols + 3u) >> 2;
+  uint pair_slot, group;
+  if (SkipFirstBin) {
+    uint pairs = blocks / groups;
+    uint width = min(groups, 8u);
+    uint start = (block / (pairs * width)) * width;
+    uint offset = block - start * pairs;
+    width = min(width, groups - start);
+    pair_slot = offset / width;
+    group = start + (offset - pair_slot * width);
+  } else {
+    pair_slot = block / groups;
+    group = block - pair_slot * groups;
+  }
+  device const FusedHistTask& ft = fused_tasks[pair_slot];
+  uint feature0 = group * 4u;
+  uint features = min(4u, hp.cols - feature0);
+  uint parent_node = ft.parent, built_node = ft.built, derived_node = built_node ^ 1u;
+  uint built_slot = Terminal ? built_node / 2u : built_node;
+
+  uint counts4[4];
+  #pragma unroll
+  for (uint f = 0; f < 4; ++f) counts4[f] = f < features ? counts[feature0 + f] : 0u;
+
+  uint p_mask = 0xfu;
+  if (SkipFirstBin) {
+    bool use_parent = (fp.pad1 == 0u) && (parent_nz_valid[parent_node] != 0u);
+    p_mask = 0u;
+    #pragma unroll
+    for (uint f = 0; f < 4; ++f) {
+      if (counts4[f] > 1u && (!use_parent || parent_nz_mask[ulong(parent_node) * hp.cols + feature0 + f] != 0u))
+        p_mask |= (1u << f);
+    }
+    if (p_mask == 0u) {
+      if (!Terminal) {
+        if (tid < features) {
+          child_nz_mask[ulong(built_node) * hp.cols + feature0 + tid] = 0u;
+          child_nz_mask[ulong(derived_node) * hp.cols + feature0 + tid] = 0u;
+        }
+        bool need_derived_zero = node_counts[derived_node] > 2u * fp.fused_max_rows;
+        if (need_derived_zero && tid >= 128u) {
+          uint f = (tid >> 5) & 3u, lane = tid & 31u;
+          if (f < features) {
+            uint feature = feature0 + f, count = counts4[f];
+            ulong entries = ulong(sp.cols) * (sp.bins + 1u);
+            ulong out_bin_base = ulong(derived_node) * entries + ulong(feature) * (sp.bins + 1u);
+            auto hist4 = reinterpret_cast<device uint4*>(histogram);
+            if (lane == 0) {
+              if (count > 0) hist4[out_bin_base] = as_type<uint4>(node_sums[derived_node]);
+              hist4[out_bin_base + sp.bins] = uint4(0);
+            }
+            for (uint b = 1u + lane; b < count; b += 32) hist4[out_bin_base + b] = uint4(0);
+          }
+        }
+      }
+      return;
+    }
+  }
+
+  GradCert cert = reinterpret_cast<device const GradCert*>(scales + hp.groups)[hp.group];
+  auto rounded1 = cert.has_rounded_plane == 1u ?
+      reinterpret_cast<device const float*>(gradients + ulong(hp.rows) * hp.groups) + ulong(hp.group) * hp.rows :
+      nullptr;
+  auto rounded2 = cert.has_rounded_plane == 2u ?
+      reinterpret_cast<device const float2*>(gradients + ulong(hp.rows) * hp.groups) + ulong(hp.group) * hp.rows :
+      nullptr;
+
+  bool unit_active = Unit && !cert.unit_mismatch;
+  bool coded = SkipFirstBin && !Unit && (hp.tasks & kHistogramGradientCodes) && cert.abs_mismatch <= 1u;
+  bool doubled = !Unit && (coded || cert.abs_mismatch == 1u);
+  bool abs_active = doubled || (!Unit && !cert.abs_mismatch);
+  long unit = unit_active ? gradients[ulong(hp.group) * hp.rows].y : 0;
+
+  uint chunk = hp.tasks >> kHistogramPackedShift;
+  ulong packed_base = ulong(group / chunk) * hp.rows * chunk + (group % chunk);
+  device const long2* group_grads = gradients + ulong(hp.group) * hp.rows;
+  ulong entries = ulong(sp.cols) * (sp.bins + 1u);
+  auto hist4 = reinterpret_cast<device uint4*>(histogram);
+  auto hist_atomic = reinterpret_cast<device atomic_uint*>(histogram);
+  auto mask_shorts = reinterpret_cast<device const ushort*>(packed_words);
+  ulong mask_base = Missing ? (packed_missing_plane(hp.rows, hp.cols, chunk) + ulong(group / chunk) * hp.rows) : 0ul;
+  uint mask_shift = Missing ? (4u * (group % chunk)) : 0u;
+
+  if (SkipFirstBin) {
+    if (tid == 0) atomic_store_explicit(local + 0, 0u, memory_order_relaxed);
+    for (uint f = 0; f < features; ++f) {
+      if (!(p_mask & (1u << f))) continue;
+      uint b = tid + 1u;
+      if (b < counts4[f]) {
+        uint off = (f * hp.bins + b) * 4u;
+        atomic_store_explicit(local + off + 0u, 0u, memory_order_relaxed);
+        atomic_store_explicit(local + off + 1u, 0u, memory_order_relaxed);
+        atomic_store_explicit(local + off + 2u, 0u, memory_order_relaxed);
+        atomic_store_explicit(local + off + 3u, 0u, memory_order_relaxed);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint word_mask = ((p_mask & 1u) ? 0x000000ffu : 0u) | ((p_mask & 2u) ? 0x0000ff00u : 0u) |
+                     ((p_mask & 4u) ? 0x00ff0000u : 0u) | ((p_mask & 8u) ? 0xff000000u : 0u);
+    uint thread_nz = 0u;
+    for (uint i = ft.begin + tid; i < ft.end; i += 256u) {
+      uint row = row_ids[i];
+      uint word = packed_words[packed_base + ulong(row) * chunk] & word_mask;
+      thread_nz |= word;
+      if (!word) continue;
+      if (coded) {
+        uint code = codes[(hp.tasks & kHistogramOrderedCodes) ? i : hp.group * hp.rows + row];
+        uint side = (code >> 31) * 2u;
+        ulong main = ulong(code & 0xffffffu) << (1u + ((code >> 24) & 63u));
+        if (code & 0x40000000u) {
+          main = code & 1023u;
+          histogram_add_side4<true>(local, word, hp.bins, side ^ 2u, (code >> 10) & 1023u);
+        }
+        histogram_add_side4<true>(local, word, hp.bins, side, main);
+      } else if (abs_active) {
+        if (doubled) {
+          long2 val = histogram_load_grad2(group_grads, rounded2, row);
+          ulong h = as_type<ulong>(val.y);
+          ulong ag = val.x < 0 ? (0ul - as_type<ulong>(val.x)) : as_type<ulong>(val.x);
+          ulong other = h - ag;
+          uint side = val.x < 0 ? 2u : 0u;
+          if (other) histogram_add_side4<true>(local, word, hp.bins, side ^ 2u, other);
+          histogram_add_side4<true>(local, word, hp.bins, side, h + ag);
+        } else {
+          long gx = histogram_load_grad_x(group_grads, rounded1, rounded2, row);
+          histogram_add_signed4<true>(local, word, hp.bins, gx);
+        }
+      } else {
+        long2 val = histogram_load_grad2(group_grads, rounded2, row);
+        #pragma unroll
+        for (uint f = 0; f < 4; ++f, word >>= 8) {
+          uint bin = word & 255u;
+          if (!bin) continue;
+          uint off = (f * hp.bins + bin) * 4u;
+          add64(local + off, val.x);
+          add64(local + off + 2u, val.y);
+        }
+      }
+    }
+    uint warp_nz = simd_or(thread_nz);
+    if ((tid & 31) == 0 && warp_nz) {
+      uint mask = uint((warp_nz & 255u) != 0) | (uint((warp_nz & 0xff00u) != 0) << 1) |
+                  (uint((warp_nz & 0xff0000u) != 0) << 2) | (uint((warp_nz >> 24) != 0) << 3);
+      atomic_fetch_or_explicit(local + 0, mask, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    histogram_and_screen_w4_phase2<Terminal, false, true, false>(
+        scales, ft, histogram, parent_histogram, allowed, node_sums, node_cut, fused_state,
+        survivors, exact_pairs, sp, child_nz_mask, node_counts, fp, cert,
+        abs_active ? (doubled ? 2u : 1u) : 0u, false, false, 0u, 0u, 0u, 0,
+        feature0, features, counts4, p_mask, tid, local);
+    return;
+  }
+
+  if (Unit) {
+    uint count_mask = 0u, count_shift = 0u;
+    if (!Terminal && unit_active && (hp.tasks & kHistogramCertI32) && uint(unit) == 0u) {
+      ulong or_g = (ulong(cert.or_g_hi) << 32) | ulong(cert.or_g_lo);
+      ulong max_g = (ulong(cert.max_g_hi) << 32) | ulong(cert.max_g_lo);
+      uint shift_g = or_g ? uint(63 - clz(or_g & (0ul - or_g))) : 0u;
+      count_mask = ft.end > ft.begin ? histogram_count_mask(ft.end - ft.begin, shift_g, max_g, count_shift) : 1u;
+    }
+    bool counted = (!Terminal) && (count_mask != 0u);
+    uint unit_hi = counted ? uint(as_type<ulong>(unit) >> 32) : 0u;
+    if (Missing && tid < features)
+      hist4[ulong(built_slot) * entries + ulong(feature0 + tid) * (sp.bins + 1u) + sp.bins] = uint4(0);
+    for (uint f = 0; f < features; ++f) {
+      if (tid < counts4[f]) {
+        uint idx = f * 256u + tid;
+        atomic_store_explicit(local + idx, 0u, memory_order_relaxed);
+        atomic_store_explicit(local + 1024u + idx, 0u, memory_order_relaxed);
+        if (!counted) {
+          atomic_store_explicit(local + 2048u + idx, 0u, memory_order_relaxed);
+          if (!unit_active) atomic_store_explicit(local + 3072u + idx, 0u, memory_order_relaxed);
+        }
+      }
+    }
+    if (Missing) threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    else threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (counted) {
+      ulong c_miss[4] = {};
+      for (uint i = ft.begin + tid; i < ft.end; i += 256u) {
+        uint row = row_ids[i];
+        uint word = packed_words[packed_base + ulong(row) * chunk];
+        long g = rounded1 ? long(rounded1[row]) : group_grads[row].x;
+        ulong value = (as_type<ulong>(g) << count_shift) | 1ul;
+        uint4 lo = uint4(uint(value)), hi = uint4(uint(value >> 32));
+        uint4 valid(1u);
+        if (Missing) {
+          uint absent = uint(mask_shorts[mask_base + row]) >> mask_shift;
+          valid -= (uint4(absent) >> uint4(0, 1, 2, 3)) & 1u;
+          lo &= 0u - valid;
+          hi &= 0u - valid;
+        }
+        uint4 codes = uint4(as_type<uchar4>(word));
+        if (Missing) codes = select(uint4(tid & 255u), codes, valid != 0u);
+        uint4 idx = codes + uint4(0u, 256u, 512u, 768u);
+        uint4 old;
+        #pragma unroll
+        for (uint f = 0; f < 4u; ++f)
+          old[f] = atomic_fetch_add_explicit(local + idx[f], lo[f], memory_order_relaxed);
+        #pragma unroll
+        for (uint f = 0; f < 4u; ++f) {
+          uint carry = uint(old[f] + lo[f] < old[f]);
+          atomic_fetch_add_explicit(local + 1024u + idx[f], hi[f] + carry, memory_order_relaxed);
+          if (Missing && !valid[f]) c_miss[f] += value;
+        }
+      }
+      if (Missing) {
+        uint mlane = tid & 31u;
+        for (uint f = 0; f < features; ++f) {
+          ulong sum = histogram_missing_reduce(ulong2(c_miss[f], 0ul), mlane).x;
+          if (!mlane) {
+            ulong moff = (ulong(built_slot) * entries + ulong(feature0 + f) * (sp.bins + 1u) + sp.bins) * 4ul;
+            histogram_publish_count(hist_atomic + moff, sum, count_mask, count_shift, unit_hi, false);
+          }
+        }
+      }
+    } else if (!Missing && unit_active && features == 4u) {
+      for (uint i = ft.begin + tid; i < ft.end; i += 256u) {
+        uint row = row_ids[i];
+        uint word = packed_words[packed_base + ulong(row) * chunk];
+        long gx = rounded1 ? long(rounded1[row]) : group_grads[row].x;
+        uint2 gb = as_type<uint2>(gx);
+        uint4 idx = uint4(as_type<uchar4>(word)) + uint4(0u, 256u, 512u, 768u);
+        uint4 old;
+        #pragma unroll
+        for (uint f = 0; f < 4u; ++f)
+          old[f] = atomic_fetch_add_explicit(local + idx[f], gb.x, memory_order_relaxed);
+        #pragma unroll
+        for (uint f = 0; f < 4u; ++f) {
+          atomic_fetch_add_explicit(local + 1024u + idx[f], gb.y + uint(old[f] + gb.x < old[f]), memory_order_relaxed);
+          atomic_fetch_add_explicit(local + 2048u + idx[f], 1u, memory_order_relaxed);
+        }
+      }
+    } else {
+      ulong2 miss[4] = {ulong2(0), ulong2(0), ulong2(0), ulong2(0)};
+      for (uint i = ft.begin + tid; i < ft.end; i += 256u) {
+        uint row = row_ids[i];
+        uint absent = Missing ? ((uint(mask_shorts[mask_base + row]) >> mask_shift) & 15u) : 0u;
+        uint word = packed_words[packed_base + ulong(row) * chunk];
+        if (unit_active) {
+          long gx = rounded1 ? long(rounded1[row]) : group_grads[row].x;
+          uint2 gb = as_type<uint2>(gx);
+          #pragma unroll
+          for (uint f = 0; f < 4u; ++f, word >>= 8) {
+            if (f >= features) break;
+            if (Missing && ((absent >> f) & 1u)) {
+              miss[f] += ulong2(as_type<ulong>(gx), 1ul);
+            } else {
+              uint idx = f * 256u + (word & 255u);
+              uint o = atomic_fetch_add_explicit(local + idx, gb.x, memory_order_relaxed);
+              atomic_fetch_add_explicit(local + 1024u + idx, gb.y + uint(o + gb.x < o), memory_order_relaxed);
+              atomic_fetch_add_explicit(local + 2048u + idx, 1u, memory_order_relaxed);
+            }
+          }
+        } else {
+          long2 val = histogram_load_grad2(group_grads, rounded2, row);
+          uint4 vb = as_type<uint4>(val);
+          #pragma unroll
+          for (uint f = 0; f < 4u; ++f, word >>= 8) {
+            if (f >= features) break;
+            if (Missing && ((absent >> f) & 1u)) {
+              miss[f] += as_type<ulong2>(val);
+            } else {
+              uint idx = f * 256u + (word & 255u);
+              uint og = atomic_fetch_add_explicit(local + idx, vb.x, memory_order_relaxed);
+              atomic_fetch_add_explicit(local + 1024u + idx, vb.y + uint(og + vb.x < og), memory_order_relaxed);
+              uint oh = atomic_fetch_add_explicit(local + 2048u + idx, vb.z, memory_order_relaxed);
+              atomic_fetch_add_explicit(local + 3072u + idx, vb.w + uint(oh + vb.z < oh), memory_order_relaxed);
+            }
+          }
+        }
+      }
+      if (Missing) {
+        uint mlane = tid & 31u;
+        for (uint f = 0; f < features; ++f) {
+          ulong2 val = histogram_missing_reduce(miss[f], mlane);
+          if (unit_active) val.y *= as_type<ulong>(unit);
+          if (mlane == 0 && (val.x != 0 || val.y != 0)) {
+            ulong moff = (ulong(built_slot) * entries + ulong(feature0 + f) * (sp.bins + 1u) + sp.bins) * 4ul;
+            add64(hist_atomic + moff, as_type<long>(val.x));
+            add64(hist_atomic + moff + 2ul, as_type<long>(val.y));
+          }
+        }
+      }
+    }
+    if (Missing) threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    else threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    histogram_and_screen_w4_phase2<Terminal, true, false, Missing>(
+        scales, ft, histogram, parent_histogram, allowed, node_sums, node_cut, fused_state,
+        survivors, exact_pairs, sp, child_nz_mask, node_counts, fp, cert, 0u,
+        counted, unit_active, count_mask, count_shift, unit_hi, unit,
+        feature0, features, counts4, 0xfu, tid, local);
+    return;
+  }
+
+  // General non-unit dense path (!Unit, !SkipFirstBin, !Missing): unified SOA layout
+  // handles both full 4-feature groups and trailing <4 feature groups in 16 KiB!
+  uint abs_mode = abs_active ? (doubled ? 2u : 1u) : 0u;
+  for (uint f = 0; f < features; ++f) {
+    if (tid < counts4[f]) {
+      uint idx = f * 256u + tid;
+      atomic_store_explicit(local + idx, 0u, memory_order_relaxed);
+      atomic_store_explicit(local + 1024u + idx, 0u, memory_order_relaxed);
+      atomic_store_explicit(local + 2048u + idx, 0u, memory_order_relaxed);
+      atomic_store_explicit(local + 3072u + idx, 0u, memory_order_relaxed);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (features == 4u) {
+    if (abs_mode == 1u) {
+      for (uint i = ft.begin + tid; i < ft.end; i += 256u) {
+        uint row = row_ids[i];
+        uint w = packed_words[packed_base + ulong(row) * chunk];
+        long g = histogram_load_grad_x(group_grads, rounded1, rounded2, row);
+        histogram_soa_add_side4(local, w, g < 0 ? 1024u : 0u, as_type<ulong>(g));
+      }
+    } else if (abs_mode == 2u) {
+      for (uint i = ft.begin + tid; i < ft.end; i += 256u) {
+        uint row = row_ids[i];
+        uint w = packed_words[packed_base + ulong(row) * chunk];
+        long2 v = histogram_load_grad2(group_grads, rounded2, row);
+        histogram_soa_add_doubled4(local, w, v);
+      }
+    } else {
+      for (uint i = ft.begin + tid; i < ft.end; i += 256u) {
+        uint row = row_ids[i];
+        uint w = packed_words[packed_base + ulong(row) * chunk];
+        uint4 p0 = as_type<uint4>(histogram_load_grad2(group_grads, rounded2, row));
+        histogram_soa_add_pair4(local, w, p0);
+      }
+    }
+  } else {
+    for (uint i = ft.begin + tid; i < ft.end; i += 256u) {
+      uint row = row_ids[i];
+      uint word = packed_words[packed_base + ulong(row) * chunk];
+      if (abs_mode == 1u) {
+        long g = histogram_load_grad_x(group_grads, rounded1, rounded2, row);
+        uint side = g < 0 ? 1024u : 0u;
+        uint2 bits = as_type<uint2>(as_type<ulong>(g));
+        for (uint f = 0; f < features; ++f, word >>= 8) {
+          uint idx = f * 256u + (word & 255u);
+          uint o = atomic_fetch_add_explicit(local + side + idx, bits.x, memory_order_relaxed);
+          atomic_fetch_add_explicit(local + 2048u + side + idx, bits.y + uint(o + bits.x < o), memory_order_relaxed);
+        }
+      } else if (abs_mode == 2u) {
+        long2 v = histogram_load_grad2(group_grads, rounded2, row);
+        ulong h = as_type<ulong>(v.y);
+        ulong ag = v.x < 0 ? (0ul - as_type<ulong>(v.x)) : as_type<ulong>(v.x);
+        ulong main_v = h + ag, other_v = h - ag;
+        uint side = v.x < 0 ? 1024u : 0u;
+        uint2 mb = as_type<uint2>(main_v), ob = as_type<uint2>(other_v);
+        for (uint f = 0; f < features; ++f, word >>= 8) {
+          uint idx = f * 256u + (word & 255u);
+          if (main_v) {
+            uint o = atomic_fetch_add_explicit(local + side + idx, mb.x, memory_order_relaxed);
+            atomic_fetch_add_explicit(local + 2048u + side + idx, mb.y + uint(o + mb.x < o), memory_order_relaxed);
+          }
+          if (other_v) {
+            uint o = atomic_fetch_add_explicit(local + (side ^ 1024u) + idx, ob.x, memory_order_relaxed);
+            atomic_fetch_add_explicit(local + 2048u + (side ^ 1024u) + idx, ob.y + uint(o + ob.x < o), memory_order_relaxed);
+          }
+        }
+      } else {
+        uint4 vb = as_type<uint4>(histogram_load_grad2(group_grads, rounded2, row));
+        for (uint f = 0; f < features; ++f, word >>= 8) {
+          uint idx = f * 256u + (word & 255u);
+          uint og = atomic_fetch_add_explicit(local + idx, vb.x, memory_order_relaxed);
+          atomic_fetch_add_explicit(local + 2048u + idx, vb.y + uint(og + vb.x < og), memory_order_relaxed);
+          uint oh = atomic_fetch_add_explicit(local + 1024u + idx, vb.z, memory_order_relaxed);
+          atomic_fetch_add_explicit(local + 3072u + idx, vb.w + uint(oh + vb.z < oh), memory_order_relaxed);
+        }
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  histogram_and_screen_w4_phase2<Terminal, false, false, false>(
+      scales, ft, histogram, parent_histogram, allowed, node_sums, node_cut, fused_state,
+      survivors, exact_pairs, sp, child_nz_mask, node_counts, fp, cert, abs_mode,
+      false, false, 0u, 0u, 0u, 0,
+      feature0, features, counts4, 0xfu, tid, local);
 }
 
 // Stage 2a: Exact binary64 scoring over compact surviving candidates (0 KiB TG SRAM).
@@ -699,7 +881,7 @@ inline void score_screened_survivors_body(
     device const Split* inherited, device Split* scored_splits,
     device uint2* scored_meta, device atomic_uint* node_sync,
     constant SplitParams& sp, constant FusedHistEvalParams& fp,
-    uint gid) {
+    uint gid, uint lane) {
   if (!sp.nodes) return;
   uint total = min(atomic_load_explicit(fused_state + 0, memory_order_relaxed), fp.surv_cap);
   if (gid >= total) return;
@@ -711,8 +893,7 @@ inline void score_screened_survivors_body(
     float gcut = screen_decode_key(key);
     if (gcut > -INFINITY) cur_cut = max(cur_cut, screen_safe_cutoff(gcut));
   }
-  device atomic_uint* best_gain_cell = node_sync + s.node * 2u + 1u;
-  uint cur_best = atomic_load_explicit(best_gain_cell, memory_order_relaxed);
+  uint cur_best = atomic_load_explicit(node_sync + s.node * 2u + 1u, memory_order_relaxed);
   if (cur_best) {
     float bcut = screen_decode_key(cur_best);
     if (bcut > -INFINITY) cur_cut = max(cur_cut, screen_safe_cutoff(bcut));
@@ -735,12 +916,7 @@ inline void score_screened_survivors_body(
       if (cls == kScreenInvalid || (cls == kScreenValid && t_hi < cur_cut)) return;
     }
   }
-  float3 node_stats = scr.inherit ?
-      screen_inherited_parent<Scorer>(total_int, scale, inherited + s.node / 2, s.node & 1) :
-      screen_parent_stats<Scorer>(total_int, scale, sp, node_bounds);
-  float w = node_stats.x;
-  Split cand = {-INFINITY, 0, 0, 0, 0, 0, -1, 0, w, w, node_stats.y, node_stats.z};
-  cand.parent_weight = w;
+  Split cand = {-INFINITY, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0};
   uint bin = s.bin & 0xffu;
   bool reverse = (s.bin >> 8) != 0;
   float threshold = reverse ? (bin == 0 ? minima[s.feature] : cuts[ulong(s.feature) * sp.bins + bin - 1]) :
@@ -748,23 +924,30 @@ inline void score_screened_survivors_body(
   screen_exact<Scorer>(cand, left, right, scale, threshold, uint(reverse), s.feature, sp);
   if (cand.feature < 0 || !(cand.gain > -INFINITY)) return;
   uint gkey = fp32_order_key(cand.gain);
-  cur_best = atomic_load_explicit(best_gain_cell, memory_order_relaxed);
-  if (gkey < cur_best) return;
-  if (gkey > cur_best) {
-    atomic_fetch_max_explicit(best_gain_cell, gkey, memory_order_relaxed);
-    if (scr.node_cut) {
-      uint cut_key = fp32_order_key(screen_safe_cutoff(cand.gain));
-      atomic_fetch_max_explicit(node_cut + scr.cut_offset + s.node, cut_key, memory_order_relaxed);
+  if (gkey < atomic_load_explicit(node_sync + s.node * 2u + 1u, memory_order_relaxed)) return;
+  uint ord = reverse ? (256u + (255u - bin)) : bin;
+  uint tie = (s.feature << 10) | ord;
+  // Collapse all active lanes targeting the same node in this warp: at most
+  // one winner per distinct node per warp executes parent stats and publish.
+  while (true) {
+    uint target = simd_min(s.node);
+    if (s.node == target) {
+      uint mg = simd_max(gkey);
+      if (gkey < mg) return;
+      uint mt = simd_min(tie);
+      if (tie > mt) return;
+      if (lane != simd_min(lane)) return;
+      break;
     }
   }
-  uint slot = atomic_fetch_add_explicit(fused_state + 1, 1u, memory_order_relaxed);
-  if (slot < fp.scored_cap) {
-    scored_splits[slot] = cand;
-    uint ord = reverse ? (256u + (255u - bin)) : bin;
-    uint tie = (s.feature << 10) | ord;
-    uint prev = atomic_exchange_explicit(node_sync + s.node * 2u, slot + 1u, memory_order_relaxed);
-    scored_meta[slot] = uint2(tie, prev);
-  }
+  float3 node_stats = scr.inherit ?
+      screen_inherited_parent<Scorer>(total_int, scale, inherited + s.node / 2, s.node & 1) :
+      screen_parent_stats<Scorer>(total_int, scale, sp, node_bounds);
+  cand.parent_weight = node_stats.x;
+  cand.total_g = node_stats.y;
+  cand.total_h = node_stats.z;
+  fused_publish_scored_split(s.node, gkey, tie, cand, fused_state, node_cut,
+                             scored_splits, scored_meta, node_sync, fp);
 }
 
 // Stage 2b: Rare fallback for features that overflowed >32 survivors or !screen.
@@ -864,13 +1047,10 @@ inline void evaluate_exact_pairs_body(
   uint first_order = simd_min(best.gain == maximum ? order : 0xffffffffu);
   uint winner = simd_min(best.gain == maximum && order == first_order ? lane : 0xffffffffu);
   if (lane == winner && best.feature >= 0 && best.gain > -INFINITY) {
-    uint slot = atomic_fetch_add_explicit(fused_state + 1, 1u, memory_order_relaxed);
-    if (slot < fp.scored_cap) {
-      scored_splits[slot] = best;
-      uint tie = (feature << 10) | order;
-      uint prev = atomic_exchange_explicit(node_sync + node * 2u, slot + 1u, memory_order_relaxed);
-      scored_meta[slot] = uint2(tie, prev);
-    }
+    uint gkey = fp32_order_key(best.gain);
+    uint tie = (feature << 10) | order;
+    fused_publish_scored_split(node, gkey, tie, best, fused_state, node_cut,
+                               scored_splits, scored_meta, node_sync, fp);
   }
 }
 
@@ -904,18 +1084,23 @@ inline void select_splits_fused_body(
       best_out[node] = result;
       return;
     }
-    uint best_idx = 0xffffffffu, best_tie = 0xffffffffu;
-    float best_gain = -INFINITY;
-    while (cur != 0u) {
-      uint idx = cur - 1u;
-      float g = scored_splits[idx].gain;
-      uint2 meta = scored_meta[idx];
-      if (g > best_gain || (g == best_gain && meta.x < best_tie)) {
-        best_gain = g;
-        best_tie = meta.x;
-        best_idx = idx;
+    uint best_idx = cur - 1u;
+    uint2 meta = scored_meta[best_idx];
+    uint next = meta.y;
+    if (next != 0u) {
+      uint best_tie = meta.x;
+      float best_gain = scored_splits[best_idx].gain;
+      while (next != 0u) {
+        uint idx = next - 1u;
+        uint2 m = scored_meta[idx];
+        float g = scored_splits[idx].gain;
+        if (g > best_gain || (g == best_gain && m.x < best_tie)) {
+          best_gain = g;
+          best_tie = m.x;
+          best_idx = idx;
+        }
+        next = m.y;
       }
-      cur = meta.y;
     }
     result = scored_splits[best_idx];
     if (!Deferred && result.feature >= 0) {
@@ -955,24 +1140,24 @@ inline void select_splits_fused_body(
     constant FusedHistEvalParams& fp [[buffer(20)]], \
     uint block [[threadgroup_position_in_grid]], uint blocks [[threadgroups_per_grid]], uint tid [[thread_index_in_threadgroup]]
 
-#define FUSED_HIST_SCREEN_KERNEL(name, terminal, unit, skip_first, missing) \
+#define FUSED_HIST_SCREEN_KERNEL(name, terminal, unit, skip_first, missing, words) \
   kernel void name(FUSED_HIST_SCREEN_ARGS) { \
-    threadgroup atomic_uint local[4 * 1024]; \
-    histogram_and_screen_w4_body<terminal, unit, skip_first, missing>( \
+    threadgroup atomic_uint local[words]; \
+    histogram_and_screen_w4_body<terminal, unit, skip_first, missing, words>( \
         packed_words, row_ids, gradients, scales, fused_tasks, histogram, parent_histogram, \
         counts, allowed, node_sums, node_cut, fused_state, \
         survivors, exact_pairs, sp, parent_nz_mask, parent_nz_valid, child_nz_mask, \
         node_counts, codes, fp, block, blocks, tid, local); \
   }
 
-FUSED_HIST_SCREEN_KERNEL(histogram_and_screen_w4_packed_skip_z, false, false, true, false)
-FUSED_HIST_SCREEN_KERNEL(histogram_and_screen_w4_packed_skip_z_term, true, false, true, false)
-FUSED_HIST_SCREEN_KERNEL(histogram_and_screen_w4_packed_unit, false, true, false, false)
-FUSED_HIST_SCREEN_KERNEL(histogram_and_screen_w4_packed_unit_term, true, true, false, false)
-FUSED_HIST_SCREEN_KERNEL(histogram_and_screen_w4_packed_mask_unit, false, true, false, true)
-FUSED_HIST_SCREEN_KERNEL(histogram_and_screen_w4_packed_mask_unit_term, true, true, false, true)
-FUSED_HIST_SCREEN_KERNEL(histogram_and_screen_w4_packed, false, false, false, false)
-FUSED_HIST_SCREEN_KERNEL(histogram_and_screen_w4_packed_term, true, false, false, false)
+FUSED_HIST_SCREEN_KERNEL(histogram_and_screen_w4_packed_skip_z, false, false, true, false, 4 * 1024)
+FUSED_HIST_SCREEN_KERNEL(histogram_and_screen_w4_packed_skip_z_term, true, false, true, false, 4 * 1024)
+FUSED_HIST_SCREEN_KERNEL(histogram_and_screen_w4_packed_unit, false, true, false, false, 4 * 1024)
+FUSED_HIST_SCREEN_KERNEL(histogram_and_screen_w4_packed_unit_term, true, true, false, false, 4 * 1024)
+FUSED_HIST_SCREEN_KERNEL(histogram_and_screen_w4_packed_mask_unit, false, true, false, true, 4 * 1024)
+FUSED_HIST_SCREEN_KERNEL(histogram_and_screen_w4_packed_mask_unit_term, true, true, false, true, 4 * 1024)
+FUSED_HIST_SCREEN_KERNEL(histogram_and_screen_w4_packed, false, false, false, false, 4 * 1024)
+FUSED_HIST_SCREEN_KERNEL(histogram_and_screen_w4_packed_term, true, false, false, false, 4 * 1024)
 
 #define SCORE_SURV_ARGS \
     device const ScreenSurvivor* survivors [[buffer(0)]], device atomic_uint* fused_state [[buffer(1)]], \
@@ -982,15 +1167,16 @@ FUSED_HIST_SCREEN_KERNEL(histogram_and_screen_w4_packed_term, true, false, false
     device atomic_uint* node_cut [[buffer(8)]], device const Split* inherited [[buffer(9)]], \
     device Split* scored_splits [[buffer(10)]], device uint2* scored_meta [[buffer(11)]], \
     device atomic_uint* node_sync [[buffer(12)]], constant SplitParams& sp [[buffer(13)]], \
-    constant FusedHistEvalParams& fp [[buffer(14)]], uint gid [[thread_position_in_grid]]
+    constant FusedHistEvalParams& fp [[buffer(14)]], uint gid [[thread_position_in_grid]], \
+    uint lane [[thread_index_in_simdgroup]]
 
 kernel void score_screened_survivors_stats(SCORE_SURV_ARGS) {
   score_screened_survivors_body<1>(survivors, fused_state, scales, cuts, minima, monotone, bounds,
-      node_sums, node_cut, inherited, scored_splits, scored_meta, node_sync, sp, fp, gid);
+      node_sums, node_cut, inherited, scored_splits, scored_meta, node_sync, sp, fp, gid, lane);
 }
 kernel void score_screened_survivors_score(SCORE_SURV_ARGS) {
   score_screened_survivors_body<2>(survivors, fused_state, scales, cuts, minima, monotone, bounds,
-      node_sums, node_cut, inherited, scored_splits, scored_meta, node_sync, sp, fp, gid);
+      node_sums, node_cut, inherited, scored_splits, scored_meta, node_sync, sp, fp, gid, lane);
 }
 
 #define EXACT_PAIRS_ARGS \
