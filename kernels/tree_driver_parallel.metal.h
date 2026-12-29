@@ -440,6 +440,120 @@ kernel void tree_driver_init_prepare_block(device TreeDriverState* state [[buffe
   }
 }
 
+// Fused quantize_gradients (single group) + tree_driver_init_prepare_block
+// (+ optional tree_rows_init when kTreeDriverInitRows is set).
+// Block 0 performs the tree control/node_cut/fused_state init with zero
+// cross-TG synchronization needed (consumed only by subsequent dispatches).
+kernel void quantize_gradients_and_tree_init(
+    device const Pair* gradient [[buffer(0)]],
+    device const float2* scales [[buffer(1)]],
+    device long2* output [[buffer(2)]],
+    device TreeDriverState* state [[buffer(3)]],
+    device uint* ids [[buffer(4)]],
+    device IntPair* sums [[buffer(5)]],
+    device uint* counts [[buffer(6)]],
+    device uint* offsets [[buffer(7)]],
+    device uint* flags [[buffer(8)]],
+    device TreeDriverControlBlock* ctrl [[buffer(9)]],
+    device uint* node_cut [[buffer(10)]],
+    device uint* fused_state [[buffer(11)]],
+    device uint* rows [[buffer(12)]],
+    constant QuantizeTreeInitParams& qip [[buffer(13)]],
+    uint block [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  constant GradientParams& gp = qip.grad;
+  constant TreeDriverParams& tp = qip.tree;
+  threadgroup uint4 warp_stats[8 * 2];
+  threadgroup uint warp_flags[8];
+  threadgroup ulong2 warp_sums[8];
+  uint row = block * 256u + tid;
+  float2 scale = scales[0];
+  long qh0 = gp.rows ? long(rint(gradient[0].h * scale.y)) : 0;
+  ulong mag_g = 0, or_g = 0, mag_h = 0, or_h = 0;
+  ulong2 row_sum(0);
+  bool abs_diff = false, unit_diff = false, non_floor = false;
+  if (row < gp.rows) {
+    if (tp.control_flags & kTreeDriverInitRows) rows[row] = row;
+    Pair value = gradient[row];
+    float rounded = rint(value.g * scale.x);
+    long qg = long(rounded);
+    float rounded_h = rint(value.h * scale.y);
+    long qh = long(rounded_h);
+    if (gp.flags & kGradientRoundedPairPlane)
+      reinterpret_cast<device float2*>(output + ulong(gp.rows))[row] = float2(rounded, rounded_h);
+    else if (gp.flags & kGradientRoundedPlane)
+      reinterpret_cast<device float*>(output + ulong(gp.rows))[row] = rounded;
+    output[row] = long2(qg, qh);
+    ulong ug = as_type<ulong>(qg), uh = as_type<ulong>(qh);
+    row_sum = ulong2(ug, uh);
+    mag_g = qg < 0 ? (0ul - ug) : ug;
+    mag_h = qh < 0 ? (0ul - uh) : uh;
+    or_g = ug;
+    or_h = uh;
+    abs_diff = (qh < 0) || (uh != mag_g);
+    non_floor = abs_diff && (uh < mag_g || uh > 511u);
+    unit_diff = (qh != qh0);
+  }
+  uint4 max_lh = simd_max(uint4(uint(mag_g), uint(mag_g >> 32), uint(mag_h), uint(mag_h >> 32)));
+  uint4 or_lh = simd_or(uint4(uint(or_g), uint(or_g >> 32), uint(or_h), uint(or_h >> 32)));
+  uint wf = (simd_any(abs_diff) ? 1u : 0u) | (simd_any(unit_diff) ? 2u : 0u) |
+            (simd_any(non_floor) ? 4u : 0u);
+  uint lane = tid & 31u;
+  ulong2 wsum = histogram_simd_total<false>(row_sum);
+  if (lane == 0u) {
+    uint w = (tid >> 5) * 2u;
+    warp_stats[w + 0u] = max_lh;
+    warp_stats[w + 1u] = or_lh;
+    warp_flags[tid >> 5] = wf;
+    warp_sums[tid >> 5] = wsum;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < 32u) {
+    uint4 tg_max = simd_max(tid < 8u ? warp_stats[tid * 2u] : uint4(0));
+    uint4 tg_or = simd_or(tid < 8u ? warp_stats[tid * 2u + 1u] : uint4(0));
+    uint tg_flags = simd_or(tid < 8u ? warp_flags[tid] : 0u);
+    ulong2 tg_sum = histogram_simd_total<false>(tid < 8u ? warp_sums[tid] : ulong2(0));
+    if (tid == 0u) {
+      auto cert = reinterpret_cast<device atomic_uint*>(const_cast<device float2*>(scales) + 1u);
+      if (tg_max.x || tg_max.y) {
+        atomic_fetch_max_explicit(cert + 0, tg_max.x, memory_order_relaxed);
+        atomic_fetch_max_explicit(cert + 1, tg_max.y, memory_order_relaxed);
+        atomic_fetch_or_explicit(cert + 2, tg_or.x, memory_order_relaxed);
+        atomic_fetch_or_explicit(cert + 3, tg_or.y, memory_order_relaxed);
+      }
+      if (tg_max.z || tg_max.w) {
+        atomic_fetch_max_explicit(cert + 4, tg_max.z, memory_order_relaxed);
+        atomic_fetch_max_explicit(cert + 5, tg_max.w, memory_order_relaxed);
+        atomic_fetch_or_explicit(cert + 6, tg_or.z, memory_order_relaxed);
+        atomic_fetch_or_explicit(cert + 7, tg_or.w, memory_order_relaxed);
+      }
+      if (tg_flags & 1u) atomic_fetch_or_explicit(cert + 8, (tg_flags & 4u) ? 3u : 1u, memory_order_relaxed);
+      if (tg_flags & 2u) atomic_store_explicit(cert + 9, 1u, memory_order_relaxed);
+      if (tg_sum.x) add64(cert + 12, as_type<long>(tg_sum.x));
+      if (tg_sum.y) add64(cert + 14, as_type<long>(tg_sum.y));
+    }
+  }
+  if (block == 0u) {
+    if (tp.control_flags & kTreeDriverClearNodeCut) {
+      uint cut_len = 1u << tp.max_depth;
+      for (uint i = tid; i < cut_len; i += 256u) node_cut[i] = 0u;
+    }
+    if ((tp.control_flags & kTreeDriverClearFusedState) && tid < 8u) fused_state[tid] = 0u;
+    if (tid < 15u) {
+      TreeDriverState local_state{1, 1, 0, 0};
+      if (tid == 0u) {
+        ids[0] = 0;
+        sums[0] = IntPair{0, 0};
+        counts[0] = tp.partition.rows;
+        offsets[0] = 0;
+        flags[0] = 0;
+        state[0] = local_state;
+      }
+      tree_driver_prepare_block(local_state, ctrl, tp, tid);
+    }
+  }
+}
+
 // Contiguous-control-block parallel apply + prepare (supports >32 frontier
 // slots and optional categorical split category copying).
 kernel void tree_driver_apply_prepare_block(device TreeDriverState* state [[buffer(0)]],
@@ -730,4 +844,1193 @@ kernel void tree_driver_select_apply_prepare_block(device TreeDriverState* state
   }
   tree_driver_prepare_block(local_state, ctrl, p, lane, plan, total_tiles);
   if (lane == 0) state[0] = local_state;
+}
+
+// Fast exact applied cover helper for an in-register Split (mirrors tree_emit_applied_cover_bits).
+inline float tree_driver_fast_applied_cover(Split s, float scale_h) {
+  long lh = s.left_sum.h, rh = s.right_sum.h;
+  if (lh >= 0 && rh >= 0) {
+    ulong ul = ulong(lh), ur = ulong(rh);
+    if (((ul | ur) & 1023ul) == 0ul && (ul + ur) < 0x8000000000000000ul)
+      return s.total_h;
+  }
+  return split_parent_cover(s, scale_h);
+}
+
+// Ultra-lean 32-thread (1 SIMD group, 0 B TG SRAM, 0 barriers) depth-0
+// select_dense_root_split + apply + inline partition plan + prepare_block.
+kernel void tree_driver_select_dense_root_apply_prepare_block(
+    device TreeDriverState* state [[buffer(0)]],
+    device const uint* ids [[buffer(1)]],
+    device const Split* candidates [[buffer(2)]],
+    device const uint* counts [[buffer(3)]],
+    device const uint* offsets [[buffer(4)]],
+    device Split* history [[buffer(5)]],
+    device uint* flags [[buffer(6)]],
+    device uint* next_ids [[buffer(7)]],
+    device IntPair* next_sums [[buffer(8)]],
+    device Split* selected_splits [[buffer(9)]],
+    device uint* selected_counts [[buffer(10)]],
+    device uint* selected_offsets [[buffer(11)]],
+    device int2* selected_children [[buffer(12)]],
+    device uint* parent_histograms [[buffer(13)]],
+    device TreeDriverControlBlock* ctrl [[buffer(14)]],
+    device const float* cuts [[buffer(15)]],
+    device const uint* cut_counts [[buffer(16)]],
+    device const float* cand_gains [[buffer(17)]],
+    device const uint* cand_categories [[buffer(18)]],
+    device uint* history_categories [[buffer(19)]],
+    device const float2* scales [[buffer(20)]],
+    device const float2* bounds [[buffer(21)]],
+    device const uint* histogram [[buffer(22)]],
+    device const float* minima [[buffer(23)]],
+    constant TreeDriverParams& p [[buffer(24)]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  TreeDriverState local_state = state[0];
+  uint frontier = local_state.frontier_count, depth = local_state.depth, created = local_state.node_count;
+  if (local_state.error || frontier != 1u) {
+    if (lane < 15u) {
+      local_state.frontier_count = 0u;
+      local_state.depth = depth + 1u;
+      if (!local_state.error && frontier > 1u) local_state.error = kTreeDriverCapacityError;
+      tree_driver_prepare_block(local_state, ctrl, p, lane, false, 0u);
+      if (lane == 0u) state[0] = local_state;
+    }
+    return;
+  }
+  bool compact_gains = (p.control_flags & kTreeDriverCompactGains) != 0;
+  bool has_cat = (p.control_flags & kTreeDriverCategorical) != 0;
+  bool plan = (p.control_flags & kTreeDriverPlanPartitions) != 0;
+  float gain = -INFINITY;
+  uint feature = 0xffffffffu;
+  if (compact_gains) {
+    for (uint f = lane; f < p.split.cols; f += 32u) {
+      float other = cand_gains[f];
+      if (other > gain || (other == gain && f < feature)) { gain = other; feature = f; }
+    }
+  } else {
+    for (uint f = lane; f < p.split.cols; f += 32u) {
+      float other = candidates[f].gain;
+      if (other > gain || (other == gain && f < feature)) { gain = other; feature = f; }
+    }
+  }
+  float maximum = simd_max(gain);
+  uint chosen = simd_min(gain == maximum ? feature : 0xffffffffu);
+  if (chosen == 0xffffffffu) chosen = 0u;
+  if (lane == 0u) {
+    float g0 = compact_gains ? cand_gains[0] : candidates[0].gain;
+    if (isnan(g0)) chosen = 0u;
+  }
+  chosen = simd_broadcast_first(chosen);
+  device const Split* cand_ptr = candidates + chosen;
+  int cand_feat = cand_ptr->feature;
+  uint cand_split_type = cand_ptr->split_type;
+  bool numeric = cand_feat >= 0 && !cand_split_type;
+  uint done_cert = 0u;
+  Split best_val;
+  if (lane == 0u) {
+    best_val = *cand_ptr;
+    if (p.split.padding0) {
+      auto cert = reinterpret_cast<device const GradCert*>(scales + p.split.padding0)[p.split.group];
+      if (cand_feat >= 0 && !((cert.or_g_lo | cert.or_h_lo) & 1023u)) {
+        best_val.applied_parent_hessian = numeric ? best_val.total_h
+            : tree_driver_fast_applied_cover(best_val, scales[p.split.group].y);
+        done_cert = 1u;
+      } else if (numeric || cand_feat < 0) {
+        float2 scale = scales[p.split.group];
+        uint c0 = cut_counts[0];
+        if (c0 <= 1024u && isfinite(scale.x) && isfinite(scale.y) &&
+            scale.x >= 0x1p-126f && scale.y >= 0x1p-126f &&
+            isfinite(p.split.reg_alpha) && isfinite(p.split.reg_lambda) && p.split.reg_lambda >= 0.0f &&
+            isfinite(p.split.max_delta_step)) {
+          long root_g = as_type<long>((ulong(cert.root_g_hi) << 32) | ulong(cert.root_g_lo));
+          long root_h = as_type<long>((ulong(cert.root_h_hi) << 32) | ulong(cert.root_h_lo));
+          bool zero_g = !(cert.or_g_lo | cert.or_g_hi);
+          ulong err_g = zero_g ? 0ul : (ulong(max(c0, 1u)) << 12);
+          ulong err_h = (ulong(max(c0, 1u)) << 12) + (numeric ? 4096ul : 0ul);
+          bool h_ok = root_h > long(err_h) && (ulong(root_h) + err_h) < kCoxSign;
+          ulong abs_g = root_g < 0 ? (0ul - as_type<ulong>(root_g)) : as_type<ulong>(root_g);
+          bool g_ok = zero_g || (abs_g > err_g && (abs_g + err_g) < kCoxSign);
+          if (h_ok && g_ok) {
+            int2 sexp(split_stat_scale_exponent(scale.x), split_stat_scale_exponent(scale.y));
+            ulong ug_lo = split_stat_value_bits_exp(root_g - long(err_g), sexp.x);
+            ulong ug_hi = split_stat_value_bits_exp(root_g + long(err_g), sexp.x);
+            ulong uh_lo = split_stat_value_bits_exp(root_h - long(err_h), sexp.y);
+            ulong uh_hi = split_stat_value_bits_exp(root_h + long(err_h), sexp.y);
+            float fg_lo = cox_float_result(ug_lo), fg_hi = cox_float_result(ug_hi);
+            float fh_lo = cox_float_result(uh_lo), fh_hi = cox_float_result(uh_hi);
+            if (as_type<uint>(fg_lo) == as_type<uint>(fg_hi) &&
+                as_type<uint>(fh_lo) == as_type<uint>(fh_hi)) {
+              ulong2 c_a = root_g < 0 ? ulong2(ug_lo, uh_lo) : ulong2(ug_hi, uh_lo);
+              ulong2 c_b = root_g < 0 ? ulong2(ug_hi, uh_hi) : ulong2(ug_lo, uh_hi);
+              float w_a = split_parent_weight(c_a, p.split.reg_alpha, p.split.reg_lambda,
+                                              p.split.max_delta_step, bounds[0]);
+              float w_b = split_parent_weight(c_b, p.split.reg_alpha, p.split.reg_lambda,
+                                              p.split.max_delta_step, bounds[0]);
+              if (as_type<uint>(w_a) == as_type<uint>(w_b)) {
+                best_val.parent_weight = w_a;
+                best_val.total_g = fg_lo;
+                best_val.total_h = fh_lo;
+                if (numeric) best_val.applied_parent_hessian = fh_lo;
+                done_cert = 1u;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  done_cert = simd_broadcast_first(done_cert);
+  if (!done_cert) {
+    ScalarRootRange root{0, cut_counts[0], 0}, selected{0, 0, 0};
+    uint capture = 0u;
+    bool separate = false;
+    if (numeric) {
+      uint count = cut_counts[chosen], lo = 0u, hi = count;
+      float thresh = cand_ptr->threshold;
+      uint def_left = cand_ptr->default_left;
+      auto column = cuts + ulong(chosen) * p.split.bins;
+      while (lo < hi) {
+        uint middle = lo + (hi - lo) / 2u;
+        if (fp32_less(column[middle], thresh)) lo = middle + 1u; else hi = middle;
+      }
+      uint steps = lo + 1u;
+      if (def_left) {
+        uint bin = fp32_equal(thresh, minima[chosen]) ? 0u : lo + 1u;
+        steps = count - bin;
+      }
+      if (chosen == 0u && !def_left) capture = steps;
+      else {
+        separate = true;
+        selected = ScalarRootRange{(ulong(chosen) * (p.split.bins + 1u) +
+                                    (def_left ? count - steps : 0u)) * 4u, steps, def_left};
+      }
+    }
+    auto root_proof = scalar_root_reduce(scalar_root_certificate(histogram, root, capture, lane, 32u), lane);
+    auto scale = scales[p.split.group];
+    auto values = scalar_root_ordered(histogram, root, scale, capture, root_proof, lane);
+    if (lane == 0u) {
+      best_val.parent_weight = split_parent_weight(values.sum, p.split.reg_alpha, p.split.reg_lambda,
+                                                   p.split.max_delta_step, bounds[0]);
+      best_val.total_g = cox_float_result(values.sum.x);
+      best_val.total_h = cox_float_result(values.sum.y);
+    }
+    if (numeric) {
+      auto child = values.prefix;
+      if (separate) {
+        auto proof = scalar_root_reduce(scalar_root_certificate(histogram, selected, 0u, lane, 32u), lane);
+        child = scalar_root_ordered<false>(histogram, selected, scale, 0u, proof, lane).sum;
+      }
+      if (lane == 0u) {
+        ulong other = cox_add_bits(values.sum.y, child.y ^ kCoxSign);
+        best_val.applied_parent_hessian = cox_float_result(cox_add_bits(child.y, other));
+      }
+    } else if (lane == 0u && cand_feat >= 0) {
+      best_val.applied_parent_hessian = split_parent_cover(best_val, scale.y);
+    }
+  }
+  uint id = ids[0];
+  if (has_cat && cand_split_type && id < p.node_capacity) {
+    uint ccnt = min(cand_ptr->category_count, p.split.bins);
+    uint cbegin = cand_ptr->category_begin;
+    ulong dst = ulong(id) * p.split.bins;
+    for (uint c = lane; c < ccnt; c += 32u)
+      history_categories[dst + c] = cand_categories[cbegin + c];
+    if (lane == 0u) best_val.category_begin = uint(dst);
+  }
+  uint bin_cut = 0xffffffffu;
+  if (plan) {
+    bin_cut = tree_driver_find_bin_cut_warp(cand_ptr, cuts, cut_counts, p.split.bins, lane);
+    if (lane == 0u && cand_feat >= 0 && !cand_split_type) {
+      best_val.reserved = as_type<float>(bin_cut != 0xffffffffu ? (kSplitBinCutTag | bin_cut) : kSplitBinCutNone);
+    }
+  }
+  uint expand_u = 0u, evaluate_u = 0u, error = 0xffffffffu, total_tiles = 0u;
+  if (lane == 0u) {
+    bool expand = best_val.feature >= 0 && best_val.gain > 0.0f &&
+                  fp32_greater_equal(best_val.gain, p.min_gain) && depth < p.max_depth;
+    bool evaluate = expand && depth + 1u < p.max_depth &&
+                    max(best_val.left_h, best_val.right_h) >= 2.0f * p.split.min_child_weight;
+    uint left = created;
+    if (id >= left || id >= p.node_capacity) error = 0u;
+    else if (expand && (left > p.node_capacity || p.node_capacity - left < 2u)) error = 1u;
+    if (plan && evaluate) {
+      uint count = counts[0];
+      total_tiles = count / 256u + uint(count % 256u != 0u);
+    }
+    if (error != 0u) {
+      bool do_expand = expand && error != 1u;
+      history[id] = best_val;
+      flags[id] = do_expand ? (kTreeDriverEvaluated | kTreeDriverExpanded) : kTreeDriverEvaluated;
+      if (do_expand) {
+        flags[left] = 0u;
+        flags[left + 1u] = 0u;
+        if (evaluate) {
+          next_ids[0] = left;
+          next_ids[1] = left + 1u;
+          next_sums[0] = best_val.left_sum;
+          next_sums[1] = best_val.right_sum;
+          selected_splits[0] = best_val;
+          if (plan) {
+            selected_counts[0] = selected_counts[1] = 0u;
+            selected_offsets[0] = bin_cut;
+            uint begin = offsets[0];
+            reinterpret_cast<device PartitionSegment*>(selected_children)[0] =
+                PartitionSegment{begin, begin + counts[0], 0u, total_tiles, 0u, 1u};
+          } else {
+            selected_counts[0] = counts[0];
+            selected_offsets[0] = offsets[0];
+            selected_children[0] = int2(0, 1);
+          }
+          parent_histograms[0] = 0u;
+        }
+      }
+    }
+    expand_u = uint(expand);
+    evaluate_u = uint(evaluate);
+  }
+  expand_u = simd_broadcast_first(expand_u);
+  evaluate_u = simd_broadcast_first(evaluate_u);
+  error = simd_broadcast_first(error);
+  total_tiles = simd_broadcast_first(total_tiles);
+  if (lane >= 15u) return;
+  local_state.frontier_count = 0u;
+  local_state.depth = depth + 1u;
+  if (error != 0xffffffffu)
+    local_state.error = (error & 1u) ? kTreeDriverCapacityError : kTreeDriverNodeError;
+  else {
+    local_state.node_count = created + 2u * expand_u;
+    local_state.frontier_count = 2u * evaluate_u;
+  }
+  tree_driver_prepare_block(local_state, ctrl, p, lane, plan, total_tiles);
+  if (lane == 0u) state[0] = local_state;
+}
+
+// Terminal fused apply + emit (replaces tree_driver_apply_prepare_block + tree_emit_nodes_applied).
+// Reuses the 12 KiB TG scratch across apply and emit phases.
+kernel void tree_driver_apply_emit_block(
+    device TreeDriverState* state [[buffer(0)]],
+    device const uint* ids [[buffer(1)]],
+    device const Split* best [[buffer(2)]],
+    device Split* history [[buffer(3)]],
+    device uint* flags [[buffer(4)]],
+    device uint* nodes [[buffer(5)]],
+    device TreeMeta* meta [[buffer(6)]],
+    device const float2* scales [[buffer(7)]],
+    device const float* cuts [[buffer(8)]],
+    device const uint* cut_counts [[buffer(9)]],
+    device PredictBinNode* bin_nodes [[buffer(10)]],
+    device const uint* cand_categories [[buffer(11)]],
+    device uint* history_categories [[buffer(12)]],
+    device uint* emitted_categories [[buffer(13)]],
+    constant TreeDriverEmitParams& dep [[buffer(14)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint threads [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint group [[simdgroup_index_in_threadgroup]],
+    uint groups [[simdgroups_per_threadgroup]]) {
+  threadgroup uint scratch[kTreeEmitNodes / 4u + 1024u];
+  threadgroup uint totals[32];
+  threadgroup uint cat_totals[8];
+  threadgroup atomic_uint first_error;
+  constant TreeDriverParams& p = dep.driver;
+  TreeDriverState local_state = state[0];
+  uint frontier = local_state.frontier_count, depth = local_state.depth, created = local_state.node_count;
+  bool overflow = !local_state.error && frontier > kTreeDriverSlots;
+  bool active = !local_state.error && !overflow;
+  if (!tid) atomic_store_explicit(&first_error, 0xffffffffu, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint accepted = 0u;
+  for (uint base = 0u; active && base < frontier; base += threads) {
+    uint slot = base + tid;
+    bool expand = false;
+    if (slot < frontier) {
+      device const Split* best_slot = best + slot;
+      float gain = best_slot->gain;
+      expand = best_slot->feature >= 0 && gain > 0.0f &&
+               fp32_greater_equal(gain, p.min_gain) && depth < p.max_depth;
+    }
+    uint inc = uint(expand);
+    uint rank = simd_prefix_exclusive_sum(inc);
+    uint sum = simd_sum(inc);
+    if (!lane) totals[group] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint chunk = 0u;
+    rank += accepted;
+    for (uint i = 0u; i < groups; ++i) {
+      uint total = totals[i];
+      if (i < group) rank += total;
+      chunk += total;
+    }
+    if (slot < frontier) {
+      scratch[slot] = rank | (uint(expand) << 31);
+      uint id = ids[slot], position = created + 2u * rank, error = 0xffffffffu;
+      if (id >= position || id >= p.node_capacity) error = 2u * slot;
+      else if (expand && (position > p.node_capacity || p.node_capacity - position < 2u)) error = 2u * slot + 1u;
+      if (error != 0xffffffffu) atomic_fetch_min_explicit(&first_error, error, memory_order_relaxed);
+    }
+    accepted += chunk;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  uint error = atomic_load_explicit(&first_error, memory_order_relaxed);
+  bool has_cat = (p.control_flags & kTreeDriverCategorical) != 0;
+  for (uint slot = tid; active && slot < frontier && slot <= error / 2u; slot += threads) {
+    uint id = ids[slot];
+    if (slot == error / 2u) {
+      if (error & 1u) {
+        Split sp = best[slot];
+        if (has_cat && sp.split_type && sp.category_count) {
+          ulong dst = ulong(id) * p.split.bins;
+          for (uint c = 0u; c < sp.category_count; ++c)
+            history_categories[dst + c] = cand_categories[sp.category_begin + c];
+          sp.category_begin = uint(dst);
+        }
+        history[id] = sp;
+        flags[id] = kTreeDriverEvaluated;
+      }
+      break;
+    }
+    uint packed = scratch[slot], rank = packed & 0xffffu;
+    bool expand = (packed >> 31) != 0u;
+    Split sp = best[slot];
+    if (has_cat && sp.split_type && sp.category_count) {
+      ulong dst = ulong(id) * p.split.bins;
+      for (uint c = 0u; c < sp.category_count; ++c)
+        history_categories[dst + c] = cand_categories[sp.category_begin + c];
+      sp.category_begin = uint(dst);
+    }
+    history[id] = sp;
+    flags[id] = expand ? (kTreeDriverEvaluated | kTreeDriverExpanded) : kTreeDriverEvaluated;
+    if (expand) {
+      uint left = created + 2u * rank;
+      flags[left] = 0u;
+      flags[left + 1u] = 0u;
+    }
+  }
+  if (tid == 0u) {
+    local_state.frontier_count = 0u;
+    local_state.depth = depth + 1u;
+    if (overflow) local_state.error = kTreeDriverCapacityError;
+    else if (active && error != 0xffffffffu)
+      local_state.error = (error & 1u) ? kTreeDriverCapacityError : kTreeDriverNodeError;
+    else if (active) local_state.node_count = created + 2u * accepted;
+    state[0] = local_state;
+  }
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  auto parent_of = reinterpret_cast<threadgroup ushort*>(scratch);
+  auto left_of = parent_of + kTreeEmitNodes / 2u;
+  if (dep.emit.flags & kTreeEmitBatchOffset)
+    tree_emit_nodes_applied_body<true>(state, flags, reinterpret_cast<device uint*>(history), nodes, meta,
+                                       scales, cuts, cut_counts, bin_nodes, history_categories, emitted_categories,
+                                       dep.emit, tid, threads, group, groups, lane,
+                                       parent_of, left_of, totals, cat_totals);
+  else
+    tree_emit_nodes_applied_body<false>(state, flags, reinterpret_cast<device uint*>(history), nodes, meta,
+                                        scales, cuts, cut_counts, bin_nodes, history_categories, emitted_categories,
+                                        dep.emit, tid, threads, group, groups, lane,
+                                        parent_of, left_of, totals, cat_totals);
+}
+
+// Terminal fused select + apply + emit (frontier <= 32, e.g. depth 6 terminal level).
+kernel void tree_driver_select_apply_emit_block(
+    device TreeDriverState* state [[buffer(0)]],
+    device const uint* ids [[buffer(1)]],
+    device const Split* candidates [[buffer(2)]],
+    device Split* history [[buffer(3)]],
+    device uint* flags [[buffer(4)]],
+    device uint* nodes [[buffer(5)]],
+    device TreeMeta* meta [[buffer(6)]],
+    device const float2* scales [[buffer(7)]],
+    device const float* cuts [[buffer(8)]],
+    device const uint* cut_counts [[buffer(9)]],
+    device PredictBinNode* bin_nodes [[buffer(10)]],
+    device const float* cand_gains [[buffer(11)]],
+    device const uint* cand_categories [[buffer(12)]],
+    device uint* history_categories [[buffer(13)]],
+    device uint* emitted_categories [[buffer(14)]],
+    constant TreeDriverEmitParams& dep [[buffer(15)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint threads [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint group [[simdgroup_index_in_threadgroup]],
+    uint groups [[simdgroups_per_threadgroup]]) {
+  threadgroup ushort parent_of[kTreeEmitNodes / 2u];
+  threadgroup ushort left_of[2048];
+  threadgroup uint totals[kTreeEmitThreads / 32u];
+  threadgroup uint cat_totals[kTreeEmitThreads / 32u];
+  threadgroup uint chosen_feat[kTreeSelectSlots];
+  constant TreeDriverParams& p = dep.driver;
+  TreeDriverState local_state = state[0];
+  uint frontier = local_state.frontier_count, depth = local_state.depth, created = local_state.node_count;
+  bool overflow = !local_state.error && frontier > kTreeSelectSlots;
+  bool active = !local_state.error && !overflow;
+  bool preselected = (p.control_flags & kTreeDriverPreselected) != 0;
+  bool compact_gains = (p.control_flags & kTreeDriverCompactGains) != 0;
+  bool has_cat = (p.control_flags & kTreeDriverCategorical) != 0;
+  uint stride = preselected ? 1u : p.split.cols;
+  if (active) {
+    for (uint slot = group; slot < frontier; slot += groups) {
+      device const Split* row = candidates + ulong(slot) * stride;
+      uint chosen = 0u;
+      if (!preselected) {
+        float gain = -INFINITY;
+        uint feature = 0xffffffffu;
+        if (compact_gains) {
+          device const float* grow = cand_gains + ulong(slot) * stride;
+          for (uint f = lane; f < stride; f += 32u) {
+            float other = grow[f];
+            if (other > gain || (other == gain && f < feature)) { gain = other; feature = f; }
+          }
+          float maximum = simd_max(gain);
+          chosen = simd_min(gain == maximum ? feature : 0xffffffffu);
+          if (chosen == 0xffffffffu || isnan(grow[0])) chosen = 0u;
+        } else {
+          for (uint f = lane; f < stride; f += 32u) {
+            float other = row[f].gain;
+            if (other > gain || (other == gain && f < feature)) { gain = other; feature = f; }
+          }
+          float maximum = simd_max(gain);
+          chosen = simd_min(gain == maximum ? feature : 0xffffffffu);
+          if (chosen == 0xffffffffu || isnan(row[0].gain)) chosen = 0u;
+        }
+      }
+      if (!lane) chosen_feat[slot] = chosen;
+      if (has_cat) {
+        uint id = ids[slot];
+        if (id < p.node_capacity && row[chosen].split_type) {
+          uint ccnt = min(row[chosen].category_count, p.split.bins);
+          uint cbegin = row[chosen].category_begin;
+          ulong dst = ulong(id) * p.split.bins;
+          for (uint c = lane; c < ccnt; c += 32u)
+            history_categories[dst + c] = cand_categories[cbegin + c];
+        }
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (group == 0u) {
+    uint slot = lane;
+    bool valid = active && slot < frontier;
+    uint id = 0u;
+    Split best_val;
+    bool expand = false;
+    if (valid) {
+      id = ids[slot];
+      best_val = candidates[ulong(slot) * stride + chosen_feat[slot]];
+      if (has_cat && best_val.split_type) best_val.category_begin = id * p.split.bins;
+      expand = best_val.feature >= 0 && best_val.gain > 0.0f &&
+               fp32_greater_equal(best_val.gain, p.min_gain) && depth < p.max_depth;
+    }
+    uint inc = uint(expand);
+    uint rank = simd_prefix_exclusive_sum(inc);
+    uint accepted = simd_sum(inc);
+    uint left = created + 2u * rank;
+    uint error = 0xffffffffu;
+    if (valid) {
+      if (id >= left || id >= p.node_capacity) error = 2u * slot;
+      else if (expand && (left > p.node_capacity || p.node_capacity - left < 2u)) error = 2u * slot + 1u;
+    }
+    error = simd_min(error);
+    if (valid && 2u * slot < error) {
+      expand = expand && 2u * slot + 1u < error;
+      history[id] = best_val;
+      flags[id] = expand ? (kTreeDriverEvaluated | kTreeDriverExpanded) : kTreeDriverEvaluated;
+      if (expand) {
+        flags[left] = 0u;
+        flags[left + 1u] = 0u;
+      }
+    }
+    if (lane == 0u) {
+      local_state.frontier_count = 0u;
+      local_state.depth = depth + 1u;
+      if (overflow) local_state.error = kTreeDriverCapacityError;
+      else if (active && error != 0xffffffffu)
+        local_state.error = (error & 1u) ? kTreeDriverCapacityError : kTreeDriverNodeError;
+      else if (active) local_state.node_count = created + 2u * accepted;
+      state[0] = local_state;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  if (dep.emit.flags & kTreeEmitBatchOffset)
+    tree_emit_nodes_applied_body<true>(state, flags, reinterpret_cast<device uint*>(history), nodes, meta,
+                                       scales, cuts, cut_counts, bin_nodes, history_categories, emitted_categories,
+                                       dep.emit, tid, threads, group, groups, lane,
+                                       parent_of, left_of, totals, cat_totals);
+  else
+    tree_emit_nodes_applied_body<false>(state, flags, reinterpret_cast<device uint*>(history), nodes, meta,
+                                        scales, cuts, cut_counts, bin_nodes, history_categories, emitted_categories,
+                                        dep.emit, tid, threads, group, groups, lane,
+                                        parent_of, left_of, totals, cat_totals);
+}
+
+// Helper for 16B uint4 vs 8B packed ulong (G | count) histogram loads in
+// unified score_select_apply_prepare_block (ready for Wave-4 8B histograms).
+inline long2 score_select_load_bin(device const uint* histogram, ulong bin_idx,
+                                   bool is_8b, uint count_mask, uint count_shift, uint unit_hi) {
+  if (!is_8b) return screen_load_bin(histogram, bin_idx * 4ul);
+  ulong u = reinterpret_cast<device const ulong*>(histogram)[bin_idx];
+  uint cnt = uint(u) & count_mask;
+  long g = as_type<long>(u - ulong(cnt)) >> count_shift;
+  return long2(g, as_type<long>(ulong(cnt * unit_hi) << 32));
+}
+
+// Unified single-TG post-screening kernel:
+//   Phase 1 (optional): exact binary64 scoring over compact ScreenSurvivor list
+//   Phase 2: exact binary64 evaluation over rare ScreenExactPair list (16B uint4 or 8B ulong)
+//   Phase 3: per-node winning split selection (fused node_sync list or fallback candidates)
+//   Phase 4: parallel apply (history, flags, next_ids/sums, selected_splits, inline partition plan)
+//   Phase 5: TreeDriverControlBlock prepare OR direct terminal Node + PredictBinNode emission!
+// Eliminates evaluate_exact_pairs + select_splits_fused + tree_driver_apply_prepare_block
+// (+ tree_emit_nodes_applied at terminal depth, + score_screened_survivors in direct mode).
+template <bool PreScored, bool Emit, bool AlwaysDeferred = false>
+inline void score_select_apply_body(
+    device TreeDriverState* state,
+    device const uint* ids,
+    device const uint* counts,
+    device const uint* offsets,
+    device Split* history,
+    device uint* flags,
+    device uint* next_ids,
+    device IntPair* next_sums,
+    device Split* selected_splits,
+    device uint* selected_counts,
+    device uint* selected_offsets,
+    device int2* selected_children,
+    device uint* parent_histograms,
+    device TreeDriverControlBlock* ctrl,
+    device const ScreenSurvivor* survivors,
+    device const ScreenExactPair* exact_pairs,
+    device atomic_uint* fused_sync,      // [0..7]=fused_state, [8..]=node_sync (uint2/node)
+    device Split* scored_buf,            // [0..scored_cap-1]=scored_splits, followed by uint2 scored_meta[]
+    device const uchar* node_fused,
+    device const Split* candidates,
+    device const float2* scales,
+    device const float* cuts,
+    device const uint* cut_counts,
+    device const float* minima,
+    device const long2* node_sums,
+    device atomic_uint* node_cut,
+    device const uint* histogram,
+    device const uint* parent_histogram,
+    device const HistSubtract* subtraction,
+    device uint* out_nodes,
+    device TreeMeta* out_meta,
+    device PredictBinNode* out_bin_nodes,
+    device const uint* history_categories,
+    device uint* emitted_categories,
+    constant ScoreSelectApplyParams& sap,
+    uint tid, uint threads, uint lane, uint group, uint groups,
+    threadgroup uint* scratch,
+    threadgroup uint* chosen_bin,
+    threadgroup uint* totals,
+    threadgroup uint* cat_totals,
+    threadgroup atomic_uint* first_error_ptr) {
+  constant TreeDriverParams& p = sap.driver;
+  constant FusedHistEvalParams& fp = sap.fused;
+  constant SplitParams& sp = p.split;
+  constant ScreenParams& scr = fp.scr;
+  uint sflags = sap.score_flags;
+  bool is_8b = (sflags & kScoreSelectHist8B) != 0u;
+  bool use_scorer2 = (sflags & kScoreSelectFusedScore) != 0u;
+  bool deferred = AlwaysDeferred || ((sflags & kScoreSelectDeferred) != 0u);
+  bool no_fallback = (sflags & kScoreSelectNoFallback) != 0u;
+  bool dense_root = (sflags & kScoreSelectDenseRoot) != 0u;
+  bool plan = !Emit && ((p.control_flags & kTreeDriverPlanPartitions) != 0u);
+
+  device atomic_uint* fused_state = fused_sync;
+  device atomic_uint* node_sync = fused_sync + 8u;
+  device Split* scored_splits = scored_buf;
+  device uint2* scored_meta = reinterpret_cast<device uint2*>(scored_buf + fp.scored_cap);
+
+  TreeDriverState local_state = state[0];
+  uint frontier = local_state.frontier_count, depth = local_state.depth, created = local_state.node_count;
+  uint max_slots = plan ? kTreeSelectSlots : kTreeDriverSlots;
+  bool overflow = !local_state.error && frontier > max_slots;
+  bool active = !local_state.error && !overflow && frontier > 0u;
+  float2 scale = scales[sp.group];
+  float2 unb(-INFINITY, INFINITY);
+
+  // Phase 1: Exact binary64 scoring over compact ScreenSurvivor list (compile-time pruned when PreScored).
+  if (!PreScored && active) {
+    uint total_surv = min(atomic_load_explicit(fused_state + 0u, memory_order_relaxed), fp.surv_cap);
+    for (uint gid = tid; gid < total_surv; gid += threads) {
+      ScreenSurvivor s = survivors[gid];
+      float cur_cut = -INFINITY;
+      if (scr.node_cut) {
+        uint key = atomic_load_explicit(node_cut + scr.cut_offset + s.node, memory_order_relaxed);
+        float gcut = screen_decode_key(key);
+        if (gcut > -INFINITY) cur_cut = max(cur_cut, screen_safe_cutoff(gcut));
+      }
+      uint cur_best = atomic_load_explicit(node_sync + s.node * 2u + 1u, memory_order_relaxed);
+      if (cur_best) {
+        float bcut = screen_decode_key(cur_best);
+        if (bcut > -INFINITY) cur_cut = max(cur_cut, screen_safe_cutoff(bcut));
+      }
+      if (cur_cut > -INFINITY && s.hi < cur_cut) continue;
+      long2 total_int = dense_root ? screen_root_total(scales, sp) : node_sums[s.node];
+      long2 left(s.left.g, s.left.h);
+      long2 right = total_int - left;
+      if (cur_cut > -INFINITY && !(as_type<uint>(sp.reg_alpha) & 0x7fffffffu) &&
+          !(as_type<uint>(sp.max_delta_step) & 0x7fffffffu) && isfinite(sp.reg_lambda)) {
+        float p_lo = 0.0f, p_hi = 0.0f;
+        if (screen_parent_gain_tight(total_int, scale, sp, p_lo, p_hi)) {
+          float t_lo = 0.0f, t_hi = 0.0f;
+          uint cls = screen_candidate_tight(left, right, scale, p_lo, p_hi, sp, t_lo, t_hi);
+          if (cls == kScreenInvalid || (cls == kScreenValid && t_hi < cur_cut)) continue;
+        }
+      }
+      Split cand = {-INFINITY, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0};
+      uint bin = s.bin & 0xffu;
+      bool reverse = (s.bin >> 8) != 0u;
+      float threshold = reverse ? (bin == 0u ? minima[s.feature] : cuts[ulong(s.feature) * sp.bins + bin - 1u])
+                                : cuts[ulong(s.feature) * sp.bins + bin];
+      if (use_scorer2)
+        screen_exact<2>(cand, left, right, scale, threshold, uint(reverse), s.feature, sp);
+      else
+        screen_exact<1>(cand, left, right, scale, threshold, uint(reverse), s.feature, sp);
+      if (cand.feature < 0 || !(cand.gain > -INFINITY)) continue;
+      if ((scr.inherit & kScreenBinCut) && !reverse && sp.bins <= 65534u &&
+          (bin == 0u || fp32_less(cuts[ulong(s.feature) * sp.bins + bin - 1u], threshold)))
+        cand.reserved = as_type<float>(kSplitBinCutTag | bin);
+      uint gkey = fp32_order_key(cand.gain);
+      if (gkey < atomic_load_explicit(node_sync + s.node * 2u + 1u, memory_order_relaxed)) continue;
+      uint ord = reverse ? (256u + (255u - bin)) : bin;
+      uint tie = (s.feature << 10) | ord;
+      float3 node_stats = (!dense_root && (scr.inherit & 1u)) ?
+          (use_scorer2 ? screen_inherited_parent<2>(total_int, scale, selected_splits + (s.node >> 1), s.node & 1u)
+                       : screen_inherited_parent<1>(total_int, scale, selected_splits + (s.node >> 1), s.node & 1u)) :
+          (use_scorer2 ? screen_parent_stats<2>(total_int, scale, sp, unb)
+                       : screen_parent_stats<1>(total_int, scale, sp, unb));
+      cand.parent_weight = node_stats.x;
+      cand.total_g = node_stats.y;
+      cand.total_h = node_stats.z;
+      fused_publish_scored_split(s.node, gkey, tie, cand, fused_state, node_cut,
+                                 scored_splits, scored_meta, node_sync, fp);
+    }
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  }
+
+  // Phase 2: Rare exact-pair fallback (compile-time pruned when PreScored, keeping VGPRs minimal).
+  if (!PreScored && active) {
+    uint total_exact = atomic_load_explicit(fused_state + 2u, memory_order_relaxed);
+    if (total_exact > 0u) {
+      for (uint blk = group; blk < total_exact; blk += groups) {
+        ScreenExactPair pair = exact_pairs[blk];
+        uint node = pair.node, feature = pair.feature, count = cut_counts[feature];
+        long2 total_int = dense_root ? screen_root_total(scales, sp) : node_sums[node];
+        float global_cut = -INFINITY;
+        if (scr.node_cut) {
+          uint key = 0u;
+          if (lane == 0u) key = atomic_load_explicit(node_cut + scr.cut_offset + node, memory_order_relaxed);
+          float v = screen_decode_key(simd_broadcast(key, 0));
+          if (v > -INFINITY) global_cut = screen_safe_cutoff(v);
+        }
+        float parent_lo = 0.0f, parent_hi = 0.0f;
+        bool can_screen = global_cut > -INFINITY &&
+                          !(as_type<uint>(sp.reg_alpha) & 0x7fffffffu) &&
+                          !(as_type<uint>(sp.max_delta_step) & 0x7fffffffu) &&
+                          isfinite(sp.reg_lambda) &&
+                          screen_parent_gain_tight(total_int, scale, sp, parent_lo, parent_hi);
+        float3 node_stats = (!dense_root && (scr.inherit & 1u)) ?
+            (use_scorer2 ? screen_inherited_parent<2>(total_int, scale, selected_splits + (node >> 1), node & 1u)
+                         : screen_inherited_parent<1>(total_int, scale, selected_splits + (node >> 1), node & 1u)) :
+            (use_scorer2 ? screen_parent_stats<2>(total_int, scale, sp, unb)
+                         : screen_parent_stats<1>(total_int, scale, sp, unb));
+        float w = node_stats.x;
+        Split initial = {-INFINITY, 0, 0, 0, 0, 0, -1, 0, w, w, node_stats.y, node_stats.z};
+        initial.parent_weight = w;
+        Split best = initial;
+        uint order = 0xffffffffu;
+        uint slot_h = node;
+        device const uint* hsrc = histogram;
+        if (!dense_root && (fp.hp.tasks & kHistogramPairSlots)) {
+          HistSubtract task = subtraction[node >> 1];
+          bool derived = (node == task.other);
+          if (derived) hsrc = parent_histogram;
+          slot_h = derived ? task.parent : (node >> 1);
+        }
+        ulong bin_base = (ulong(slot_h) * sp.cols + feature) * (sp.bins + 1u);
+        long2 miss = score_select_load_bin(hsrc, bin_base + sp.bins, is_8b,
+                                           sap.hist8_count_mask, sap.hist8_count_shift, sap.hist8_unit_hi);
+        bool has_missing = (miss.x != 0 || miss.y != 0);
+        long2 present = total_int - miss;
+        long2 carry(0);
+        for (uint base = 0u; base < count; base += 32u) {
+          uint bin = base + lane;
+          bool in_range = bin < count;
+          long2 v = in_range ? score_select_load_bin(hsrc, bin_base + bin, is_8b,
+                                                     sap.hist8_count_mask, sap.hist8_count_shift, sap.hist8_unit_hi)
+                             : long2(0);
+          long2 pfx = histogram_prefix(v, lane);
+          long2 left = carry + pfx;
+          carry = histogram_broadcast(left, 31);
+          bool nonzero = (v.x != 0 || v.y != 0);
+          if (in_range && (nonzero || bin == 0u)) {
+            bool run_exact = true;
+            if (can_screen) {
+              float lo = 0.0f, hi = 0.0f;
+              uint cls = screen_candidate_tight(left, total_int - left, scale, parent_lo, parent_hi, sp, lo, hi);
+              run_exact = (cls == kScreenUncertain) || (cls == kScreenValid && hi >= global_cut);
+            }
+            if (run_exact) {
+              ScreenHeld held = {bin, kScreenValid, 0, left, total_int - left};
+              if (use_scorer2)
+                screen_simd_score<2, false>(best, order, held, initial, count, feature, scale, cuts, minima, sp, scr.inherit);
+              else
+                screen_simd_score<1, false>(best, order, held, initial, count, feature, scale, cuts, minima, sp, scr.inherit);
+            }
+          }
+          if (has_missing && in_range && (nonzero || bin + 1u == count)) {
+            long2 b_right = present - (left - v);
+            long2 b_left = total_int - b_right;
+            bool run_exact = true;
+            if (can_screen) {
+              float lo = 0.0f, hi = 0.0f;
+              uint cls = screen_candidate_tight(b_left, b_right, scale, parent_lo, parent_hi, sp, lo, hi);
+              run_exact = (cls == kScreenUncertain) || (cls == kScreenValid && hi >= global_cut);
+            }
+            if (run_exact) {
+              ScreenHeld held = {bin | 0x100u, kScreenValid, 0, b_left, b_right};
+              if (use_scorer2)
+                screen_simd_score<2, false>(best, order, held, initial, count, feature, scale, cuts, minima, sp, scr.inherit);
+              else
+                screen_simd_score<1, false>(best, order, held, initial, count, feature, scale, cuts, minima, sp, scr.inherit);
+            }
+          }
+        }
+        float maximum = simd_max(best.gain);
+        uint first_order = simd_min(best.gain == maximum ? order : 0xffffffffu);
+        uint winner = simd_min(best.gain == maximum && order == first_order ? lane : 0xffffffffu);
+        if (lane == winner && best.feature >= 0 && best.gain > -INFINITY) {
+          uint gkey = fp32_order_key(best.gain);
+          uint tie = (feature << 10) | order;
+          fused_publish_scored_split(node, gkey, tie, best, fused_state, node_cut,
+                                     scored_splits, scored_meta, node_sync, fp);
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    }
+  }
+
+  // Phase 3: Select winning Split per node -> win_src[slot]
+  //   0xffffffffu        : empty fused node (synthesize leaf)
+  //   0x00000000..7ffffff: index into scored_splits[]
+  //   0x80000000 | feat  : index into candidates[slot * cols + feat] (fallback)
+  if (!tid) atomic_store_explicit(first_error_ptr, 0xffffffffu, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint accepted = 0u;
+  for (uint base = 0u; active && base < frontier; base += threads) {
+    uint slot = base + tid;
+    bool expand = false, evaluate = false;
+    uint wsrc = 0xffffffffu;
+    if (slot < frontier) {
+      bool is_fused = no_fallback || (node_fused[slot] != 0u);
+      if (is_fused) {
+        uint cur = atomic_load_explicit(node_sync + slot * 2u, memory_order_relaxed);
+        if (cur != 0u) {
+          uint best_idx = cur - 1u;
+          uint2 meta = scored_meta[best_idx];
+          uint next = meta.y;
+          if (next != 0u) {
+            uint best_tie = meta.x;
+            float best_gain = scored_splits[best_idx].gain;
+            while (next != 0u) {
+              uint idx = next - 1u;
+              uint2 m = scored_meta[idx];
+              float g = scored_splits[idx].gain;
+              if (g > best_gain || (g == best_gain && m.x < best_tie)) {
+                best_gain = g; best_tie = m.x; best_idx = idx;
+              }
+              next = m.y;
+            }
+          }
+          wsrc = best_idx;
+          device const Split* sp_ptr = scored_splits + best_idx;
+          float g = sp_ptr->gain;
+          expand = sp_ptr->feature >= 0 && g > 0.0f &&
+                   fp32_greater_equal(g, p.min_gain) && depth < p.max_depth;
+          evaluate = !Emit && expand && depth + 1u < p.max_depth &&
+                     max(sp_ptr->left_h, sp_ptr->right_h) >= 2.0f * sp.min_child_weight;
+        }
+      } else {
+        device const Split* row = candidates + ulong(slot) * sp.cols;
+        float bg = -INFINITY;
+        uint bf = 0u;
+        for (uint f = 0u; f < sp.cols; ++f) {
+          float g = row[f].gain;
+          if (g > bg) { bg = g; bf = f; }
+        }
+        wsrc = 0x80000000u | bf;
+        device const Split* sp_ptr = row + bf;
+        float g = sp_ptr->gain;
+        expand = sp_ptr->feature >= 0 && g > 0.0f &&
+                 fp32_greater_equal(g, p.min_gain) && depth < p.max_depth;
+        evaluate = !Emit && expand && depth + 1u < p.max_depth &&
+                   max(sp_ptr->left_h, sp_ptr->right_h) >= 2.0f * sp.min_child_weight;
+      }
+    }
+    uint inc = uint(expand) + (uint(evaluate) << 16);
+    uint rank = simd_prefix_exclusive_sum(inc);
+    uint sum = simd_sum(inc);
+    if (!lane) totals[group] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint chunk = 0u;
+    rank += accepted;
+    for (uint i = 0u; i < groups; ++i) {
+      uint total = totals[i];
+      if (i < group) rank += total;
+      chunk += total;
+    }
+    if (slot < frontier) {
+      atomic_store_explicit(node_sync + slot * 2u, wsrc, memory_order_relaxed);
+      scratch[slot] = rank | (uint(expand) << 31) | (uint(evaluate) << 30);
+      uint id = ids[slot], position = created + 2u * (rank & 0xffffu), error = 0xffffffffu;
+      if (id >= position || id >= p.node_capacity) error = 2u * slot;
+      else if (expand && (position > p.node_capacity || p.node_capacity - position < 2u)) error = 2u * slot + 1u;
+      if (error != 0xffffffffu) atomic_fetch_min_explicit(first_error_ptr, error, memory_order_relaxed);
+    }
+    accepted += chunk;
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  }
+
+  // Optional inline bin-cut lookup for plan_next (frontier <= 32).
+  if (plan && active) {
+    for (uint slot = group; slot < frontier; slot += groups) {
+      uint wsrc = atomic_load_explicit(node_sync + slot * 2u, memory_order_relaxed);
+      uint match = 0xffffffffu;
+      if (wsrc != 0xffffffffu) {
+        device const Split* sp_ptr = (wsrc & 0x80000000u)
+            ? (candidates + ulong(slot) * sp.cols + (wsrc & 0x7fffffffu))
+            : (scored_splits + wsrc);
+        match = tree_driver_find_bin_cut_warp(sp_ptr, cuts, cut_counts, sp.bins, lane);
+      }
+      if (!lane) chosen_bin[slot] = match;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  // Phase 4a: Materialize winning splits into history[] & flags[] BEFORE overwriting
+  // selected_splits[] (which still holds inherited parent splits for leaf synthesis).
+  uint error = atomic_load_explicit(first_error_ptr, memory_order_relaxed);
+  for (uint slot = tid; active && slot < frontier && slot <= error / 2u; slot += threads) {
+    uint id = ids[slot];
+    uint wsrc = atomic_load_explicit(node_sync + slot * 2u, memory_order_relaxed);
+    Split win;
+    if (wsrc == 0xffffffffu) {
+      long2 total_int = dense_root ? screen_root_total(scales, sp) : node_sums[slot];
+      float3 stats = (!dense_root && (scr.inherit & 1u)) ?
+          screen_inherited_parent<1>(total_int, scale, selected_splits + (slot >> 1), slot & 1u) :
+          (PreScored ? screen_parent_stats<1>(total_int, scale, sp, unb) :
+           use_scorer2 ? screen_parent_stats<2>(total_int, scale, sp, unb)
+                       : screen_parent_stats<1>(total_int, scale, sp, unb));
+      win = {-INFINITY, 0, 0, 0, 0, 0, -1, 0, stats.x, stats.x, stats.y, stats.z};
+      win.parent_weight = stats.x;
+    } else if (wsrc & 0x80000000u) {
+      win = candidates[ulong(slot) * sp.cols + (wsrc & 0x7fffffffu)];
+    } else {
+      win = scored_splits[wsrc];
+    }
+    if (!AlwaysDeferred && !deferred && win.feature >= 0) {
+      win.applied_parent_hessian = split_parent_cover(win, scale.y);
+    }
+    if (plan && win.feature >= 0 && !win.split_type) {
+      uint bcut = chosen_bin[slot];
+      win.reserved = as_type<float>(bcut != 0xffffffffu ? (kSplitBinCutTag | bcut) : kSplitBinCutNone);
+    }
+    if (slot == error / 2u) {
+      if (error & 1u) {
+        history[id] = win;
+        flags[id] = kTreeDriverEvaluated;
+      }
+      break;
+    }
+    uint packed = scratch[slot], rank = packed & 0xffffu;
+    bool expand = (packed >> 31) != 0u;
+    history[id] = win;
+    flags[id] = expand ? (kTreeDriverEvaluated | kTreeDriverExpanded) : kTreeDriverEvaluated;
+    if (expand) {
+      uint left = created + 2u * rank;
+      flags[left] = 0u;
+      flags[left + 1u] = 0u;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+  // Phase 4b: Non-terminal next-frontier compaction + optional inline partition planning.
+  uint total_tiles = 0u;
+  if (!Emit && active) {
+    if (plan) {
+      if (group == 0u) {
+        uint slot = lane;
+        bool valid = slot < frontier && 2u * slot + 1u < error;
+        uint packed = valid ? scratch[slot] : 0u;
+        bool evaluate = valid && ((packed & (1u << 30)) != 0u);
+        uint cnt = evaluate ? counts[slot] : 0u;
+        uint tiles = cnt / 256u + uint(cnt % 256u != 0u);
+        uint first = simd_prefix_exclusive_sum(tiles);
+        total_tiles = simd_sum(tiles);
+        if (evaluate) {
+          uint id = ids[slot];
+          uint left = created + 2u * (packed & 0xffffu);
+          uint sel = (packed >> 16) & 0x3fffu;
+          uint child = 2u * sel;
+          Split win = history[id];
+          next_ids[child] = left;
+          next_ids[child + 1u] = left + 1u;
+          next_sums[child] = win.left_sum;
+          next_sums[child + 1u] = win.right_sum;
+          selected_splits[sel] = win;
+          selected_counts[child] = selected_counts[child + 1u] = 0u;
+          selected_offsets[sel] = chosen_bin[slot];
+          uint begin = offsets[slot];
+          reinterpret_cast<device PartitionSegment*>(selected_children)[sel] =
+              PartitionSegment{begin, begin + cnt, first, first + tiles, child, child + 1u};
+          parent_histograms[sel] = slot;
+        }
+        if (lane == 0u) totals[0] = total_tiles;
+      }
+      threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+      total_tiles = totals[0];
+    } else {
+      for (uint slot = tid; slot < frontier && 2u * slot + 1u < error; slot += threads) {
+        uint packed = scratch[slot];
+        if (!(packed & (1u << 30))) continue;
+        uint id = ids[slot];
+        uint left = created + 2u * (packed & 0xffffu);
+        uint sel = (packed >> 16) & 0x3fffu;
+        uint child = 2u * sel;
+        Split win = history[id];
+        next_ids[child] = left;
+        next_ids[child + 1u] = left + 1u;
+        next_sums[child] = win.left_sum;
+        next_sums[child + 1u] = win.right_sum;
+        selected_splits[sel] = win;
+        selected_counts[sel] = counts[slot];
+        selected_offsets[sel] = offsets[slot];
+        selected_children[sel] = int2(int(child), int(child + 1u));
+        parent_histograms[sel] = slot;
+      }
+      threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    }
+  }
+
+  // Phase 5: Update state, reset fused_state for next level, prepare ctrl OR emit Nodes!
+  if (tid < 8u) {
+    uint init_val = (tid == 3u || tid == 4u || tid == 6u || tid == 7u) ? 1u : 0u;
+    atomic_store_explicit(fused_state + tid, init_val, memory_order_relaxed);
+  }
+  local_state.frontier_count = 0u;
+  local_state.depth = depth + 1u;
+  if (overflow) local_state.error = kTreeDriverCapacityError;
+  else if (active && error != 0xffffffffu)
+    local_state.error = (error & 1u) ? kTreeDriverCapacityError : kTreeDriverNodeError;
+  else if (active) {
+    local_state.node_count = created + 2u * (accepted & 0xffffu);
+    local_state.frontier_count = Emit ? 0u : (2u * (accepted >> 16));
+  }
+  if (!Emit) {
+    if (tid < 15u) tree_driver_prepare_block(local_state, ctrl, p, tid, plan, total_tiles);
+    if (tid == 0u) state[0] = local_state;
+    return;
+  }
+  if (tid == 0u) state[0] = local_state;
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  auto parent_of = reinterpret_cast<threadgroup ushort*>(scratch);
+  auto left_of = parent_of + kTreeEmitNodes / 2u;
+  if (sap.emit.flags & kTreeEmitBatchOffset)
+    tree_emit_nodes_applied_body<true>(state, flags, reinterpret_cast<device uint*>(history),
+                                       out_nodes, out_meta, scales, cuts, cut_counts, out_bin_nodes,
+                                       history_categories, emitted_categories, sap.emit,
+                                       tid, threads, group, groups, lane,
+                                       parent_of, left_of, totals, cat_totals);
+  else
+    tree_emit_nodes_applied_body<false>(state, flags, reinterpret_cast<device uint*>(history),
+                                        out_nodes, out_meta, scales, cuts, cut_counts, out_bin_nodes,
+                                        history_categories, emitted_categories, sap.emit,
+                                        tid, threads, group, groups, lane,
+                                        parent_of, left_of, totals, cat_totals);
+}
+
+kernel void score_select_apply_prepare_block(
+    device TreeDriverState* state [[buffer(0)]],
+    device const uint* ids [[buffer(1)]],
+    device const uint* counts [[buffer(2)]],
+    device const uint* offsets [[buffer(3)]],
+    device Split* history [[buffer(4)]],
+    device uint* flags [[buffer(5)]],
+    device uint* next_ids [[buffer(6)]],
+    device IntPair* next_sums [[buffer(7)]],
+    device Split* selected_splits [[buffer(8)]],
+    device uint* selected_counts [[buffer(9)]],
+    device uint* selected_offsets [[buffer(10)]],
+    device int2* selected_children [[buffer(11)]],
+    device uint* parent_histograms [[buffer(12)]],
+    device TreeDriverControlBlock* ctrl [[buffer(13)]],
+    device const ScreenSurvivor* survivors [[buffer(14)]],
+    device const ScreenExactPair* exact_pairs [[buffer(15)]],
+    device atomic_uint* fused_sync [[buffer(16)]],
+    device Split* scored_buf [[buffer(17)]],
+    device const uchar* node_fused [[buffer(18)]],
+    device const Split* candidates [[buffer(19)]],
+    device const float2* scales [[buffer(20)]],
+    device const float* cuts [[buffer(21)]],
+    device const uint* cut_counts [[buffer(22)]],
+    device const float* minima [[buffer(23)]],
+    device const long2* node_sums [[buffer(24)]],
+    device atomic_uint* node_cut [[buffer(25)]],
+    device const uint* histogram [[buffer(26)]],
+    device const uint* parent_histogram [[buffer(27)]],
+    device const HistSubtract* subtraction [[buffer(28)]],
+    constant ScoreSelectApplyParams& sap [[buffer(29)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint threads [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint group [[simdgroup_index_in_threadgroup]],
+    uint groups [[simdgroups_per_threadgroup]]) {
+  threadgroup uint scratch[kTreeDriverSlots];
+  threadgroup uint chosen_bin[kTreeSelectSlots];
+  threadgroup uint totals[32];
+  threadgroup uint cat_totals[8];
+  threadgroup atomic_uint first_error;
+  score_select_apply_body<false, false>(
+      state, ids, counts, offsets, history, flags, next_ids, next_sums, selected_splits,
+      selected_counts, selected_offsets, selected_children, parent_histograms, ctrl,
+      survivors, exact_pairs, fused_sync, scored_buf, node_fused, candidates, scales,
+      cuts, cut_counts, minima, node_sums, node_cut, histogram, parent_histogram, subtraction,
+      nullptr, nullptr, nullptr, nullptr, nullptr, sap,
+      tid, threads, lane, group, groups,
+      scratch, chosen_bin, totals, cat_totals, &first_error);
+}
+
+// VGPR-clean PreScored specialization (zero binary64 scoring / exact_pairs codegen):
+// replaces select_splits_fused_* + tree_driver_apply_prepare_block!
+kernel void select_apply_prepare_fused_block(
+    device TreeDriverState* state [[buffer(0)]],
+    device const uint* ids [[buffer(1)]],
+    device const uint* counts [[buffer(2)]],
+    device const uint* offsets [[buffer(3)]],
+    device Split* history [[buffer(4)]],
+    device uint* flags [[buffer(5)]],
+    device uint* next_ids [[buffer(6)]],
+    device IntPair* next_sums [[buffer(7)]],
+    device Split* selected_splits [[buffer(8)]],
+    device uint* selected_counts [[buffer(9)]],
+    device uint* selected_offsets [[buffer(10)]],
+    device int2* selected_children [[buffer(11)]],
+    device uint* parent_histograms [[buffer(12)]],
+    device TreeDriverControlBlock* ctrl [[buffer(13)]],
+    device atomic_uint* fused_sync [[buffer(14)]],
+    device Split* scored_buf [[buffer(15)]],
+    device const uchar* node_fused [[buffer(16)]],
+    device const Split* candidates [[buffer(17)]],
+    device const float2* scales [[buffer(18)]],
+    device const float* cuts [[buffer(19)]],
+    device const uint* cut_counts [[buffer(20)]],
+    device const long2* node_sums [[buffer(21)]],
+    constant ScoreSelectApplyParams& sap [[buffer(22)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint threads [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint group [[simdgroup_index_in_threadgroup]],
+    uint groups [[simdgroups_per_threadgroup]]) {
+  threadgroup uint scratch[kTreeDriverSlots];
+  threadgroup uint chosen_bin[kTreeSelectSlots];
+  threadgroup uint totals[32];
+  threadgroup uint cat_totals[8];
+  threadgroup atomic_uint first_error;
+  score_select_apply_body<true, false, false>(
+      state, ids, counts, offsets, history, flags, next_ids, next_sums, selected_splits,
+      selected_counts, selected_offsets, selected_children, parent_histograms, ctrl,
+      nullptr, nullptr, fused_sync, scored_buf, node_fused, candidates, scales,
+      cuts, cut_counts, nullptr, node_sums, nullptr, nullptr, nullptr, nullptr,
+      nullptr, nullptr, nullptr, nullptr, nullptr, sap,
+      tid, threads, lane, group, groups,
+      scratch, chosen_bin, totals, cat_totals, &first_error);
+}
+
+kernel void select_apply_emit_fused_block(
+    device TreeDriverState* state [[buffer(0)]],
+    device const uint* ids [[buffer(1)]],
+    device Split* history [[buffer(2)]],
+    device uint* flags [[buffer(3)]],
+    device Split* selected_splits [[buffer(4)]],
+    device atomic_uint* fused_sync [[buffer(5)]],
+    device Split* scored_buf [[buffer(6)]],
+    device const uchar* node_fused [[buffer(7)]],
+    device const Split* candidates [[buffer(8)]],
+    device const float2* scales [[buffer(9)]],
+    device const float* cuts [[buffer(10)]],
+    device const uint* cut_counts [[buffer(11)]],
+    device const long2* node_sums [[buffer(12)]],
+    device uint* out_nodes [[buffer(13)]],
+    device TreeMeta* out_meta [[buffer(14)]],
+    device PredictBinNode* out_bin_nodes [[buffer(15)]],
+    device const uint* history_categories [[buffer(16)]],
+    device uint* emitted_categories [[buffer(17)]],
+    constant ScoreSelectApplyParams& sap [[buffer(18)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint threads [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint group [[simdgroup_index_in_threadgroup]],
+    uint groups [[simdgroups_per_threadgroup]]) {
+  threadgroup uint scratch[kTreeEmitNodes / 4u + 1024u];
+  threadgroup uint chosen_bin[kTreeSelectSlots];
+  threadgroup uint totals[32];
+  threadgroup uint cat_totals[8];
+  threadgroup atomic_uint first_error;
+  score_select_apply_body<true, true, false>(
+      state, ids, nullptr, nullptr, history, flags, nullptr, nullptr, selected_splits,
+      nullptr, nullptr, nullptr, nullptr, nullptr,
+      nullptr, nullptr, fused_sync, scored_buf, node_fused, candidates, scales,
+      cuts, cut_counts, nullptr, node_sums, nullptr, nullptr, nullptr, nullptr,
+      out_nodes, out_meta, out_bin_nodes, history_categories, emitted_categories, sap,
+      tid, threads, lane, group, groups,
+      scratch, chosen_bin, totals, cat_totals, &first_error);
+}
+
+kernel void score_select_apply_emit_block(
+    device TreeDriverState* state [[buffer(0)]],
+    device const uint* ids [[buffer(1)]],
+    device Split* history [[buffer(2)]],
+    device uint* flags [[buffer(3)]],
+    device Split* selected_splits [[buffer(4)]],
+    device const ScreenSurvivor* survivors [[buffer(5)]],
+    device const ScreenExactPair* exact_pairs [[buffer(6)]],
+    device atomic_uint* fused_sync [[buffer(7)]],
+    device Split* scored_buf [[buffer(8)]],
+    device const uchar* node_fused [[buffer(9)]],
+    device const Split* candidates [[buffer(10)]],
+    device const float2* scales [[buffer(11)]],
+    device const float* cuts [[buffer(12)]],
+    device const uint* cut_counts [[buffer(13)]],
+    device const float* minima [[buffer(14)]],
+    device const long2* node_sums [[buffer(15)]],
+    device atomic_uint* node_cut [[buffer(16)]],
+    device const uint* histogram [[buffer(17)]],
+    device const uint* parent_histogram [[buffer(18)]],
+    device const HistSubtract* subtraction [[buffer(19)]],
+    device uint* out_nodes [[buffer(20)]],
+    device TreeMeta* out_meta [[buffer(21)]],
+    device PredictBinNode* out_bin_nodes [[buffer(22)]],
+    device const uint* history_categories [[buffer(23)]],
+    device uint* emitted_categories [[buffer(24)]],
+    constant ScoreSelectApplyParams& sap [[buffer(25)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint threads [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint group [[simdgroup_index_in_threadgroup]],
+    uint groups [[simdgroups_per_threadgroup]]) {
+  threadgroup uint scratch[kTreeEmitNodes / 4u + 1024u];
+  threadgroup uint chosen_bin[kTreeSelectSlots];
+  threadgroup uint totals[32];
+  threadgroup uint cat_totals[8];
+  threadgroup atomic_uint first_error;
+  score_select_apply_body<false, true>(
+      state, ids, nullptr, nullptr, history, flags, nullptr, nullptr, selected_splits,
+      nullptr, nullptr, nullptr, nullptr, nullptr,
+      survivors, exact_pairs, fused_sync, scored_buf, node_fused, candidates, scales,
+      cuts, cut_counts, minima, node_sums, node_cut, histogram, parent_histogram, subtraction,
+      out_nodes, out_meta, out_bin_nodes, history_categories, emitted_categories, sap,
+      tid, threads, lane, group, groups,
+      scratch, chosen_bin, totals, cat_totals, &first_error);
 }

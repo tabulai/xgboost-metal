@@ -1,3 +1,106 @@
+// Last-TG-out helpers for fusing gradient_scales directly into partial-sum
+// gradient kernels (zero spin-wait, self-resetting accumulator + counter in
+// the 16-byte-aligned tail of the scales buffer).
+inline uint gradient_scales_acc_offset(uint groups) {
+  return (groups * 18u + 3u) & ~3u;
+}
+
+inline void gradient_scales_finish_component(device atomic_uint* acc,
+                                             device float2* scales,
+                                             uint group, uint groups, uint comp,
+                                             uint rows, uint flags, bool unit_h_comp) {
+  int exponent = 0;
+  if (unit_h_comp) {
+    ulong v = ulong(rows) << 21;
+    uint hi = uint(v >> 32), lo = uint(v);
+    if (hi) exponent = max(0, int(5u * 32u + 32u - clz(hi)) - 149);
+    else if (lo) exponent = max(0, int(4u * 32u + 32u - clz(lo)) - 149);
+  } else {
+    device atomic_uint* src = acc + (ulong(group) * 2u + comp) * kObjectiveMassWords;
+    bool found = false;
+    for (uint w = kObjectiveMassWords; w-- > 0;) {
+      uint val = atomic_exchange_explicit(src + w, 0u, memory_order_relaxed);
+      if (!found && val) {
+        exponent = max(0, int(w * 32u + 32u - clz(val)) - 149);
+        found = true;
+      }
+    }
+  }
+  reinterpret_cast<device float*>(scales)[group * 2u + comp] =
+      as_type<float>(uint(62 - exponent + 127) << 23);
+  if (comp == 0u) {
+    uint rounded_kind = (flags & kGradientRoundedPairPlane) ? 2u :
+                        uint(bool(flags & kGradientRoundedPlane));
+    reinterpret_cast<device GradCert*>(scales + groups)[group] =
+        GradCert{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, rounded_kind, 0, 0, 0, 0, 0};
+  }
+}
+
+inline void gradient_scales_last_tg_single(device uint* partial_or_scales,
+                                           threadgroup atomic_uint* mass,
+                                           constant GradientParams& p,
+                                           bool unit_h, uint tiles, uint lane) {
+  auto scales = reinterpret_cast<device float2*>(partial_or_scales);
+  auto acc = reinterpret_cast<device atomic_uint*>(partial_or_scales) + gradient_scales_acc_offset(1u);
+  auto done_counter = acc + kGradientPartialWords;
+  uint active_words = unit_h ? kObjectiveMassWords : kGradientPartialWords;
+  if (lane < active_words) {
+    uint out_word = atomic_load_explicit(mass + lane, memory_order_relaxed);
+    if (out_word) {
+      uint comp = lane < kObjectiveMassWords ? 0u : 1u;
+      uint w = comp ? lane - kObjectiveMassWords : lane;
+      mass_atomic_word(acc + comp * kObjectiveMassWords, w, out_word);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  if (lane == 0u) {
+    uint done = atomic_fetch_add_explicit(done_counter, 1u, memory_order_relaxed) + 1u;
+    atomic_store_explicit(mass, uint(done == tiles), memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (atomic_load_explicit(mass, memory_order_relaxed)) {
+    threadgroup_barrier(mem_flags::mem_device);
+    if (lane == 0u) atomic_store_explicit(done_counter, 0u, memory_order_relaxed);
+    if (lane < 2u) {
+      gradient_scales_finish_component(acc, scales, 0u, 1u, lane, p.rows, p.flags, unit_h && lane == 1u);
+    }
+  }
+}
+
+inline void gradient_scales_last_tg_multi(device uint* partial_or_scales,
+                                          threadgroup atomic_uint* mass,
+                                          constant GradientParams& p,
+                                          uint tiles, uint lane) {
+  uint groups = p.groups;
+  uint total_words = groups * kGradientPartialWords;
+  auto scales = reinterpret_cast<device float2*>(partial_or_scales);
+  auto acc = reinterpret_cast<device atomic_uint*>(partial_or_scales) + gradient_scales_acc_offset(groups);
+  auto done_counter = acc + total_words;
+  for (uint i = lane; i < total_words; i += 256u) {
+    uint out_word = atomic_load_explicit(mass + i, memory_order_relaxed);
+    if (out_word) {
+      uint k = i / kGradientPartialWords;
+      uint rem = i - k * kGradientPartialWords;
+      uint comp = rem < kObjectiveMassWords ? 0u : 1u;
+      uint w = comp ? rem - kObjectiveMassWords : rem;
+      mass_atomic_word(acc + (ulong(k) * 2u + comp) * kObjectiveMassWords, w, out_word);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  if (lane == 0u) {
+    uint done = atomic_fetch_add_explicit(done_counter, 1u, memory_order_relaxed) + 1u;
+    atomic_store_explicit(mass, uint(done == tiles), memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (atomic_load_explicit(mass, memory_order_relaxed)) {
+    threadgroup_barrier(mem_flags::mem_device);
+    if (lane == 0u) atomic_store_explicit(done_counter, 0u, memory_order_relaxed);
+    for (uint slot = lane; slot < 2u * groups; slot += 256u) {
+      gradient_scales_finish_component(acc, scales, slot >> 1, groups, slot & 1u, p.rows, p.flags, false);
+    }
+  }
+}
+
 // CUDA budgets 62 bits for reproducible signed gradient sums. Use an exact
 // magnitude bound here: float32 magnitudes are integers in units of 2^-149,
 // and ten limbs also cover UINT32_MAX rows of the largest finite float32.
@@ -59,6 +162,10 @@ kernel void gradients_and_partial_sums(device const float* predictions [[buffer(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   ulong tiles = (ulong(p.rows) + kGradientRowsPerTile - 1) / kGradientRowsPerTile;
+  if ((p.flags & kGradientFusedScales) && p.groups == 1u) {
+    gradient_scales_last_tg_single(partial, mass, p, unit_h, uint(tiles), lane);
+    return;
+  }
   ulong offset = (ulong(group) * tiles + block.x) * kGradientPartialWords;
   if (lane < kGradientPartialWords) {
     uint out_word;
@@ -128,6 +235,10 @@ inline void gradients_softmax_and_partial_sums_body(device const float* predicti
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   ulong tiles = (ulong(p.rows) + kGradientRowsPerTile - 1) / kGradientRowsPerTile;
+  if (p.flags & kGradientFusedScales) {
+    gradient_scales_last_tg_multi(partial, mass, p, uint(tiles), lane);
+    return;
+  }
   for (uint i = lane; i < total_words; i += 256u) {
     uint k = i / kGradientPartialWords;
     uint w = i - k * kGradientPartialWords;
@@ -272,6 +383,11 @@ kernel void predict_bins_and_gradients_partial_sums(
     if (!unit_h) mass_simd_add(mass + kObjectiveMassWords, h_bits);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (gp.flags & kGradientFusedScales) {
+    uint tiles = uint((ulong(gp.rows) + kGradientRowsPerTile - 1) / kGradientRowsPerTile);
+    gradient_scales_last_tg_single(partial, mass, gp, unit_h, tiles, lane);
+    return;
+  }
   ulong offset = ulong(block) * kGradientPartialWords;
   if (lane < kGradientPartialWords) {
     uint out_word;
@@ -384,6 +500,10 @@ inline void predict_bins_and_gradients_softmax_partial_sums_body(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   ulong tiles = (ulong(gp.rows) + kGradientRowsPerTile - 1) / kGradientRowsPerTile;
+  if (gp.flags & kGradientFusedScales) {
+    gradient_scales_last_tg_multi(partial, mass, gp, uint(tiles), lane);
+    return;
+  }
   for (uint i = lane; i < total_words; i += 256u) {
     uint k = i / kGradientPartialWords;
     uint w = i - k * kGradientPartialWords;

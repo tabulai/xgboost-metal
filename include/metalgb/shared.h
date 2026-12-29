@@ -97,7 +97,7 @@ struct SketchFeature {
 };
 struct SketchParams { u32 tasks, width, features, reserved; };
 struct SketchCutParams { MatrixParams matrix; u32 tiles, capacity, padding; };
-enum : u32 { kGradientRoundedPlane = 2, kGradientRoundedPairPlane = 4 };
+enum : u32 { kGradientRoundedPlane = 2, kGradientRoundedPairPlane = 4, kGradientFusedScales = 8 };
 struct GradientParams {
   u32 rows, groups, label_cols, objective;
   u32 has_weight, seed, iteration, flags;
@@ -150,7 +150,7 @@ enum : u32 {
   kHistogramRootDepth = 8, kHistogramDirectRoot = 16, kHistogramImplicitTotal = 32,
   kHistogramGradientCodes = 64, kHistogramOrderedCodes = 128,
   kHistogramPairSlots = 256, kHistogramPackedShift = 16,
-  kHistogramPlanTiles = 1, kHistogramPlanSingleOwner = 2,
+  kHistogramPlanTiles = 1, kHistogramPlanSingleOwner = 2, kHistogramPlanNoFill = 4,
   kHistogramSingleOwnerTag = 0x80000000u,
   kHistogramFirstTileTag = 0x40000000u,
   kHistogramNodeMask = 0x3fffffffu
@@ -235,6 +235,10 @@ struct TreeDriverParams {
   float min_gain;
   u32 control_flags, padding1, padding2;
 };
+struct QuantizeTreeInitParams {
+  GradientParams grad;
+  TreeDriverParams tree;
+};
 struct TreeDriverDispatch { u32 x, y, z; };
 // Contiguous 16-byte-aligned control/indirect argument block so tree driver
 // kernels bind one buffer and write all parameters/dispatch args in parallel.
@@ -268,7 +272,7 @@ enum : u32 {
   kTreeDriverSampledRows = 8, kTreeDriverMonotone = 16, kTreeDriverFillBuiltList = 32,
   kTreeDriverFusedEval = 64, kTreeDriverPlanPartitions = 128, kTreeDriverPreselected = 256,
   kTreeDriverHasBinCut = 512, kTreeDriverCompactGains = 1024, kTreeDriverCategorical = 2048,
-  kTreeDriverClearNodeCut = 4096, kTreeDriverClearFusedState = 8192
+  kTreeDriverClearNodeCut = 4096, kTreeDriverClearFusedState = 8192, kTreeDriverInitRows = 16384
 };
 enum : u32 { kTreeDriverSlots = 2048, kTreeSelectSlots = 32 };
 struct TreeSampleParams {
@@ -287,6 +291,25 @@ enum : u32 {
 struct TreeEmitAppliedParams {
   TreeEmitParams emit;
   u32 scale_group, flags, hist_bins, pad;
+};
+struct TreeDriverEmitParams {
+  TreeDriverParams driver;
+  TreeEmitAppliedParams emit;
+};
+enum : u32 {
+  kScoreSelectPreScored  = 1,
+  kScoreSelectHist8B     = 2,
+  kScoreSelectDenseRoot  = 4,
+  kScoreSelectFusedScore = 8,
+  kScoreSelectDeferred   = 16,
+  kScoreSelectEmitNodes  = 32,
+  kScoreSelectNoFallback = 64
+};
+struct ScoreSelectApplyParams {
+  TreeDriverParams driver;
+  FusedHistEvalParams fused;
+  TreeEmitAppliedParams emit;
+  u32 score_flags, hist8_count_mask, hist8_count_shift, hist8_unit_hi;
 };
 // Compact 8-byte prediction node for coalesced bin-based margin updates
 // (2048 nodes = 16 KiB TG SRAM, eliminating the 512-node cliff at depth 10).
@@ -419,10 +442,13 @@ static_assert(sizeof(RefreshParams) == 68);
 static_assert(sizeof(SamplingParams) == 48);
 static_assert(sizeof(TreeDriverState) == 16);
 static_assert(sizeof(TreeDriverParams) == 136);
+static_assert(sizeof(QuantizeTreeInitParams) == 184);
 static_assert(sizeof(TreeDriverDispatch) == 12);
 static_assert(sizeof(TreeDriverControlBlock) == 304);
 static_assert(sizeof(TreeEmitParams) == 16);
 static_assert(sizeof(TreeEmitAppliedParams) == 32);
+static_assert(sizeof(TreeDriverEmitParams) == 168);
+static_assert(sizeof(ScoreSelectApplyParams) == 248);
 static_assert(sizeof(PredictBinNode) == 8);
 static_assert(sizeof(PredictBinsParams) == 64);
 static_assert(sizeof(PredictGradParams) == 116);

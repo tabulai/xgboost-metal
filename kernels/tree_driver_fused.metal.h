@@ -94,9 +94,15 @@ inline void tree_driver_fused_prepare(TreeDriverState state,
   split[0] = p.split;
   split[0].nodes = nodes;
   split[0].use_parent_sums = uint(state.depth != 0);
+  uint fused_min_depth = p.padding2 & 0xffu;
+  uint elide_fill_min_depth = (p.padding2 >> 8) & 0xffu;
   histogram[0] = p.histogram;
   histogram[0].nodes = nodes;
   histogram[0].subtract = uint(p.histogram.subtract && parents);
+  if (elide_fill_min_depth && state.depth >= elide_fill_min_depth) {
+    histogram[0].rows_per_tile = max(histogram[0].rows_per_tile, max(1u, p.partition.rows >> 1));
+    histogram[0].padding |= kHistogramPlanNoFill;
+  }
   partition[0] = p.partition;
   partition[0].nodes = 2 * parents;
   if (state.depth != 1) partition[0].padding &= ~kPartitionIdentityRows;
@@ -105,7 +111,7 @@ inline void tree_driver_fused_prepare(TreeDriverState state,
   // These are tightly packed 12-byte argument records, not Metal uint3
   // vectors (which have 16-byte alignment/storage). Reset both atomic task
   // counters every level, including an empty/error frontier in a reused bank.
-  bool depth_fused = (p.control_flags & kTreeDriverFusedEval) && p.padding2 && state.depth >= p.padding2;
+  bool depth_fused = (p.control_flags & kTreeDriverFusedEval) && fused_min_depth && state.depth >= fused_min_depth;
   plan_histogram_args[0] = depth_fused ?
       TreeDriverDispatch{0, 1, 1} : TreeDriverDispatch{(nodes + 63) / 64, 1, 1};
   histogram_args[0] = TreeDriverDispatch{0, 1, 1};
@@ -145,7 +151,9 @@ inline void tree_driver_prepare_block(TreeDriverState state,
   if (lane >= 15u) return;
   uint nodes = state.error ? 0 : state.frontier_count;
   uint parents = state.depth ? nodes / 2 : 0;
-  bool depth_fused = (p.control_flags & kTreeDriverFusedEval) && p.padding2 && state.depth >= p.padding2;
+  uint fused_min_depth = p.padding2 & 0xffu;
+  uint elide_fill_min_depth = (p.padding2 >> 8) & 0xffu;
+  bool depth_fused = (p.control_flags & kTreeDriverFusedEval) && fused_min_depth && state.depth >= fused_min_depth;
   switch (lane) {
     case 0: {
       SplitParams sp = p.split;
@@ -158,6 +166,10 @@ inline void tree_driver_prepare_block(TreeDriverState state,
       HistogramPlanParams hp = p.histogram;
       hp.nodes = nodes;
       hp.subtract = uint(p.histogram.subtract && parents);
+      if (elide_fill_min_depth && state.depth >= elide_fill_min_depth) {
+        hp.rows_per_tile = max(hp.rows_per_tile, max(1u, p.partition.rows >> 1));
+        hp.padding |= kHistogramPlanNoFill;
+      }
       ctrl->histogram = hp;
       break;
     }

@@ -1014,11 +1014,13 @@ inline void plan_child_histograms(PartitionSegment segment, uint id, uint left_c
   uint small_offset = left_count <= right_count ? segment.begin : segment.begin + left_count;
   subtraction[id] = HistSubtract{parents[id], small, small ^ 1u, 0};
   bool single_owner = (p.padding & kHistogramPlanSingleOwner) != 0;
-  if (!single_owner || small_count == 0 || small_count > p.rows_per_tile) {
+  bool no_fill = (p.padding & kHistogramPlanNoFill) != 0;
+  if (!single_owner || (small_count == 0 && !no_fill) || small_count > p.rows_per_tile) {
     uint slot = atomic_fetch_add_explicit(fill_args + 1, 1u, memory_order_relaxed);
     fill_nodes[slot] = small;
   }
-  uint tiles = small_count / p.rows_per_tile + uint(small_count % p.rows_per_tile != 0);
+  uint tiles = small_count ? (small_count / p.rows_per_tile + uint(small_count % p.rows_per_tile != 0))
+                           : uint(no_fill);
   if (!tiles) return;
   uint groups = (p.cols - 1) / p.features + 1;
   uint cursor = atomic_fetch_add_explicit(arguments, tiles * groups, memory_order_relaxed);
@@ -1092,6 +1094,72 @@ inline bool insufficient_cover(long h, float scale, float minimum) {
 
 inline ScreenInterval fused_parent_interval(long2 total, float2 scale, constant SplitParams& sp);
 
+inline void plan_child_histograms_fused(
+    PartitionSegment segment, uint id, uint left_count,
+    device uint* offsets, device const uint* parents,
+    device HistTask* tasks, device HistSubtract* subtraction,
+    device atomic_uint* arguments, device uint* fill_nodes,
+    device atomic_uint* fill_args, device FusedHistTask* fused_tasks,
+    device atomic_uint* fused_args, device uint* eval_nodes,
+    device atomic_uint* eval_args, device uint2* node_sync,
+    device uchar* node_fused, device uchar* node_nz_valid,
+    HistogramPlanParams p, device const long2* sums,
+    device const float2* scales, constant SplitParams& sp, uint fused_max_rows) {
+  uint right_count = segment.end - segment.begin - left_count;
+  offsets[segment.left] = segment.begin;
+  offsets[segment.right] = segment.begin + left_count;
+  uint small = left_count <= right_count ? segment.left : segment.right;
+  uint small_count = left_count <= right_count ? left_count : right_count;
+  uint small_offset = left_count <= right_count ? segment.begin : segment.begin + left_count;
+  subtraction[id] = HistSubtract{parents[id], small, small ^ 1u, 0};
+  node_sync[small] = uint2(0u, 0u);
+  node_sync[small ^ 1u] = uint2(0u, 0u);
+  uint groups = (p.cols - 1) / p.features + 1;
+  if (small_count <= fused_max_rows) {
+    uint fgroups = (p.cols + 3u) >> 2;
+    node_fused[small] = 1u;
+    node_fused[small ^ 1u] = 1u;
+    node_nz_valid[small] = 1u;
+    node_nz_valid[small ^ 1u] = 1u;
+    float2 scale = scales[sp.group];
+    ScreenInterval built = fused_parent_interval(sums[small], scale, sp);
+    ScreenInterval derived = fused_parent_interval(sums[small ^ 1u], scale, sp);
+    if (built.lo == INFINITY && derived.lo == INFINITY) return;
+    uint fslot = atomic_fetch_add_explicit(fused_args, fgroups, memory_order_relaxed) / fgroups;
+    fused_tasks[fslot] = FusedHistTask{small_offset, small_offset + small_count, parents[id], small,
+                                       {built, derived}};
+    return;
+  }
+  node_fused[small] = 0u;
+  node_fused[small ^ 1u] = 0u;
+  node_nz_valid[small] = 0u;
+  node_nz_valid[small ^ 1u] = 0u;
+  uint fill_slot = atomic_fetch_add_explicit(fill_args + 1, 1u, memory_order_relaxed);
+  fill_nodes[fill_slot] = small;
+  uint eval_slot = atomic_fetch_add_explicit(eval_args + 1, 2u, memory_order_relaxed);
+  eval_nodes[eval_slot] = small;
+  eval_nodes[eval_slot + 1] = small ^ 1u;
+  uint tiles = small_count / p.rows_per_tile + uint(small_count % p.rows_per_tile != 0);
+  if (!tiles) return;
+  uint cursor = atomic_fetch_add_explicit(arguments, tiles * groups, memory_order_relaxed);
+  if (p.padding & kHistogramPlanTiles) {
+    cursor /= groups;
+    for (uint tile = 0; tile < tiles; ++tile) {
+      uint row = tile * p.rows_per_tile;
+      uint begin = small_offset + row, end = begin + min(p.rows_per_tile, small_count - row);
+      uint tile_tag = (tile == 0 ? kHistogramFirstTileTag : 0u);
+      tasks[cursor++] = HistTask{begin, end, small | tile_tag, 0};
+    }
+    return;
+  }
+  for (uint f = 0; f < groups; ++f) for (uint tile = 0; tile < tiles; ++tile) {
+    uint row = tile * p.rows_per_tile;
+    uint begin = small_offset + row, end = begin + min(p.rows_per_tile, small_count - row);
+    uint tile_tag = (tile == 0 ? kHistogramFirstTileTag : 0u);
+    tasks[cursor++] = HistTask{begin, end, small | tile_tag, f * p.features};
+  }
+}
+
 // Split child pairs into single-owner fused hist+eval tasks and multi-tile/zero
 // fallback tasks in one pass after single-pass partitioning.
 kernel void plan_histograms_fused_eval(
@@ -1133,62 +1201,11 @@ kernel void plan_histograms_fused_eval(
   if (id >= pp.nodes / 2) return;
   PartitionSegment segment = segments[id];
   uint left_count = counts[segment.left];
-  uint right_count = segment.end - segment.begin - left_count;
-  counts[segment.right] = right_count;
-  offsets[segment.left] = segment.begin;
-  offsets[segment.right] = segment.begin + left_count;
-  uint small = left_count <= right_count ? segment.left : segment.right;
-  uint small_count = left_count <= right_count ? left_count : right_count;
-  uint small_offset = left_count <= right_count ? segment.begin : segment.begin + left_count;
-  subtraction[id] = HistSubtract{parents[id], small, small ^ 1u, 0};
-  node_sync[small] = uint2(0u, 0u);
-  node_sync[small ^ 1u] = uint2(0u, 0u);
-  uint groups = (p.cols - 1) / p.features + 1;
-  if (small_count <= fused_max_rows) {
-    uint fgroups = (p.cols + 3u) >> 2;
-    node_fused[small] = 1u;
-    node_fused[small ^ 1u] = 1u;
-    node_nz_valid[small] = 1u;
-    node_nz_valid[small ^ 1u] = 1u;
-    // The selector already synthesizes a leaf when its list is empty.
-    // No histogram of these children can be consumed by a later level.
-    float2 scale = scales[sp.group];
-    ScreenInterval built = fused_parent_interval(sums[small], scale, sp);
-    ScreenInterval derived = fused_parent_interval(sums[small ^ 1u], scale, sp);
-    if (built.lo == INFINITY && derived.lo == INFINITY) return;
-    uint fslot = atomic_fetch_add_explicit(fused_args, fgroups, memory_order_relaxed) / fgroups;
-    fused_tasks[fslot] = FusedHistTask{small_offset, small_offset + small_count, parents[id], small,
-                                       {built, derived}};
-    return;
-  }
-  node_fused[small] = 0u;
-  node_fused[small ^ 1u] = 0u;
-  node_nz_valid[small] = 0u;
-  node_nz_valid[small ^ 1u] = 0u;
-  uint fill_slot = atomic_fetch_add_explicit(fill_args + 1, 1u, memory_order_relaxed);
-  fill_nodes[fill_slot] = small;
-  uint eval_slot = atomic_fetch_add_explicit(eval_args + 1, 2u, memory_order_relaxed);
-  eval_nodes[eval_slot] = small;
-  eval_nodes[eval_slot + 1] = small ^ 1u;
-  uint tiles = small_count / p.rows_per_tile + uint(small_count % p.rows_per_tile != 0);
-  if (!tiles) return;
-  uint cursor = atomic_fetch_add_explicit(arguments, tiles * groups, memory_order_relaxed);
-  if (p.padding & kHistogramPlanTiles) {
-    cursor /= groups;
-    for (uint tile = 0; tile < tiles; ++tile) {
-      uint row = tile * p.rows_per_tile;
-      uint begin = small_offset + row, end = begin + min(p.rows_per_tile, small_count - row);
-      uint tile_tag = (tile == 0 ? kHistogramFirstTileTag : 0u);
-      tasks[cursor++] = HistTask{begin, end, small | tile_tag, 0};
-    }
-    return;
-  }
-  for (uint f = 0; f < groups; ++f) for (uint tile = 0; tile < tiles; ++tile) {
-    uint row = tile * p.rows_per_tile;
-    uint begin = small_offset + row, end = begin + min(p.rows_per_tile, small_count - row);
-    uint tile_tag = (tile == 0 ? kHistogramFirstTileTag : 0u);
-    tasks[cursor++] = HistTask{begin, end, small | tile_tag, f * p.features};
-  }
+  counts[segment.right] = segment.end - segment.begin - left_count;
+  plan_child_histograms_fused(segment, id, left_count, offsets, parents, tasks, subtraction,
+                              arguments, fill_nodes, fill_args, fused_tasks, fused_args,
+                              eval_nodes, eval_args, node_sync, node_fused, node_nz_valid,
+                              p, sums, scales, sp, fused_max_rows);
 }
 
 kernel void histogram(device const ushort* bins [[buffer(0)]],
@@ -1981,7 +1998,7 @@ inline uint partition_two_ended_tile(device const float* data, device const uint
                                      device const Split* splits, device const PartitionTask* tasks,
                                      device const PartitionSegment* segments, device atomic_uint* cursors,
                                      device uint* output, device const uint* categories,
-                                     constant PartitionParams& p, uint block, uint tid,
+                                     PartitionParams p, uint block, uint tid,
                                      threadgroup uint* sums, threadgroup uint* bases,
                                      threadgroup uint* cat_mask, threadgroup uint* cat_fast,
                                      thread uint& segment_id,
@@ -2119,6 +2136,63 @@ kernel void name(PARTITION_TWO_ENDED_ARGUMENTS, \
 PARTITION_PLAN_BINS(partition_and_plan_bins, 1)
 PARTITION_PLAN_BINS(partition_and_plan_bins_4, 4)
 #undef PARTITION_PLAN_BINS
+
+#define PARTITION_PLAN_BINS_FUSED(name, n) \
+kernel void name(device const float* data [[buffer(0)]], \
+                 device const uint* rows [[buffer(1)]], \
+                 device const Split* splits [[buffer(2)]], \
+                 device const PartitionTask* tasks [[buffer(3)]], \
+                 device const PartitionSegment* segments [[buffer(4)]], \
+                 device atomic_uint* cursors [[buffer(5)]], \
+                 device uint* output [[buffer(6)]], \
+                 device const uint* categories [[buffer(7)]], \
+                 device TreeDriverControlBlock* ctrl [[buffer(8)]], \
+                 device const ushort* bins [[buffer(9)]], \
+                 device const uint* bin_splits [[buffer(10)]], \
+                 device uint* offsets [[buffer(11)]], \
+                 device const uint* parents [[buffer(12)]], \
+                 device HistTask* histogram_tasks [[buffer(13)]], \
+                 device HistSubtract* subtraction [[buffer(14)]], \
+                 device uint* fill_nodes [[buffer(15)]], \
+                 device FusedHistTask* fused_tasks [[buffer(16)]], \
+                 device uint* eval_nodes [[buffer(17)]], \
+                 device uint* fused_state [[buffer(18)]], \
+                 device uint2* node_sync [[buffer(19)]], \
+                 device uchar* node_fused [[buffer(20)]], \
+                 device uchar* node_nz_valid [[buffer(21)]], \
+                 device const long2* sums [[buffer(22)]], \
+                 device const float2* scales [[buffer(23)]], \
+                 constant SplitParams& sp [[buffer(24)]], \
+                 constant uint& fused_max_rows [[buffer(25)]], \
+                 uint block [[threadgroup_position_in_grid]], \
+                 uint tid [[thread_index_in_threadgroup]]) { \
+  threadgroup uint sums_tg[8], bases[2], cat_mask[8], cat_fast[1]; \
+  if (block == 0u && tid == 0u) { \
+    fused_state[0] = 0u; fused_state[1] = 0u; \
+    fused_state[2] = 0u; fused_state[3] = 1u; fused_state[4] = 1u; \
+    fused_state[5] = 0u; fused_state[6] = 1u; fused_state[7] = 1u; \
+  } \
+  PartitionParams pp = ctrl->partition; \
+  uint id; \
+  uint left = partition_two_ended_tile<true, true, n>(data, rows, splits, tasks, segments, cursors, output, \
+                                                    categories, pp, block, tid, sums_tg, bases, cat_mask, cat_fast, \
+                                                    id, bins, bin_splits); \
+  if (left != 0xffffffffu) { \
+    plan_child_histograms_fused(segments[id], id, left, offsets, parents, histogram_tasks, subtraction, \
+                                reinterpret_cast<device atomic_uint*>(&ctrl->histogram_args.x), \
+                                fill_nodes, \
+                                reinterpret_cast<device atomic_uint*>(&ctrl->subtract_args.x), \
+                                fused_tasks, \
+                                reinterpret_cast<device atomic_uint*>(&ctrl->plan_histogram_args.x), \
+                                eval_nodes, \
+                                reinterpret_cast<device atomic_uint*>(&ctrl->evaluate_args.x), \
+                                node_sync, node_fused, node_nz_valid, \
+                                ctrl->histogram, sums, scales, sp, fused_max_rows); \
+  } \
+}
+PARTITION_PLAN_BINS_FUSED(partition_and_plan_bins_fused, 1)
+PARTITION_PLAN_BINS_FUSED(partition_and_plan_bins_fused_4, 4)
+#undef PARTITION_PLAN_BINS_FUSED
 #undef PARTITION_TWO_ENDED_ARGUMENTS
 
 kernel void partition_segment_flags(device const float* data [[buffer(0)]],
