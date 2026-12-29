@@ -16,23 +16,34 @@ inline ulong split_stat_integer_bits_fast(long value) {
     mantissa = magnitude << (52 - exponent);
   } else {
     uint shift = exponent - 52;  // 1..11, so every shift below is defined.
-    mantissa = magnitude >> shift;
-    ulong remainder = magnitude & ((1ul << shift) - 1);
-    ulong halfway = 1ul << (shift - 1);
-    if (remainder > halfway || (remainder == halfway && (mantissa & 1))) ++mantissa;
-    if (mantissa & (1ul << 53)) { mantissa >>= 1; ++exponent; }
+    // Branchless RTNE: mantissa lies in [2^52, 2^53]; adding to (exponent + 1022) << 52
+    // folds the implicit bit and any carry into the exponent without a branch.
+    mantissa = (magnitude + ((1ul << (shift - 1)) - 1ul) + ((magnitude >> shift) & 1ul)) >> shift;
   }
-  return sign | (ulong(exponent + 1023) << 52) | (mantissa & kCoxFraction);
+  return sign | ((ulong(exponent + 1022) << 52) + mantissa);
+}
+
+inline int split_stat_scale_exponent(float scale) {
+  // This is deliberately the original scale decoding operation.
+  uint bits = as_type<uint>(scale), power = (bits >> 23) & 255;
+  return power ? int(power) - 127 : 31 - int(clz(bits & 0x7fffffu)) - 149;
+}
+
+inline ulong split_stat_value_bits_exp(long value, int exponent) {
+  if (!value) return 0;
+  // RN64(int64) has exponent 0..63. A float scale shifts it by at
+  // most 149, so the binary64 result is always finite and normal.
+  return split_stat_integer_bits_fast(value) - (ulong(exponent) << 52);
 }
 
 inline ulong split_stat_value_bits_fast(long value, float scale) {
   if (!value) return 0;
-  // This is deliberately the original scale decoding and scaling operation.
-  uint bits = as_type<uint>(scale), power = (bits >> 23) & 255;
-  int exponent = power ? int(power) - 127 : 31 - int(clz(bits & 0x7fffffu)) - 149;
-  // RN64(int64) has exponent 0..63. A float scale shifts it by at
-  // most 149, so the binary64 result is always finite and normal.
-  return split_stat_integer_bits_fast(value) - (ulong(exponent) << 52);
+  return split_stat_value_bits_exp(value, split_stat_scale_exponent(scale));
+}
+
+inline ulong2 scalar_histogram_sum_exp(long2 value, int2 exponent) {
+  return ulong2(split_stat_value_bits_exp(value.x, exponent.x),
+                split_stat_value_bits_exp(value.y, exponent.y));
 }
 
 inline ulong2 scalar_histogram_sum_fast(long2 value, float2 scale) {

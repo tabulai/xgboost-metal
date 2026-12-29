@@ -69,14 +69,16 @@ inline bool scalar_root_exact(ulong bound, ulong lattice, uint overflow) {
   // bound fits in 53 bits on that lattice, every partial sum is exact.
   return (64 - clz(bound)) - trailing <= 53;
 }
+template <bool NeedG = true>
 inline ScalarRootValues scalar_root_ordered(device const uint* histogram, ScalarRootRange range,
-                                              float2 scale, uint capture, ScalarRootCertificate proof, uint lane) {
-  bool2 exact(scalar_root_exact(proof.bound.x, proof.lattice.x, proof.overflow.x),
-               scalar_root_exact(proof.bound.y, proof.lattice.y, proof.overflow.y));
-  ulong2 sum(split_stat_value_bits(as_type<long>(proof.sum.x), scale.x),
-               split_stat_value_bits(as_type<long>(proof.sum.y), scale.y));
-  ulong2 prefix(split_stat_value_bits(as_type<long>(proof.prefix.x), scale.x),
-                  split_stat_value_bits(as_type<long>(proof.prefix.y), scale.y));
+                                            float2 scale, uint capture, ScalarRootCertificate proof, uint lane) {
+  bool2 exact(!NeedG || scalar_root_exact(proof.bound.x, proof.lattice.x, proof.overflow.x),
+              scalar_root_exact(proof.bound.y, proof.lattice.y, proof.overflow.y));
+  int2 scale_exp(split_stat_scale_exponent(scale.x), split_stat_scale_exponent(scale.y));
+  ulong2 sum(NeedG ? split_stat_value_bits_exp(as_type<long>(proof.sum.x), scale_exp.x) : 0ul,
+             split_stat_value_bits_exp(as_type<long>(proof.sum.y), scale_exp.y));
+  ulong2 prefix(NeedG ? split_stat_value_bits_exp(as_type<long>(proof.prefix.x), scale_exp.x) : 0ul,
+                split_stat_value_bits_exp(as_type<long>(proof.prefix.y), scale_exp.y));
   if (all(exact)) return ScalarRootValues{sum, prefix};
   ulong2 carry = 0;
   for (ulong begin = 0; begin < range.count; begin += 32) {
@@ -88,9 +90,9 @@ inline ScalarRootValues scalar_root_ordered(device const uint* histogram, Scalar
     }
     ulong g, h;
     uint active = min(32ul, range.count - begin);
-    ulong gx = exact.x ? 0 : cox_ordered_warp(split_stat_value_bits(pair.x, scale.x), 0,
+    ulong gx = exact.x ? 0 : cox_ordered_warp(split_stat_value_bits_exp(pair.x, scale_exp.x), 0,
                                              carry.x, lane, active, g);
-    ulong hx = exact.y ? 0 : cox_ordered_warp(split_stat_value_bits(pair.y, scale.y), 0,
+    ulong hx = exact.y ? 0 : cox_ordered_warp(split_stat_value_bits_exp(pair.y, scale_exp.y), 0,
                                              carry.y, lane, active, h);
     if (!exact.x) carry.x = g;
     if (!exact.y) carry.y = h;
@@ -136,15 +138,61 @@ kernel void select_dense_root_split(device const Split* candidates [[buffer(0)]]
   // Quantization bounds each absolute sum below 2^63. Ten common
   // trailing zeros leave at most 53 significant bits in every bin, ordered
   // partial sum and complementary child. The scorer's weight and cover are
-  // then already exact for the root. Other inputs retain the ordered proof.
-  if (numeric && p.padding0) {
+  // then already exact for the root. Otherwise, check an exact dynamic-range
+  // interval around cert.root_{g,h}: per-bin binary64 rounding plus ordered
+  // addition across count bins deviates by at most count * 2^10 (use 2^12),
+  // plus at most 4096 for applied_parent_hessian = c + (s - c). When all
+  // stored float32 outputs agree bit-for-bit across the interval corners,
+  // the ordered binary64 scan is guaranteed to produce identical bits.
+  if ((numeric || result.feature < 0) && p.padding0) {
     auto cert = reinterpret_cast<device const GradCert*>(scales + p.padding0)[p.group];
-    if (!((cert.or_g_lo | cert.or_h_lo) & 1023u)) {
+    if (numeric && !((cert.or_g_lo | cert.or_h_lo) & 1023u)) {
       if (!tid) {
         result.applied_parent_hessian = result.total_h;
         best[0] = result;
       }
       return;
+    }
+    float2 scale = scales[p.group];
+    uint c0 = counts[0];
+    if (c0 <= 1024u && isfinite(scale.x) && isfinite(scale.y) && scale.x >= 0x1p-126f && scale.y >= 0x1p-126f &&
+        isfinite(p.reg_alpha) && isfinite(p.reg_lambda) && p.reg_lambda >= 0.0f &&
+        isfinite(p.max_delta_step)) {
+      long root_g = as_type<long>((ulong(cert.root_g_hi) << 32) | ulong(cert.root_g_lo));
+      long root_h = as_type<long>((ulong(cert.root_h_hi) << 32) | ulong(cert.root_h_lo));
+      bool zero_g = !(cert.or_g_lo | cert.or_g_hi);
+      ulong err_g = zero_g ? 0ul : (ulong(max(c0, 1u)) << 12);
+      ulong err_h = (ulong(max(c0, 1u)) << 12) + (numeric ? 4096ul : 0ul);
+      bool h_ok = root_h > long(err_h) && (ulong(root_h) + err_h) < kCoxSign;
+      ulong abs_g = root_g < 0 ? (0ul - as_type<ulong>(root_g)) : as_type<ulong>(root_g);
+      bool g_ok = zero_g || (abs_g > err_g && (abs_g + err_g) < kCoxSign);
+      if (h_ok && g_ok) {
+        int2 sexp(split_stat_scale_exponent(scale.x), split_stat_scale_exponent(scale.y));
+        ulong ug_lo = split_stat_value_bits_exp(root_g - long(err_g), sexp.x);
+        ulong ug_hi = split_stat_value_bits_exp(root_g + long(err_g), sexp.x);
+        ulong uh_lo = split_stat_value_bits_exp(root_h - long(err_h), sexp.y);
+        ulong uh_hi = split_stat_value_bits_exp(root_h + long(err_h), sexp.y);
+        float fg_lo = cox_float_result(ug_lo), fg_hi = cox_float_result(ug_hi);
+        float fh_lo = cox_float_result(uh_lo), fh_hi = cox_float_result(uh_hi);
+        if (as_type<uint>(fg_lo) == as_type<uint>(fg_hi) &&
+            as_type<uint>(fh_lo) == as_type<uint>(fh_hi)) {
+          // Strict same sign on [g_lo, g_hi] (or exact zero): weight extrema sit at opposite corners.
+          ulong2 c_a = root_g < 0 ? ulong2(ug_lo, uh_lo) : ulong2(ug_hi, uh_lo);
+          ulong2 c_b = root_g < 0 ? ulong2(ug_hi, uh_hi) : ulong2(ug_lo, uh_hi);
+          float w_a = split_parent_weight(c_a, p.reg_alpha, p.reg_lambda, p.max_delta_step, bounds[0]);
+          float w_b = split_parent_weight(c_b, p.reg_alpha, p.reg_lambda, p.max_delta_step, bounds[0]);
+          if (as_type<uint>(w_a) == as_type<uint>(w_b)) {
+            if (!tid) {
+              result.parent_weight = w_a;
+              result.total_g = fg_lo;
+              result.total_h = fh_lo;
+              if (numeric) result.applied_parent_hessian = fh_lo;
+              best[0] = result;
+            }
+            return;
+          }
+        }
+      }
     }
   }
   ScalarRootRange root{0, counts[0], 0}, selected{0, 0, 0};
@@ -189,7 +237,7 @@ kernel void select_dense_root_split(device const Split* candidates [[buffer(0)]]
     auto child = values.prefix;
     if (separate) {
       auto proof = scalar_root_reduce(lane < 8 ? warps[8 + lane] : scalar_root_zero(), lane);
-      child = scalar_root_ordered(histogram, selected, scale, 0, proof, lane).sum;
+      child = scalar_root_ordered<false>(histogram, selected, scale, 0, proof, lane).sum;
     }
     if (!lane) {
       ulong other = cox_add_bits(values.sum.y, child.y ^ kCoxSign);

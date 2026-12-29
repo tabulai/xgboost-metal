@@ -7,6 +7,7 @@ struct CsrRow {
   uint begin, end;
   float get(uint feature) const {
     uint lo = begin, hi = end;
+    if (lo >= hi) return NAN;
     while (hi - lo > 24) {
       uint mid = lo + ((hi - lo) >> 1);
       uint col = col_idx[mid];
@@ -14,7 +15,7 @@ struct CsrRow {
       else if (col > feature) hi = mid;
       else return val[mid];
     }
-    // Short sorted rows fit in a handful of independent vector loads.
+    // Short sorted rows fit in a handful of independent branchless vector loads.
     // Count elements below the target, then verify its exact position.
     uint rank = lo;
     while (hi - lo >= 4) {
@@ -261,8 +262,14 @@ kernel void histogram_csr_root(device const uint* offsets [[buffer(0)]],
   auto g = gradients + ulong(group) * p.rows;
   ulong2 sum(0);
   uint begin = offsets[slot], end = min(offsets[slot + 1], begin + kCsrRootChunk);
-  for (uint i = begin + lane; i < end; i += W)
-    sum += as_type<ulong2>(g[rows[i]]);
+  uint i = begin + lane;
+  for (; i + W < end; i += 2u * W) {
+    uint r0 = rows[i];
+    uint r1 = rows[i + W];
+    sum += as_type<ulong2>(g[r0]);
+    sum += as_type<ulong2>(g[r1]);
+  }
+  if (i < end) sum += as_type<ulong2>(g[rows[i]]);
   if (W == 32) sum = histogram_simd_total<false>(sum);
   else {
     #pragma unroll
@@ -329,10 +336,11 @@ kernel void histogram_csr_rows(device const uint* csr_row_ptr [[buffer(0)]],
   ulong node = ulong(slot) * p.padding1 + target;
   ulong base = node * p.cols * stride * 4;
   ulong2 sum(0);
+  bool implicit_total = (p.tasks & kHistogramImplicitTotal) != 0;
   for (ulong pos = ulong(task.begin) + tid; pos < task.end; pos += 256) {
     uint row = row_ids[pos];
     long2 grad = gradients[ulong(grad_group) * p.rows + row];
-    sum += as_type<ulong2>(grad);
+    if (!implicit_total) sum += as_type<ulong2>(grad);
     uint end = csr_row_ptr[row + 1];
     uint e = csr_row_ptr[row];
     if (p.bins <= 65534 && uint(grad.y) == 0u) {
@@ -369,8 +377,95 @@ kernel void histogram_csr_rows(device const uint* csr_row_ptr [[buffer(0)]],
       else add64(dst + 2, grad.y);
     }
   }
-  if (!(p.tasks & kHistogramImplicitTotal))
+  if (!implicit_total)
     csr_add_tile_total(sum, sums, node_totals, node * 4, tid);
+}
+
+// Wave-2 sparse-clear CSR accumulation: identical to histogram_csr_rows while
+// recording a 256-bit per-(node_slot, feature) dirty-bin bitmap (8 uint words
+// per feature, stride = 8) so histogram_csr_clear_masked clears only non-empty
+// bins instead of zeroing the full built histogram tensor.
+kernel void histogram_csr_rows_masked(device const uint* csr_row_ptr [[buffer(0)]],
+                                      device const uint* csr_col_idx [[buffer(1)]],
+                                      device const ushort* csr_bins [[buffer(2)]],
+                                      device const uint* row_ids [[buffer(3)]],
+                                      device const long2* gradients [[buffer(4)]],
+                                      device const HistTask* tasks [[buffer(5)]],
+                                      device atomic_uint* hist [[buffer(6)]],
+                                      device atomic_uint* node_totals [[buffer(7)]],
+                                      device atomic_uint* bin_mask [[buffer(8)]],
+                                      constant HistParams& p [[buffer(9)]],
+                                      uint2 block [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup uint4 sums[8];
+  HistTask task = tasks[block.x];
+  uint target = block.y;
+  uint grad_group = p.padding1 > 1 ? target : p.group;
+  ulong stride = ulong(p.bins) + 1;
+  uint slot = task.node & kHistogramNodeMask;
+  if (p.tasks & kHistogramPairSlots) slot >>= 1;
+  ulong node = ulong(slot) * p.padding1 + target;
+  ulong base = node * p.cols * stride * 4;
+  ulong mask_base = node * p.cols * 8ul;
+  ulong2 sum(0);
+  bool implicit_total = (p.tasks & kHistogramImplicitTotal) != 0;
+  for (ulong pos = ulong(task.begin) + tid; pos < task.end; pos += 256) {
+    uint row = row_ids[pos];
+    long2 grad = gradients[ulong(grad_group) * p.rows + row];
+    if (!implicit_total) sum += as_type<ulong2>(grad);
+    uint end = csr_row_ptr[row + 1];
+    uint e = csr_row_ptr[row];
+    uint4 bits = as_type<uint4>(grad);
+    for (; e < end; ++e) {
+      uint bin = load_bin(csr_bins, e, p.bins);
+      if (bin == 0xffffffffu) continue;
+      uint col = csr_col_idx[e];
+      auto dst = hist + base + (ulong(col) * stride + bin) * 4;
+      add64(dst, grad.x);
+      if (bits.z == 0u) {
+        if (bits.w) atomic_fetch_add_explicit(dst + 3, bits.w, memory_order_relaxed);
+      } else {
+        add64(dst + 2, grad.y);
+      }
+      if (bin < 256u) {
+        device atomic_uint* mcell = bin_mask + mask_base + ulong(col) * 8ul + (bin >> 5);
+        uint bit = 1u << (bin & 31u);
+        if (!(atomic_load_explicit(mcell, memory_order_relaxed) & bit))
+          atomic_fetch_or_explicit(mcell, bit, memory_order_relaxed);
+      }
+    }
+  }
+  if (!implicit_total)
+    csr_add_tile_total(sum, sums, node_totals, node * 4, tid);
+}
+
+// Wave-2 sparse non-empty CSR histogram clear (32 threads per (col, built_node, target)).
+// Reads the 32-byte 256-bit dirty-bin mask and zeroes only previously touched bins
+// plus the mask itself, skipping empty CSR columns with zero histogram writes.
+kernel void histogram_csr_clear_masked(device uint4* histogram [[buffer(0)]],
+                                       device const uint* fill_nodes [[buffer(1)]],
+                                       device uint* bin_mask [[buffer(2)]],
+                                       constant HistParams& p [[buffer(3)]],
+                                       uint3 block [[threadgroup_position_in_grid]],
+                                       uint lane [[thread_index_in_threadgroup]]) {
+  if (block.x >= p.cols || lane >= 32u) return;
+  uint node = fill_nodes[block.y];
+  if (p.tasks & kHistogramPairSlots) node >>= 1;
+  ulong slice = ulong(node) * max(p.padding1, 1u) + block.z;
+  ulong mask_off = (slice * p.cols + block.x) * 8ul;
+  ulong hist_off = (slice * p.cols + block.x) * (p.bins + 1u);
+  if (lane == 0u && !(p.tasks & kHistogramImplicitTotal))
+    histogram[hist_off + p.bins] = uint4(0);
+  uint word = lane < 8u ? bin_mask[mask_off + lane] : 0u;
+  uint any_set = simd_or(word);
+  if (!any_set) return;
+  if (lane < 8u && word) bin_mask[mask_off + lane] = 0u;
+  uint bit = 1u << lane;
+  uint chunks = min(8u, (p.bins + 31u) >> 5);
+  for (uint c = 0; c < chunks; ++c) {
+    uint m = simd_broadcast(word, ushort(c));
+    if (m & bit) histogram[hist_off + c * 32u + lane] = uint4(0);
+  }
 }
 
 // Threadgroup-cooperative flattened CSR histogram accumulation + exact node-total reduction.
@@ -543,21 +638,47 @@ inline uint partition_csr_tile(device const uint* csr_row_ptr, device const uint
                                device uint* output, device const uint* categories, uint block, uint tid,
                                threadgroup uint* sums, threadgroup uint* bases, uint lookup_rows) {
   PartitionTask task = tasks[block];
+  Split split = splits[task.node];
+  uint feature = uint(split.feature);
+  bool default_left = split.default_left != 0u;
+  bool numeric = split.split_type == 0u;
   uint index = task.begin + tid, row = 0;
   bool valid = index < task.end, left = false;
-  if (valid) {
-    Split split = splits[task.node];
-    row = rows[index];
-    float value;
-    if (Plan && lookup_rows) {
-      CsrIndexedRow r{csr_col_idx, csr_val, lookup_rows, row};
-      value = r.get(uint(split.feature));
-    } else {
-      CsrRow r{csr_col_idx, csr_val, csr_row_ptr[row], csr_row_ptr[row + 1]};
-      value = r.get(uint(split.feature));
+  if (Plan && lookup_rows) {
+    ulong blk_off = ulong(feature >> 7) * 5ul * ulong(lookup_rows);
+    uint word = (feature >> 5) & 3u;
+    uint bit = 1u << (feature & 31u);
+    uint low_mask = bit - 1u;
+    device const uint* blk_base = csr_col_idx + blk_off;
+    device const uint* word_base = blk_base + ulong(word + 1u) * ulong(lookup_rows);
+    if (valid) {
+      row = rows[index];
+      uint bits = word_base[row];
+      if (!(bits & bit)) {
+        left = default_left;
+      } else {
+        uint rank = blk_base[row] + popcount(bits & low_mask);
+        #pragma unroll
+        for (uint j = 0; j < 3; ++j)
+          if (j < word) rank += popcount(blk_base[ulong(j + 1u) * ulong(lookup_rows) + row]);
+        float value = csr_val[rank];
+        left = numeric ? (isnan(value) ? default_left : fp32_less(value, split.threshold))
+                       : split_left(value, split.threshold, split.default_left, split.split_type,
+                                    split.category_begin, split.category_count, categories);
+      }
     }
-    left = split_left(value, split.threshold, split.default_left, split.split_type,
-                      split.category_begin, split.category_count, categories);
+  } else if (valid) {
+    row = rows[index];
+    uint rb = csr_row_ptr[row], re = csr_row_ptr[row + 1];
+    if (rb == re) {
+      left = default_left;
+    } else {
+      CsrRow r{csr_col_idx, csr_val, rb, re};
+      float value = r.get(feature);
+      left = numeric ? (isnan(value) ? default_left : fp32_less(value, split.threshold))
+                     : split_left(value, split.threshold, split.default_left, split.split_type,
+                                  split.category_begin, split.category_count, categories);
+    }
   }
   uint votes = uint(simd_vote::vote_t(simd_ballot(left)));
   return partition_scatter<Plan, 1>(task, segments[task.segment], &row, &votes, cursors, output,
