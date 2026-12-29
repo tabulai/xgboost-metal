@@ -663,13 +663,12 @@ kernel void quantile_category_bounds(device const float* cuts [[buffer(0)]],
   output[feature] = lo < counts[feature] && fp32_equal(column[lo], condition) ? condition : -INFINITY;
 }
 
-inline Pair compute_gradient_pair(device const float* predictions,
-                                  device const float* labels,
-                                  device const float* weights,
-                                  constant GradientParams& p,
-                                  uint row, uint group) {
-  ulong idx = ulong(row) * p.groups + group;
-  float pred = predictions[idx];
+inline Pair compute_gradient_pair_value(float pred,
+                                        device const float* predictions,
+                                        device const float* labels,
+                                        device const float* weights,
+                                        constant GradientParams& p,
+                                        uint row, uint group) {
   float label = labels[ulong(row) * p.label_cols + min(group, p.label_cols - 1)];
   float weight = p.has_weight ? weights[row] : 1.0f;
   float g = pred - label, h = 1.0f;
@@ -708,6 +707,107 @@ inline Pair compute_gradient_pair(device const float* predictions,
     case 10: g = pred * (2 * label - 1) < 1 ? -(2 * label - 1) : 0; h = g == 0 ? 1.0e-16f : 1; break;
   }
   return Pair{g * weight, h * weight};
+}
+
+inline Pair compute_gradient_pair(device const float* predictions,
+                                  device const float* labels,
+                                  device const float* weights,
+                                  constant GradientParams& p,
+                                  uint row, uint group) {
+  float pred = predictions[ulong(row) * p.groups + group];
+  return compute_gradient_pair_value(pred, predictions, labels, weights, p, row, group);
+}
+
+inline float leaf_value_numeric(device const float* data, uint row, uint cols,
+                                device const Node* nodes, uint begin) {
+  uint cur = 0;
+  while (true) {
+    Node n = nodes[begin + cur];
+    if (n.left < 0) return n.leaf;
+    float value = data[ulong(row) * cols + uint(n.feature)];
+    bool left = isnan(value) ? bool(n.default_left) : fp32_less(value, n.threshold);
+    cur = uint(left ? n.left : n.right);
+  }
+}
+
+inline float leaf_value_general(device const float* data, uint row, uint cols,
+                                device const Node* nodes, uint begin,
+                                device const uint* categories) {
+  uint cur = 0;
+  while (true) {
+    Node n = nodes[begin + cur];
+    if (n.left < 0) return n.leaf;
+    float value = data[ulong(row) * cols + uint(n.feature)];
+    bool left;
+    if (isnan(value)) {
+      left = bool(n.default_left);
+    } else if (n.split_type) {
+      bool member = false;
+      if (!fp32_less(value, 0.0f) && value < 16777216.0f) {
+        uint cat = uint(value), lo = 0, hi = n.category_count;
+        while (lo < hi) {
+          uint mid = lo + (hi - lo) / 2;
+          if (categories[n.category_begin + mid] < cat) lo = mid + 1;
+          else hi = mid;
+        }
+        member = lo < n.category_count && categories[n.category_begin + lo] == cat;
+      }
+      left = !member;
+    } else {
+      left = fp32_less(value, n.threshold);
+    }
+    cur = uint(left ? n.left : n.right);
+  }
+}
+
+inline PredictBinNode pack_node_to_bin_node(Node n, device const float* cuts,
+                                            device const uint* cut_counts, uint hist_bins) {
+  if (n.left < 0) return PredictBinNode{0xc0000000u, as_type<uint>(n.leaf)};
+  if (n.split_type || n.feature < 0 || n.right != n.left + 1 || n.left >= 16384)
+    return PredictBinNode{0xe0000000u, 0u};
+  uint feat = uint(n.feature);
+  uint nbins = cut_counts[feat];
+  device const float* col = cuts + ulong(feat) * hist_bins;
+  uint lo = 0, hi = nbins;
+  while (lo < hi) {
+    uint mid = lo + ((hi - lo) >> 1);
+    if (fp32_less(col[mid], n.threshold)) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo + 1 < nbins && fp32_equal(col[lo], n.threshold))
+    return PredictBinNode{(n.default_left ? 0x40000000u : 0u) | (uint(n.left) << 16) | lo, feat};
+  if (feat < 32768u)
+    return PredictBinNode{0x80000000u | (n.default_left ? 0x20000000u : 0u) | (uint(n.left) << 15) | feat,
+                          as_type<uint>(n.threshold)};
+  return PredictBinNode{0xe0000000u, 0u};
+}
+
+template <class NodePtr>
+inline float traverse_predict_bin_nodes(NodePtr nodes, device const ushort* bins,
+                                        device const float* data, uint row, uint rows, uint cols) {
+  uint cur = 0;
+  while (true) {
+    PredictBinNode bn = nodes[cur];
+    uint meta = bn.meta;
+    if (meta == 0xc0000000u) return as_type<float>(bn.data);
+    bool go_left;
+    uint left;
+    if ((meta & 0x80000000u) == 0u) {
+      uint bin = load_bin(bins, ulong(bn.data) * rows + row, 0);
+      go_left = bin == 0xffffffffu ? bool((meta >> 30) & 1u) : bin <= (meta & 0xffffu);
+      left = (meta >> 16) & 0x3fffu;
+    } else if ((meta & 0x40000000u) == 0u) {
+      float value = data[ulong(row) * cols + (meta & 0x7fffu)];
+      go_left = isnan(value) ? bool((meta >> 29) & 1u) : fp32_less(value, as_type<float>(bn.data));
+      left = (meta >> 15) & 0x3fffu;
+    } else {
+      float value = data[ulong(row) * cols + (meta & 0x7fffu)];
+      bool member = !fp32_less(value, 0.0f) && value < 16777216.0f && uint(value) == bn.data;
+      go_left = isnan(value) ? bool((meta >> 29) & 1u) : !member;
+      left = (meta >> 15) & 0x3fffu;
+    }
+    cur = go_left ? left : (left + 1u);
+  }
 }
 
 kernel void gradients(device const float* predictions [[buffer(0)]],
@@ -795,11 +895,15 @@ kernel void quantize_gradients(device const Pair* gradient [[buffer(0)]],
     Pair value = gradient[index];
     float rounded = rint(value.g * scale.x);
     long qg = long(rounded);
-    if (p.flags & kGradientRoundedPlane)
+    float rounded_h = rint(value.h * scale.y);
+    long qh = long(rounded_h);
+    ulong dst = ulong(block.y) * p.rows + row;
+    if (p.flags & kGradientRoundedPairPlane)
+      reinterpret_cast<device float2*>(output + ulong(p.rows) * p.groups)[dst] = float2(rounded, rounded_h);
+    else if (p.flags & kGradientRoundedPlane)
       reinterpret_cast<device float*>(output + ulong(p.rows) * p.groups)[index] = rounded;
-    long qh = long(rint(value.h * scale.y));
     // Group-major layout makes every single-group histogram read contiguous.
-    output[ulong(block.y) * p.rows + row] = long2(qg, qh);
+    output[dst] = long2(qg, qh);
     ulong ug = as_type<ulong>(qg), uh = as_type<ulong>(qh);
     row_sum = ulong2(ug, uh);
     mag_g = qg < 0 ? (0ul - ug) : ug;
@@ -1258,8 +1362,9 @@ kernel void category_sort_blocks(device const uint* histogram [[buffer(0)]],
                                  uint tid [[thread_index_in_threadgroup]]) {
   threadgroup float2 values[256];
   uint bin = block.x * 256 + tid, feature = block.y % p.cols;
+  if (!categorical[feature]) return;
   float weight = INFINITY;
-  if (categorical[feature] && bin < counts[feature]) {
+  if (bin < counts[feature]) {
     auto sum = scalar_histogram_sum(load_hist_int(histogram, (ulong(block.y) * (p.bins + 1) + bin) * 4), scales[p.group]);
     // Regularization applies to whole children. Sort individual bins by -G/H.
     weight = scalar_valid_hessian(sum.y, 0) ? cox_float_result(cox_divide_bits(sum.x ^ kCoxSign, sum.y)) : 0;
@@ -1854,7 +1959,9 @@ inline uint partition_two_ended_tile(device const float* data, device const uint
                                      device const PartitionSegment* segments, device atomic_uint* cursors,
                                      device uint* output, device const uint* categories,
                                      constant PartitionParams& p, uint block, uint tid,
-                                     threadgroup uint* sums, threadgroup uint* bases, thread uint& segment_id,
+                                     threadgroup uint* sums, threadgroup uint* bases,
+                                     threadgroup uint* cat_mask, threadgroup uint* cat_fast,
+                                     thread uint& segment_id,
                                      device const ushort* bins = nullptr,
                                      device const uint* bin_splits = nullptr,
                                      device const uint* codes = nullptr, device uint* ordered = nullptr) {
@@ -1878,6 +1985,23 @@ inline uint partition_two_ended_tile(device const float* data, device const uint
   PartitionSegment segment = segments[task.segment];
   Split split = splits[task.node];
   uint bin_split = Bins ? bin_splits[task.node] : 0xffffffffu;
+  if (split.split_type) {
+    if (tid < 8u) cat_mask[tid] = 0u;
+    if (tid == 0u) cat_fast[0] = 1u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    bool ok = true;
+    for (uint i = tid; i < split.category_count; i += (256u / Rows)) {
+      uint c = categories[split.category_begin + i];
+      if (c < 256u) {
+        atomic_fetch_or_explicit(reinterpret_cast<threadgroup atomic_uint*>(cat_mask + (c >> 5)),
+                                 1u << (c & 31u), memory_order_relaxed);
+      } else {
+        ok = false;
+      }
+    }
+    if (!ok) atomic_store_explicit(reinterpret_cast<threadgroup atomic_uint*>(cat_fast), 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
   uint row[Rows], votes[Rows];
   uint first = warp * (Rows * 32) + lane, count = task.end - task.begin;
   #pragma unroll
@@ -1892,8 +2016,18 @@ inline uint partition_two_ended_tile(device const float* data, device const uint
         left = bin == 0xffffffffu ? bool(split.default_left) : bin <= bin_split;
       } else {
         float v = data[ulong(row[k]) * p.cols + uint(split.feature)];
-        left = split_left(v, split.threshold, split.default_left, split.split_type,
-                          split.category_begin, split.category_count, categories);
+        if (split.split_type && cat_fast[0]) {
+          if (isnan(v)) left = bool(split.default_left);
+          else if (!fp32_less(v, 0.0f) && v < 256.0f) {
+            uint c = uint(v);
+            left = ((cat_mask[c >> 5] >> (c & 31u)) & 1u) == 0u;
+          } else {
+            left = true;
+          }
+        } else {
+          left = split_left(v, split.threshold, split.default_left, split.split_type,
+                            split.category_begin, split.category_count, categories);
+        }
       }
     }
     votes[k] = uint(simd_vote::vote_t(simd_ballot(left)));
@@ -1909,20 +2043,20 @@ inline uint partition_two_ended_tile(device const float* data, device const uint
 kernel void partition_two_ended(PARTITION_TWO_ENDED_ARGUMENTS,
                                 uint block [[threadgroup_position_in_grid]],
                                 uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup uint sums[8], bases[2];
+  threadgroup uint sums[8], bases[2], cat_mask[8], cat_fast[1];
   uint id;
   partition_two_ended_tile<false>(data, rows, splits, tasks, segments, cursors, output, categories,
-                                  p, block, tid, sums, bases, id);
+                                  p, block, tid, sums, bases, cat_mask, cat_fast, id);
 }
 kernel void partition_two_ended_bins(PARTITION_TWO_ENDED_ARGUMENTS,
                                      device const ushort* bins [[buffer(9)]],
                                      device const uint* bin_splits [[buffer(10)]],
                                      uint block [[threadgroup_position_in_grid]],
                                      uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup uint sums[8], bases[2];
+  threadgroup uint sums[8], bases[2], cat_mask[8], cat_fast[1];
   uint id;
   partition_two_ended_tile<true>(data, rows, splits, tasks, segments, cursors, output, categories,
-                                 p, block, tid, sums, bases, id, bins, bin_splits);
+                                 p, block, tid, sums, bases, cat_mask, cat_fast, id, bins, bin_splits);
 }
 kernel void partition_bins_codes(PARTITION_TWO_ENDED_ARGUMENTS,
                                      device const ushort* bins [[buffer(9)]],
@@ -1931,10 +2065,10 @@ kernel void partition_bins_codes(PARTITION_TWO_ENDED_ARGUMENTS,
                                      device uint* ordered [[buffer(12)]],
                                      uint block [[threadgroup_position_in_grid]],
                                      uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup uint sums[8], bases[2];
+  threadgroup uint sums[8], bases[2], cat_mask[8], cat_fast[1];
   uint id;
   partition_two_ended_tile<true>(data, rows, splits, tasks, segments, cursors, output, categories,
-                                 p, block, tid, sums, bases, id, bins, bin_splits, codes, ordered);
+                                 p, block, tid, sums, bases, cat_mask, cat_fast, id, bins, bin_splits, codes, ordered);
 }
 #define PARTITION_PLAN_BINS(name, n) \
 kernel void name(PARTITION_TWO_ENDED_ARGUMENTS, \
@@ -1950,10 +2084,10 @@ kernel void name(PARTITION_TWO_ENDED_ARGUMENTS, \
                                     constant HistogramPlanParams& hp [[buffer(18)]], \
                                     uint block [[threadgroup_position_in_grid]], \
                                     uint tid [[thread_index_in_threadgroup]]) { \
-  threadgroup uint sums[8], bases[2]; \
+  threadgroup uint sums[8], bases[2], cat_mask[8], cat_fast[1]; \
   uint id; \
   uint left = partition_two_ended_tile<true, true, n>(data, rows, splits, tasks, segments, cursors, output, \
-                                                    categories, p, block, tid, sums, bases, id, bins, bin_splits); \
+                                                    categories, p, block, tid, sums, bases, cat_mask, cat_fast, id, bins, bin_splits); \
   if (left != 0xffffffffu) { \
     plan_child_histograms(segments[id], id, left, offsets, parents, histogram_tasks, subtraction, \
                           arguments, fill_nodes, fill_args, hp); \
@@ -2180,10 +2314,9 @@ kernel void predict(device const float* data [[buffer(0)]],
 }
 
 // Coalesced column-major bin prediction for deferred single-round numeric margin
-// updates (one tree per output group, <= 512 nodes cached in 8 KiB TG SRAM).
-// Falls back per node to float comparison on non-cut/clamped thresholds and
-// falls back per threadgroup to the standard traversal for > 512 nodes.
-struct PredictBinsParams { PredictParams p; uint hist_bins; };
+// updates (one tree per output group, compact 8B PredictBinNode TG SRAM cache
+// up to 2048 nodes = 16 KiB, eliminating the 512-node cliff at depth 10).
+// Reuses pre-emitted bin_nodes when available (zero cuts binary searches).
 kernel void predict_bins(device const float* data [[buffer(0)]],
                          device const Node* nodes [[buffer(1)]],
                          device const TreeMeta* trees [[buffer(2)]],
@@ -2197,88 +2330,73 @@ kernel void predict_bins(device const float* data [[buffer(0)]],
                          device const ushort* bins [[buffer(10)]],
                          device const float* cuts [[buffer(11)]],
                          device const uint* cut_counts [[buffer(12)]],
-                         constant PredictBinsParams& bp [[buffer(13)]],
+                         device const PredictBinNode* bin_nodes [[buffer(13)]],
+                         constant PredictBinsParams& bp [[buffer(14)]],
+                         threadgroup PredictBinNode* s_nodes [[threadgroup(0)]],
                          uint2 block [[threadgroup_position_in_grid]],
                          uint tid [[thread_index_in_threadgroup]]) {
   constant PredictParams& p = bp.p;
-  uint hist_bins = bp.hist_bins;
-  threadgroup ushort s_left[512];
-  threadgroup ushort s_right[512];
-  threadgroup int s_feat[512];
-  threadgroup uint s_bcut[512];
-  threadgroup float s_val[512];
+  threadgroup atomic_uint tg_fallback;
   uint group = block.y;
   uint row = block.x * 256u + tid;
   if (group >= p.groups) return;
-  uint match = 0xffffffffu, match_count = 0;
+  if (tid == 0u) atomic_store_explicit(&tg_fallback, 0u, memory_order_relaxed);
+  uint match = 0xffffffffu, match_count = 0u;
   for (uint t = p.tree_begin; t < p.trees; ++t) {
     TreeMeta tm = trees[t];
-    if ((tm.outputs == 1 && tm.group != group) || tm.round < p.begin || tm.round >= p.end) continue;
+    if ((tm.outputs == 1u && tm.group != group) || tm.round < p.begin || tm.round >= p.end) continue;
     match = t;
     ++match_count;
   }
-  if (match_count == 1 && !p.has_tree_weights) {
+  bool use_tg_cache = false;
+  bool use_dev_bin = false;
+  uint tree_begin = 0u;
+  if (match_count == 1u && !p.has_tree_weights) {
     TreeMeta tm = trees[match];
-    if (tm.outputs == 1 && tm.count <= 512) {
-      for (uint i = tid; i < tm.count; i += 256) {
-        Node n = nodes[tm.begin + i];
-        if (n.left < 0) {
-          s_feat[i] = -1;
-          s_val[i] = n.leaf;
-        } else {
-          s_left[i] = ushort(n.left);
-          s_right[i] = ushort(n.right);
-          s_feat[i] = n.feature;
-          s_val[i] = n.threshold;
-          uint k = 0x7fffffffu;
-          if (!n.split_type && n.feature >= 0) {
-            uint nbins = cut_counts[uint(n.feature)];
-            device const float* col = cuts + ulong(uint(n.feature)) * hist_bins;
-            uint lo = 0, hi = nbins;
-            while (lo < hi) {
-              uint mid = lo + ((hi - lo) >> 1);
-              if (fp32_less(col[mid], n.threshold)) lo = mid + 1;
-              else hi = mid;
-            }
-            if (lo + 1 < nbins && fp32_equal(col[lo], n.threshold)) k = lo;
+    tree_begin = tm.begin;
+    if (tm.outputs == 1u && tm.count > 0u) {
+      if (tm.count <= bp.tree_node_cap && tm.count <= 2048u) {
+        use_tg_cache = true;
+        bool bad = false;
+        if (bp.use_bin_nodes) {
+          for (uint i = tid; i < tm.count; i += 256u) {
+            PredictBinNode bn = bin_nodes[tree_begin + i];
+            s_nodes[i] = bn;
+            bad = bad || (bn.meta == 0xe0000000u);
           }
-          s_bcut[i] = (uint(n.default_left != 0) << 31) | k;
-        }
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (row >= p.rows) return;
-      uint cur = 0;
-      while (true) {
-        int feat = s_feat[cur];
-        if (feat < 0) break;
-        uint bcut = s_bcut[cur];
-        uint k = bcut & 0x7fffffffu;
-        bool go_left;
-        if (k != 0x7fffffffu) {
-          uint bin = load_bin(bins, ulong(uint(feat)) * p.rows + row, 0);
-          go_left = bin == 0xffffffffu ? bool(bcut >> 31) : bin <= k;
         } else {
-          float value = data[ulong(row) * p.cols + uint(feat)];
-          go_left = isnan(value) ? bool(bcut >> 31) : fp32_less(value, s_val[cur]);
+          for (uint i = tid; i < tm.count; i += 256u) {
+            PredictBinNode bn = pack_node_to_bin_node(nodes[tree_begin + i], cuts, cut_counts, bp.hist_bins);
+            s_nodes[i] = bn;
+            bad = bad || (bn.meta == 0xe0000000u);
+          }
         }
-        cur = go_left ? uint(s_left[cur]) : uint(s_right[cur]);
+        if (bad) atomic_store_explicit(&tg_fallback, 1u, memory_order_relaxed);
+      } else if (bp.use_bin_nodes == 1u && p.cols < 32768u && tm.count <= 16384u) {
+        use_dev_bin = true;
       }
-      ulong idx = ulong(row) * p.groups + group;
-      float sum = p.has_margin ? base_margin[ulong(row) * p.margin_groups + group] : base_score[group];
-      output[idx] = sum + s_val[cur] * 1.0f;
-      return;
     }
   }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (use_tg_cache && atomic_load_explicit(&tg_fallback, memory_order_relaxed)) use_tg_cache = false;
   if (row >= p.rows) return;
   ulong idx = ulong(row) * p.groups + group;
   float sum = p.has_margin ? base_margin[ulong(row) * p.margin_groups + group] : base_score[group];
+  if (use_tg_cache) {
+    output[idx] = sum + traverse_predict_bin_nodes(s_nodes, bins, data, row, p.rows, p.cols);
+    return;
+  }
+  if (use_dev_bin) {
+    output[idx] = sum + traverse_predict_bin_nodes(bin_nodes + tree_begin, bins, data, row, p.rows, p.cols);
+    return;
+  }
   for (uint t = p.tree_begin; t < p.trees; ++t) {
     TreeMeta tree = trees[t];
-    if ((tree.outputs == 1 && tree.group != group) || tree.round < p.begin || tree.round >= p.end) continue;
+    if ((tree.outputs == 1u && tree.group != group) || tree.round < p.begin || tree.round >= p.end) continue;
     uint node = leaf_index(DenseRow{data + ulong(row) * p.cols}, nodes, tree.begin, categories,
                            p.bin_partition ? category_bounds : nullptr);
-    float leaf = tree.outputs > 1 ? leaf_weights[tree.leaf_begin + ulong(nodes[tree.begin + node].right) * tree.outputs + group]
-                                 : nodes[tree.begin + node].leaf;
+    float leaf = tree.outputs > 1u ? leaf_weights[tree.leaf_begin + ulong(nodes[tree.begin + node].right) * tree.outputs + group]
+                                   : nodes[tree.begin + node].leaf;
     sum += leaf * (p.has_tree_weights ? weights[t] : 1.0f);
   }
   output[idx] = sum;

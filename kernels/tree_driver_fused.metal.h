@@ -134,6 +134,98 @@ inline void tree_driver_fused_prepare(TreeDriverState state,
   zero_args[0] = TreeDriverDispatch{uint(min((bytes + 4095) / 4096, 65535ul)), 1, 1};
 }
 
+// Parallel write of all 15 control/indirect fields into one contiguous
+// 304-byte TreeDriverControlBlock (lanes 0..14 write simultaneously).
+inline void tree_driver_prepare_block(TreeDriverState state,
+                                      device TreeDriverControlBlock* ctrl,
+                                      constant TreeDriverParams& p,
+                                      uint lane,
+                                      bool inline_plan = false,
+                                      uint inline_tiles = 0) {
+  if (lane >= 15u) return;
+  uint nodes = state.error ? 0 : state.frontier_count;
+  uint parents = state.depth ? nodes / 2 : 0;
+  bool depth_fused = (p.control_flags & kTreeDriverFusedEval) && p.padding2 && state.depth >= p.padding2;
+  switch (lane) {
+    case 0: {
+      SplitParams sp = p.split;
+      sp.nodes = nodes;
+      sp.use_parent_sums = uint(state.depth != 0);
+      ctrl->split = sp;
+      break;
+    }
+    case 1: {
+      HistogramPlanParams hp = p.histogram;
+      hp.nodes = nodes;
+      hp.subtract = uint(p.histogram.subtract && parents);
+      ctrl->histogram = hp;
+      break;
+    }
+    case 2: {
+      PartitionParams pp = p.partition;
+      pp.nodes = 2 * parents;
+      if (state.depth != 1) pp.padding &= ~kPartitionIdentityRows;
+      if (inline_plan && !state.error) pp.padding |= kPartitionImplicitTiles;
+      ctrl->partition = pp;
+      break;
+    }
+    case 3:
+      ctrl->parent_count = parents;
+      break;
+    case 4:
+      ctrl->zero_bytes = ulong(nodes) * p.histogram_entries * 16;
+      break;
+    case 5:
+      ctrl->plan_histogram_args = depth_fused ?
+          TreeDriverDispatch{0, 1, 1} : TreeDriverDispatch{(nodes + 63) / 64, 1, 1};
+      break;
+    case 6:
+      ctrl->histogram_args = TreeDriverDispatch{0, 1, 1};
+      break;
+    case 7:
+      ctrl->plan_partition_args = TreeDriverDispatch{
+          p.control_flags & kTreeDriverParallelPlan ? parents : (parents + 63) / 64, 1, 1};
+      break;
+    case 8:
+      ctrl->partition_args = TreeDriverDispatch{(inline_plan && !state.error) ? inline_tiles : 0u, 1, 1};
+      break;
+    case 9:
+      ctrl->partition_scan_args = TreeDriverDispatch{(parents + 63) / 64, 1, 1};
+      break;
+    case 10: {
+      uint features = p.parallel_splits ? p.split.cols : (p.split.cols + 63) / 64;
+      uint level_cap = state.depth < p.max_depth ? (1u << state.depth) : 0u;
+      bool simd_swap = p.padding1 && state.depth > 0 &&
+          (ulong(level_cap) * p.split.cols >= ulong(p.padding1));
+      ctrl->evaluate_args = depth_fused ?
+          TreeDriverDispatch{nodes ? features : 0, 0, 1} :
+          simd_swap ? TreeDriverDispatch{nodes, nodes ? features : 0, 1} :
+                      TreeDriverDispatch{nodes ? features : 0, nodes, 1};
+      break;
+    }
+    case 11:
+      ctrl->select_args = TreeDriverDispatch{
+          p.control_flags & kTreeDriverParallelSelect ? nodes : (nodes + 63) / 64, 1, 1};
+      break;
+    case 12: {
+      bool sub_active = p.histogram.subtract && parents;
+      ctrl->subtract_args = (p.control_flags & kTreeDriverFillBuiltList) ?
+          TreeDriverDispatch{p.split.cols, 0, 1} :
+          TreeDriverDispatch{nodes ? (p.histogram_entries + 255) / 256 : 0,
+                             sub_active ? parents : 0, 1};
+      break;
+    }
+    case 13: {
+      ulong bytes = ulong(nodes) * p.histogram_entries * 16;
+      ctrl->zero_args = TreeDriverDispatch{uint(min((bytes + 4095) / 4096, 65535ul)), 1, 1};
+      break;
+    }
+    case 14:
+      ctrl->cat_evaluate_args = TreeDriverDispatch{nodes ? p.split.padding1 : 0u, nodes, 1};
+      break;
+  }
+}
+
 kernel void tree_driver_init_prepare(device TreeDriverState* state [[buffer(0)]],
     device uint* ids [[buffer(1)]],
     device IntPair* sums [[buffer(2)]],

@@ -11,10 +11,16 @@ kernel void gradient_partial_sums(device const Pair* gradient [[buffer(0)]],
   threadgroup_barrier(mem_flags::mem_threadgroup);
   ulong begin = ulong(block.x) * kGradientRowsPerTile;
   ulong end = min(begin + kGradientRowsPerTile, ulong(p.rows));
-  for (ulong row = begin + lane; row < end; row += 256) {
-    auto value = gradient[row * p.groups + block.y];
-    mass_atomic_bits(mass, as_type<uint>(value.g) & 0x7fffffffu);
-    mass_atomic_bits(mass + kObjectiveMassWords, as_type<uint>(value.h) & 0x7fffffffu);
+  for (uint step = 0; step < kGradientRowsPerTile; step += 256u) {
+    ulong row = begin + step + lane;
+    uint g_bits = 0u, h_bits = 0u;
+    if (row < end) {
+      auto value = gradient[row * p.groups + block.y];
+      g_bits = as_type<uint>(value.g) & 0x7fffffffu;
+      h_bits = as_type<uint>(value.h) & 0x7fffffffu;
+    }
+    mass_simd_add(mass, g_bits);
+    mass_simd_add(mass + kObjectiveMassWords, h_bits);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   ulong tiles = (ulong(p.rows) + kGradientRowsPerTile - 1) / kGradientRowsPerTile;
@@ -32,22 +38,394 @@ kernel void gradients_and_partial_sums(device const float* predictions [[buffer(
                                        uint2 block [[threadgroup_position_in_grid]],
                                        uint lane [[thread_index_in_threadgroup]]) {
   threadgroup atomic_uint mass[kGradientPartialWords];
-  if (lane < kGradientPartialWords) atomic_store_explicit(mass + lane, 0, memory_order_relaxed);
+  bool unit_h = (p.objective == 0u || p.objective == kSquaredLog1p) && !p.has_weight;
+  if (lane < (unit_h ? kObjectiveMassWords : kGradientPartialWords))
+    atomic_store_explicit(mass + lane, 0, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   ulong begin = ulong(block.x) * kGradientRowsPerTile;
   ulong end = min(begin + kGradientRowsPerTile, ulong(p.rows));
   uint group = block.y;
-  for (ulong row = begin + lane; row < end; row += 256) {
-    Pair value = compute_gradient_pair(predictions, labels, weights, p, uint(row), group);
-    output[row * p.groups + group] = value;
-    mass_atomic_bits(mass, as_type<uint>(value.g) & 0x7fffffffu);
-    mass_atomic_bits(mass + kObjectiveMassWords, as_type<uint>(value.h) & 0x7fffffffu);
+  for (uint step = 0; step < kGradientRowsPerTile; step += 256u) {
+    ulong row = begin + step + lane;
+    uint g_bits = 0u, h_bits = 0u;
+    if (row < end) {
+      Pair value = compute_gradient_pair(predictions, labels, weights, p, uint(row), group);
+      output[row * p.groups + group] = value;
+      g_bits = as_type<uint>(value.g) & 0x7fffffffu;
+      if (!unit_h) h_bits = as_type<uint>(value.h) & 0x7fffffffu;
+    }
+    mass_simd_add(mass, g_bits);
+    if (!unit_h) mass_simd_add(mass + kObjectiveMassWords, h_bits);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   ulong tiles = (ulong(p.rows) + kGradientRowsPerTile - 1) / kGradientRowsPerTile;
   ulong offset = (ulong(group) * tiles + block.x) * kGradientPartialWords;
-  if (lane < kGradientPartialWords)
-    partial[offset + lane] = atomic_load_explicit(mass + lane, memory_order_relaxed);
+  if (lane < kGradientPartialWords) {
+    uint out_word;
+    if (unit_h && lane >= kObjectiveMassWords) {
+      uint tile_rows = uint(end - begin);
+      out_word = (lane == kObjectiveMassWords + 4u) ? (tile_rows << 21) : 0u;
+    } else {
+      out_word = atomic_load_explicit(mass + lane, memory_order_relaxed);
+    }
+    partial[offset + lane] = out_word;
+  }
+}
+
+// Fused softmax gradients + exact per-class partial sums.
+// Uses compact non-unrolled loops (matching gradients_softmax register footprint)
+// to avoid register spill across survival_exp and mass_simd_add.
+template <uint MaxK>
+inline void gradients_softmax_and_partial_sums_body(device const float* predictions,
+                                                    device const float* labels,
+                                                    device const float* weights,
+                                                    device Pair* output,
+                                                    device uint* partial,
+                                                    constant GradientParams& p,
+                                                    uint block, uint lane,
+                                                    threadgroup atomic_uint* mass) {
+  uint groups = p.groups;
+  uint total_words = groups * kGradientPartialWords;
+  for (uint i = lane; i < total_words; i += 256u)
+    atomic_store_explicit(mass + i, 0, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  ulong begin = ulong(block) * kGradientRowsPerTile;
+  ulong end = min(begin + kGradientRowsPerTile, ulong(p.rows));
+  uint label_cols = p.label_cols;
+  for (uint step = 0; step < kGradientRowsPerTile; step += 256u) {
+    ulong row = begin + step + lane;
+    bool valid = row < end;
+    float exps[MaxK];
+    float d = 1.0f;
+    float weight = 1.0f;
+    if (valid) {
+      ulong base = row * groups;
+      float max_value = -INFINITY;
+      for (uint k = 0; k < groups; ++k) max_value = max(max_value, predictions[base + k]);
+      float2 denom = 0;
+      for (uint k = 0; k < groups; ++k) {
+        float e = extended_result(survival_exp(sr(predictions[base + k] - max_value)));
+        exps[k] = e;
+        denom = accurate_add(denom, float2(e, 0));
+      }
+      d = denom.x + denom.y;
+      weight = p.has_weight ? weights[row] : 1.0f;
+    }
+    for (uint k = 0; k < groups; ++k) {
+      uint g_bits = 0u, h_bits = 0u;
+      if (valid) {
+        float label = labels[row * label_cols + min(k, label_cols - 1u)];
+        float prob = exps[k] / d;
+        float g = prob - float(uint(label) == k);
+        Pair pair{g * weight, max(fabs(g) * weight, 1.0e-16f)};
+        output[row * groups + k] = pair;
+        g_bits = as_type<uint>(pair.g) & 0x7fffffffu;
+        h_bits = as_type<uint>(pair.h) & 0x7fffffffu;
+      }
+      mass_simd_add(mass + k * kGradientPartialWords, g_bits);
+      mass_simd_add(mass + k * kGradientPartialWords + kObjectiveMassWords, h_bits);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  ulong tiles = (ulong(p.rows) + kGradientRowsPerTile - 1) / kGradientRowsPerTile;
+  for (uint i = lane; i < total_words; i += 256u) {
+    uint k = i / kGradientPartialWords;
+    uint w = i - k * kGradientPartialWords;
+    partial[(ulong(k) * tiles + block) * kGradientPartialWords + w] =
+        atomic_load_explicit(mass + i, memory_order_relaxed);
+  }
+}
+
+kernel void gradients_softmax_and_partial_sums_8(device const float* predictions [[buffer(0)]],
+                                                 device const float* labels [[buffer(1)]],
+                                                 device const float* weights [[buffer(2)]],
+                                                 device Pair* output [[buffer(3)]],
+                                                 device uint* partial [[buffer(4)]],
+                                                 constant GradientParams& p [[buffer(5)]],
+                                                 uint block [[threadgroup_position_in_grid]],
+                                                 uint lane [[thread_index_in_threadgroup]]) {
+  threadgroup atomic_uint mass[8 * kGradientPartialWords];
+  gradients_softmax_and_partial_sums_body<8>(predictions, labels, weights, output, partial, p, block, lane, mass);
+}
+
+kernel void gradients_softmax_and_partial_sums_16(device const float* predictions [[buffer(0)]],
+                                                  device const float* labels [[buffer(1)]],
+                                                  device const float* weights [[buffer(2)]],
+                                                  device Pair* output [[buffer(3)]],
+                                                  device uint* partial [[buffer(4)]],
+                                                  constant GradientParams& p [[buffer(5)]],
+                                                  uint block [[threadgroup_position_in_grid]],
+                                                  uint lane [[thread_index_in_threadgroup]]) {
+  threadgroup atomic_uint mass[16 * kGradientPartialWords];
+  gradients_softmax_and_partial_sums_body<16>(predictions, labels, weights, output, partial, p, block, lane, mass);
+}
+
+kernel void gradients_softmax_and_partial_sums(device const float* predictions [[buffer(0)]],
+                                               device const float* labels [[buffer(1)]],
+                                               device const float* weights [[buffer(2)]],
+                                               device Pair* output [[buffer(3)]],
+                                               device uint* partial [[buffer(4)]],
+                                               constant GradientParams& p [[buffer(5)]],
+                                               uint block [[threadgroup_position_in_grid]],
+                                               uint lane [[thread_index_in_threadgroup]]) {
+  threadgroup atomic_uint mass[32 * kGradientPartialWords];
+  gradients_softmax_and_partial_sums_body<32>(predictions, labels, weights, output, partial, p, block, lane, mass);
+}
+
+// Fused deferred single-tree bin prediction + single-group gradients + partial sums.
+// Uses compact 8B PredictBinNode TG SRAM cache (up to 2048 nodes = 16 KiB)
+// and eliminates the DRAM round-trip of next_prediction.
+kernel void predict_bins_and_gradients_partial_sums(
+    device const float* data [[buffer(0)]],
+    device const Node* nodes [[buffer(1)]],
+    device const TreeMeta* trees [[buffer(2)]],
+    device const float* base_score [[buffer(3)]],
+    device const float* base_margin [[buffer(4)]],
+    device float* next_prediction [[buffer(5)]],
+    device const ushort* bins [[buffer(6)]],
+    device const float* cuts [[buffer(7)]],
+    device const uint* cut_counts [[buffer(8)]],
+    device const PredictBinNode* bin_nodes [[buffer(9)]],
+    device const float* labels [[buffer(10)]],
+    device const float* weights [[buffer(11)]],
+    device Pair* output [[buffer(12)]],
+    device uint* partial [[buffer(13)]],
+    device const uint* categories [[buffer(14)]],
+    constant PredictGradParams& pg [[buffer(15)]],
+    threadgroup PredictBinNode* s_nodes [[threadgroup(0)]],
+    uint block [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]) {
+  constant PredictParams& pp = pg.pred;
+  constant GradientParams& gp = pg.grad;
+  threadgroup atomic_uint mass[kGradientPartialWords];
+  threadgroup atomic_uint tg_fallback;
+  bool unit_h = (gp.objective == 0u || gp.objective == kSquaredLog1p) && !gp.has_weight;
+  if (lane < (unit_h ? kObjectiveMassWords : kGradientPartialWords))
+    atomic_store_explicit(mass + lane, 0, memory_order_relaxed);
+  if (lane == 0u) atomic_store_explicit(&tg_fallback, 0u, memory_order_relaxed);
+  uint match = 0xffffffffu, match_count = 0u;
+  for (uint t = pp.tree_begin; t < pp.trees; ++t) {
+    TreeMeta tm = trees[t];
+    if ((tm.outputs == 1u && tm.group != 0u) || tm.round < pp.begin || tm.round >= pp.end) continue;
+    match = t;
+    ++match_count;
+  }
+  bool use_tg_cache = false;
+  bool use_dev_bin = false;
+  uint tree_begin = 0u, tree_count = 0u;
+  if (match_count == 1u && !pp.has_tree_weights) {
+    TreeMeta tm = trees[match];
+    tree_begin = tm.begin;
+    tree_count = tm.count;
+    if (tm.outputs == 1u && tree_count > 0u) {
+      if (tree_count <= pg.tree_node_cap && tree_count <= 2048u) {
+        use_tg_cache = true;
+        bool bad = false;
+        if (pg.use_bin_nodes) {
+          for (uint i = lane; i < tree_count; i += 256u) {
+            PredictBinNode bn = bin_nodes[tree_begin + i];
+            s_nodes[i] = bn;
+            bad = bad || (bn.meta == 0xe0000000u);
+          }
+        } else {
+          for (uint i = lane; i < tree_count; i += 256u) {
+            PredictBinNode bn = pack_node_to_bin_node(nodes[tree_begin + i], cuts, cut_counts, pg.hist_bins);
+            s_nodes[i] = bn;
+            bad = bad || (bn.meta == 0xe0000000u);
+          }
+        }
+        if (bad) atomic_store_explicit(&tg_fallback, 1u, memory_order_relaxed);
+      } else if (pg.use_bin_nodes == 1u && pp.cols < 32768u && tree_count <= 16384u) {
+        use_dev_bin = true;
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (use_tg_cache && atomic_load_explicit(&tg_fallback, memory_order_relaxed)) use_tg_cache = false;
+  ulong begin = ulong(block) * kGradientRowsPerTile;
+  ulong end = min(begin + kGradientRowsPerTile, ulong(gp.rows));
+  for (uint step = 0; step < kGradientRowsPerTile; step += 256u) {
+    ulong row = begin + step + lane;
+    uint g_bits = 0u, h_bits = 0u;
+    if (row < end) {
+      float pred = pp.has_margin ? base_margin[row] : base_score[0];
+      if (use_tg_cache) {
+        pred += traverse_predict_bin_nodes(s_nodes, bins, data, uint(row), pp.rows, pp.cols);
+      } else if (use_dev_bin) {
+        pred += traverse_predict_bin_nodes(bin_nodes + tree_begin, bins, data, uint(row), pp.rows, pp.cols);
+      } else if (match_count == 1u && tree_count > 0u) {
+        pred += leaf_value_general(data, uint(row), pp.cols, nodes, tree_begin, categories);
+      } else if (match_count > 1u) {
+        for (uint t = pp.tree_begin; t < pp.trees; ++t) {
+          TreeMeta tm = trees[t];
+          if ((tm.outputs == 1u && tm.group != 0u) || tm.round < pp.begin || tm.round >= pp.end) continue;
+          pred += leaf_value_general(data, uint(row), pp.cols, nodes, tm.begin, categories);
+        }
+      }
+      next_prediction[row] = pred;
+      Pair value = compute_gradient_pair_value(pred, next_prediction, labels, weights, gp, uint(row), 0u);
+      output[row] = value;
+      g_bits = as_type<uint>(value.g) & 0x7fffffffu;
+      if (!unit_h) h_bits = as_type<uint>(value.h) & 0x7fffffffu;
+    }
+    mass_simd_add(mass, g_bits);
+    if (!unit_h) mass_simd_add(mass + kObjectiveMassWords, h_bits);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  ulong offset = ulong(block) * kGradientPartialWords;
+  if (lane < kGradientPartialWords) {
+    uint out_word;
+    if (unit_h && lane >= kObjectiveMassWords) {
+      uint tile_rows = uint(end - begin);
+      out_word = (lane == kObjectiveMassWords + 4u) ? (tile_rows << 21) : 0u;
+    } else {
+      out_word = atomic_load_explicit(mass + lane, memory_order_relaxed);
+    }
+    partial[offset + lane] = out_word;
+  }
+}
+
+// Fused deferred multiclass bin prediction + softmax gradients + partial sums
+// (zero-spill unrolled single-buffer specializations for MaxK = 8 and 16).
+template <uint MaxK>
+inline void predict_bins_and_gradients_softmax_partial_sums_body(
+    device const float* data, device const Node* nodes, device const TreeMeta* trees,
+    device const float* base_score, device const float* base_margin,
+    device float* next_prediction, device const ushort* bins,
+    device const float* cuts, device const uint* cut_counts,
+    device const PredictBinNode* bin_nodes, device const float* labels,
+    device const float* weights, device Pair* output, device uint* partial,
+    constant PredictGradParams& pg, threadgroup PredictBinNode* s_nodes,
+    uint block, uint lane, threadgroup atomic_uint* mass, threadgroup uint* tree_ok) {
+  constant PredictParams& pp = pg.pred;
+  constant GradientParams& gp = pg.grad;
+  uint groups = gp.groups;
+  uint cap = pg.tree_node_cap;
+  uint total_words = groups * kGradientPartialWords;
+  for (uint i = lane; i < total_words; i += 256u)
+    atomic_store_explicit(mass + i, 0, memory_order_relaxed);
+  if (lane < groups) {
+    uint t = pp.tree_begin + lane;
+    bool ok = false;
+    if (t < pp.trees) {
+      TreeMeta tm = trees[t];
+      ok = tm.outputs == 1u && tm.group == lane && tm.round >= pp.begin && tm.round < pp.end &&
+           tm.count > 0u && tm.count <= cap;
+    }
+    tree_ok[lane] = uint(ok);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint total_nodes = groups * cap;
+  for (uint idx = lane; idx < total_nodes; idx += 256u) {
+    uint k = idx / cap;
+    uint i = idx - k * cap;
+    if (tree_ok[k]) {
+      TreeMeta tm = trees[pp.tree_begin + k];
+      if (i < tm.count) {
+        PredictBinNode bn = pg.use_bin_nodes ? bin_nodes[tm.begin + i] :
+            pack_node_to_bin_node(nodes[tm.begin + i], cuts, cut_counts, pg.hist_bins);
+        s_nodes[idx] = bn;
+        if (bn.meta == 0xe0000000u)
+          atomic_store_explicit(reinterpret_cast<threadgroup atomic_uint*>(tree_ok + k), 0u, memory_order_relaxed);
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  ulong begin = ulong(block) * kGradientRowsPerTile;
+  ulong end = min(begin + kGradientRowsPerTile, ulong(gp.rows));
+  uint label_cols = gp.label_cols;
+  for (uint step = 0; step < kGradientRowsPerTile; step += 256u) {
+    ulong row = begin + step + lane;
+    bool valid = row < end;
+    float buf[MaxK];
+    float d = 1.0f;
+    float weight = 1.0f;
+    if (valid) {
+      ulong base = row * groups;
+      float max_value = -INFINITY;
+      for (uint k = 0; k < groups; ++k) {
+        float pval = pp.has_margin ? base_margin[row * pp.margin_groups + k] : base_score[k];
+        if (tree_ok[k]) {
+          pval += traverse_predict_bin_nodes(s_nodes + k * cap, bins, data, uint(row), pp.rows, pp.cols);
+        } else {
+          for (uint t = pp.tree_begin; t < pp.trees; ++t) {
+            TreeMeta tm = trees[t];
+            if ((tm.outputs == 1u && tm.group != k) || tm.round < pp.begin || tm.round >= pp.end) continue;
+            pval += leaf_value_numeric(data, uint(row), pp.cols, nodes, tm.begin);
+          }
+        }
+        next_prediction[base + k] = pval;
+        buf[k] = pval;
+        max_value = max(max_value, pval);
+      }
+      float2 denom = 0;
+      for (uint k = 0; k < groups; ++k) {
+        float e = extended_result(survival_exp(sr(buf[k] - max_value)));
+        buf[k] = e;
+        denom = accurate_add(denom, float2(e, 0));
+      }
+      d = denom.x + denom.y;
+      weight = gp.has_weight ? weights[row] : 1.0f;
+    }
+    for (uint k = 0; k < groups; ++k) {
+      uint g_bits = 0u, h_bits = 0u;
+      if (valid) {
+        float label = labels[row * label_cols + min(k, label_cols - 1u)];
+        float prob = buf[k] / d;
+        float g = prob - float(uint(label) == k);
+        Pair pair{g * weight, max(fabs(g) * weight, 1.0e-16f)};
+        output[row * groups + k] = pair;
+        g_bits = as_type<uint>(pair.g) & 0x7fffffffu;
+        h_bits = as_type<uint>(pair.h) & 0x7fffffffu;
+      }
+      mass_simd_add(mass + k * kGradientPartialWords, g_bits);
+      mass_simd_add(mass + k * kGradientPartialWords + kObjectiveMassWords, h_bits);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  ulong tiles = (ulong(gp.rows) + kGradientRowsPerTile - 1) / kGradientRowsPerTile;
+  for (uint i = lane; i < total_words; i += 256u) {
+    uint k = i / kGradientPartialWords;
+    uint w = i - k * kGradientPartialWords;
+    partial[(ulong(k) * tiles + block) * kGradientPartialWords + w] =
+        atomic_load_explicit(mass + i, memory_order_relaxed);
+  }
+}
+
+kernel void predict_bins_and_gradients_softmax_partial_sums_8(
+    device const float* data [[buffer(0)]], device const Node* nodes [[buffer(1)]],
+    device const TreeMeta* trees [[buffer(2)]], device const float* base_score [[buffer(3)]],
+    device const float* base_margin [[buffer(4)]], device float* next_prediction [[buffer(5)]],
+    device const ushort* bins [[buffer(6)]], device const float* cuts [[buffer(7)]],
+    device const uint* cut_counts [[buffer(8)]], device const PredictBinNode* bin_nodes [[buffer(9)]],
+    device const float* labels [[buffer(10)]], device const float* weights [[buffer(11)]],
+    device Pair* output [[buffer(12)]], device uint* partial [[buffer(13)]],
+    constant PredictGradParams& pg [[buffer(14)]],
+    threadgroup PredictBinNode* s_nodes [[threadgroup(0)]],
+    uint block [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+  threadgroup atomic_uint mass[8 * kGradientPartialWords];
+  threadgroup uint tree_ok[8];
+  predict_bins_and_gradients_softmax_partial_sums_body<8>(
+      data, nodes, trees, base_score, base_margin, next_prediction, bins, cuts, cut_counts,
+      bin_nodes, labels, weights, output, partial, pg, s_nodes, block, lane, mass, tree_ok);
+}
+
+kernel void predict_bins_and_gradients_softmax_partial_sums(
+    device const float* data [[buffer(0)]], device const Node* nodes [[buffer(1)]],
+    device const TreeMeta* trees [[buffer(2)]], device const float* base_score [[buffer(3)]],
+    device const float* base_margin [[buffer(4)]], device float* next_prediction [[buffer(5)]],
+    device const ushort* bins [[buffer(6)]], device const float* cuts [[buffer(7)]],
+    device const uint* cut_counts [[buffer(8)]], device const PredictBinNode* bin_nodes [[buffer(9)]],
+    device const float* labels [[buffer(10)]], device const float* weights [[buffer(11)]],
+    device Pair* output [[buffer(12)]], device uint* partial [[buffer(13)]],
+    constant PredictGradParams& pg [[buffer(14)]],
+    threadgroup PredictBinNode* s_nodes [[threadgroup(0)]],
+    uint block [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+  threadgroup atomic_uint mass[16 * kGradientPartialWords];
+  threadgroup uint tree_ok[16];
+  predict_bins_and_gradients_softmax_partial_sums_body<16>(
+      data, nodes, trees, base_score, base_margin, next_prediction, bins, cuts, cut_counts,
+      bin_nodes, labels, weights, output, partial, pg, s_nodes, block, lane, mass, tree_ok);
 }
 
 kernel void gradient_scales(device const uint* partial [[buffer(0)]],
@@ -90,8 +468,11 @@ kernel void gradient_scales(device const uint* partial [[buffer(0)]],
     // at most rows/2, keeping every partial signed sum strictly below 2^63.
     reinterpret_cast<device float*>(scales)[block.y * 2 + block.x] =
         as_type<float>(uint(62 - exponent + 127) << 23);
-    if (block.x == 0)
+    if (block.x == 0) {
+      uint rounded_kind = (p.flags & kGradientRoundedPairPlane) ? 2u :
+                          uint(bool(p.flags & kGradientRoundedPlane));
       reinterpret_cast<device GradCert*>(scales + p.groups)[block.y] =
-          GradCert{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, uint(bool(p.flags & kGradientRoundedPlane)), 0, 0, 0, 0, 0};
+          GradCert{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, rounded_kind, 0, 0, 0, 0, 0};
+    }
   }
 }

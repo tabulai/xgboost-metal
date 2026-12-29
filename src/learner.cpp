@@ -483,10 +483,14 @@ Buffer Learner::encode_deferred_prediction(DeferredPrediction& deferred, Command
                                      deferred.output, b[5], b[6], b[7], b[8]},
                      deferred.params, {div_up(deferred.params.rows, 256), deferred.params.groups, 1});
   else if (deferred.bins) {
-    struct PredictBinsParams { PredictParams p; u32 hist_bins; } bp{deferred.params, deferred.hist_bins};
+    u32 cap = std::min<u32>(deferred.tree_node_cap ? deferred.tree_node_cap : 2048u, 2048u);
+    u32 bin_mode = deferred.bin_nodes ? (b[5].native() != b[2].native() ? 2u : 1u) : 0u;
+    PredictBinsParams bp{deferred.params, deferred.hist_bins, bin_mode, cap};
+    std::size_t tg_bytes = std::max<std::size_t>(16u, ((std::size_t(cap) * sizeof(PredictBinNode) + 15u) & ~std::size_t{15u}));
     command.dispatch("predict_bins", {b[0], b[1], b[2], b[3], b[4], deferred.output, b[5], b[6], b[7], b[8],
-                                      deferred.bins, deferred.cuts, deferred.cut_counts},
-                     bp, {div_up(deferred.params.rows, 256), deferred.params.groups, 1}, {256, 1, 1});
+                                      deferred.bins, deferred.cuts, deferred.cut_counts,
+                                      deferred.bin_nodes ? deferred.bin_nodes : b[1]},
+                     bp, {div_up(deferred.params.rows, 256), deferred.params.groups, 1}, {256, 1, 1}, tg_bytes);
   }
   else
     command.dispatch("predict", {b[0], b[1], b[2], b[3], b[4], deferred.output, b[5], b[6], b[7], b[8]},
@@ -1387,13 +1391,14 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
   auto ct_param = integer("metal_concurrent_trees", 1);
   bool async = defer_prediction && !fuse_update && async_depth && groups == 1 &&
                number("colsample_bylevel", 1) == 1 && number("colsample_bynode", 1) == 1;
+  u32 multi_depth_cap = data.cols <= 64 ? 12u : data.cols <= 128 ? 10u : 8u;
   bool async_multi = defer_prediction && async_depth && groups > 1 &&
                      number("colsample_bylevel", 1) == 1 && number("colsample_bynode", 1) == 1 &&
                      integer("metal_batch_trees", 1) != 0 && ct_param != 0 &&
                      data.rows >= 16384 && integer("metal_gpu_tree", 1) != 0 &&
                      str("grow_policy", "depthwise") != "lossguide" &&
                      integer("max_leaves", 0) == 0 &&
-                     req_depth >= 2 && req_depth <= (data.cols <= 128 ? 10u : 6u) &&
+                     req_depth >= 2 && req_depth <= multi_depth_cap &&
                      data.histogram_bins <= 256 &&
                      integer("metal_partition_scan", 1) != 0 &&
                      integer("metal_fused_partition", 1) != 0 &&
@@ -1478,7 +1483,9 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
   Buffer value_gradient;
   if (custom_value_gradient) value_gradient = custom_pairs(*custom_value_gradient, custom_value_hessian, groups);
   // The first root can consume scratch gradients before one shared wait.
-  bool coalesce_prologue = linear_round || (fused_prologue && integer("metal_coalesce_encoders", 0));
+  bool default_coalesce_prologue = data.rows >= 8192 && data.quantized_dense && req_depth <= 6 && !data.is_sparse();
+  bool coalesce_prologue = linear_round ||
+                           (fused_prologue && integer("metal_coalesce_encoders", default_coalesce_prologue ? 1 : 0));
   auto label = fuse_update ? "gradients and update" : fuse_gradient_root ? "gradients and root split" : "gradients";
   auto owned_command = std::make_unique<Command>(label, coalesce_prologue,
                                                  fused_prologue && integer("metal_compute_fill", 0));
@@ -1490,28 +1497,89 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
   }
   // Draw the mask before sampling rows, as in the separate prediction.
   u32 dropout_trees = dropout_round ? encode_dropout_prediction(command, data, prediction) : 0;
-  if (pending.cache) {
-    prediction = encode_deferred_prediction(*pending.cache->deferred, command);
-    consumed_prediction = true;
-  }
   bool fused_grad_partial = !custom_gradient && !is_linear() && !is_tree_update() && !sampling &&
                             objective() <= 10 && groups == 1 && gradient_groups == 1 && data.rows >= 4096;
+  bool fused_softmax_partial = !custom_gradient && !is_linear() && !is_tree_update() && !sampling &&
+                               (objective() == 3 || objective() == 4) && groups > 1 && groups <= 32 &&
+                               gradient_groups == groups && data.rows >= 4096;
+  bool fuse_pred_grad_single = pending.cache && pending.cache->deferred->bins && fused_grad_partial;
+  bool fuse_pred_grad_softmax = pending.cache && pending.cache->deferred->bins && fused_softmax_partial &&
+                                groups <= 16 && pending.cache->deferred->tree_node_cap > 0 &&
+                                static_cast<std::size_t>(groups) * pending.cache->deferred->tree_node_cap <= 2048u &&
+                                integer("metal_fuse_predict_softmax", 1) != 0;
   Buffer fused_partial;
-  if (fused_grad_partial) {
+  if (fuse_pred_grad_single) {
+    auto& def = *pending.cache->deferred;
+    if (!def.output)
+      def.output = Buffer(checked_product(checked_product(def.params.rows, def.params.groups), sizeof(float)));
+    prediction = def.output;
+    consumed_prediction = true;
     fused_partial = scratch(round_buffers_.partial,
                             checked_product(div_up(data.rows, kGradientRowsPerTile),
                                             kGradientPartialWords * sizeof(u32)));
-    command.dispatch("gradients_and_partial_sums",
-                     {prediction, data.labels, data.weights, gradient, fused_partial}, p,
-                     {div_up(data.rows, kGradientRowsPerTile), 1, 1}, {256, 1, 1});
-  } else if (!custom_gradient) {
-    if (objective() == 11 || objective() == 12) smooth_gradients(command, data, prediction, gradient, p);
-    else if (objective() == 13 || objective() == 14) distribution_gradients(command, data, prediction, gradient, p);
-    else if (objective() == 15 || objective() == 16) survival_gradients(command, data, prediction, gradient, p);
-    else if (is_ranking(objective())) ranking_gradients(command, data, prediction, gradient, p, iteration);
-    else if ((objective() == 3 || objective() == 4) && groups > 1 && groups <= 32)
-      command.dispatch("gradients_softmax", {prediction, data.labels, data.weights, gradient}, p, {div_up(data.rows, 256), 1, 1});
-    else command.dispatch("gradients", {prediction, data.labels, data.weights, gradient}, p, {div_up(data.rows, 256), groups, 1});
+    auto const& b = def.inputs;
+    u32 cap = std::min<u32>(def.tree_node_cap ? def.tree_node_cap : 2048u, 2048u);
+    bool has_cat = std::any_of(data.categorical.as<std::uint8_t>(),
+                               data.categorical.as<std::uint8_t>() + data.cols,
+                               [](auto t) { return t != 0; });
+    u32 bin_mode = def.bin_nodes ? (has_cat ? 2u : 1u) : 0u;
+    PredictGradParams pg{def.params, p, def.hist_bins, bin_mode, cap, 0};
+    std::size_t tg_bytes = std::max<std::size_t>(16u, ((std::size_t(cap) * sizeof(PredictBinNode) + 15u) & ~std::size_t{15u}));
+    command.dispatch("predict_bins_and_gradients_partial_sums",
+                     {b[0], b[1], b[2], b[3], b[4], def.output, def.bins, def.cuts, def.cut_counts,
+                      def.bin_nodes ? def.bin_nodes : b[1], data.labels, data.weights, gradient, fused_partial,
+                      b[5]},
+                     pg, {div_up(data.rows, kGradientRowsPerTile), 1, 1}, {256, 1, 1}, tg_bytes);
+  } else if (fuse_pred_grad_softmax) {
+    auto& def = *pending.cache->deferred;
+    if (!def.output)
+      def.output = Buffer(checked_product(checked_product(def.params.rows, def.params.groups), sizeof(float)));
+    prediction = def.output;
+    consumed_prediction = true;
+    fused_partial = scratch(round_buffers_.partial,
+                            checked_product(checked_product(div_up(data.rows, kGradientRowsPerTile), groups),
+                                            kGradientPartialWords * sizeof(u32)));
+    auto const& b = def.inputs;
+    u32 cap = def.tree_node_cap;
+    PredictGradParams pg{def.params, p, def.hist_bins, static_cast<u32>(static_cast<bool>(def.bin_nodes)), cap, 0};
+    std::size_t tg_bytes = std::max<std::size_t>(16u, ((std::size_t(groups) * cap * sizeof(PredictBinNode) + 15u) & ~std::size_t{15u}));
+    command.dispatch(groups <= 8 ? "predict_bins_and_gradients_softmax_partial_sums_8" :
+                                   "predict_bins_and_gradients_softmax_partial_sums",
+                     {b[0], b[1], b[2], b[3], b[4], def.output, def.bins, def.cuts, def.cut_counts,
+                      def.bin_nodes ? def.bin_nodes : b[1], data.labels, data.weights, gradient, fused_partial},
+                     pg, {div_up(data.rows, kGradientRowsPerTile), 1, 1}, {256, 1, 1}, tg_bytes);
+    fused_grad_partial = true;
+  } else {
+    if (pending.cache) {
+      prediction = encode_deferred_prediction(*pending.cache->deferred, command);
+      consumed_prediction = true;
+    }
+    if (fused_grad_partial) {
+      fused_partial = scratch(round_buffers_.partial,
+                              checked_product(div_up(data.rows, kGradientRowsPerTile),
+                                              kGradientPartialWords * sizeof(u32)));
+      command.dispatch("gradients_and_partial_sums",
+                       {prediction, data.labels, data.weights, gradient, fused_partial}, p,
+                       {div_up(data.rows, kGradientRowsPerTile), 1, 1}, {256, 1, 1});
+    } else if (fused_softmax_partial) {
+      fused_partial = scratch(round_buffers_.partial,
+                              checked_product(checked_product(div_up(data.rows, kGradientRowsPerTile), groups),
+                                              kGradientPartialWords * sizeof(u32)));
+      command.dispatch(groups <= 8 ? "gradients_softmax_and_partial_sums_8" :
+                       groups <= 16 ? "gradients_softmax_and_partial_sums_16" :
+                                      "gradients_softmax_and_partial_sums",
+                       {prediction, data.labels, data.weights, gradient, fused_partial}, p,
+                       {div_up(data.rows, kGradientRowsPerTile), 1, 1}, {256, 1, 1});
+      fused_grad_partial = true;
+    } else if (!custom_gradient) {
+      if (objective() == 11 || objective() == 12) smooth_gradients(command, data, prediction, gradient, p);
+      else if (objective() == 13 || objective() == 14) distribution_gradients(command, data, prediction, gradient, p);
+      else if (objective() == 15 || objective() == 16) survival_gradients(command, data, prediction, gradient, p);
+      else if (is_ranking(objective())) ranking_gradients(command, data, prediction, gradient, p, iteration);
+      else if ((objective() == 3 || objective() == 4) && groups > 1 && groups <= 32)
+        command.dispatch("gradients_softmax", {prediction, data.labels, data.weights, gradient}, p, {div_up(data.rows, 256), 1, 1});
+      else command.dispatch("gradients", {prediction, data.labels, data.weights, gradient}, p, {div_up(data.rows, 256), groups, 1});
+    }
   }
   if (is_linear()) {
     if (!linear_round) record("gradients", command.wait());
@@ -1546,11 +1614,17 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
                    integer("metal_gpu_tree", 1) && integer("metal_histogram_packed_bins", 16) &&
                    integer("metal_histogram_i32", 1) && integer("metal_histogram_unit_hessian", 1) &&
                    integer("metal_histogram_gradient_plane", 1);
-      auto width = 2 * sizeof(std::int64_t) + (plane ? sizeof(float) : 0);
+      bool pair_plane = !values && !plane && !vector && !data.is_sparse() && !sampling && !is_tree_update() &&
+                        data.rows >= 32768 && data.rows <= (1u << 24) && data.cols >= 16 &&
+                        data.histogram_bins == 256 && req_depth >= 2 && req_depth <= 12 &&
+                        integer("metal_gpu_tree", 1) && integer("metal_histogram_packed_bins", 16) &&
+                        integer("metal_histogram_gradient_pair_plane", 0);
+      auto width = 2 * sizeof(std::int64_t) + (pair_plane ? sizeof(Pair) : plane ? sizeof(float) : 0);
       output = scratch(values ? round_buffers_.value_quantized : round_buffers_.quantized,
                        checked_product(checked_product(data.rows, columns), width));
       auto qp = p; qp.groups = columns;
-      if (plane) qp.flags |= kGradientRoundedPlane;
+      if (pair_plane) qp.flags |= kGradientRoundedPairPlane;
+      else if (plane) qp.flags |= kGradientRoundedPlane;
       if (values || !fused_grad_partial)
         command.dispatch("gradient_partial_sums", {source, partial}, qp, {div_up(data.rows, kGradientRowsPerTile), columns, 1});
       command.dispatch("gradient_scales", {partial, scale}, qp, {2, columns, 1});
@@ -1613,7 +1687,7 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
     }
   }
   std::uint64_t est_per_tree =
-      (std::uint64_t{1} << std::min<u32>(req_depth, 10u)) * std::uint64_t(data.cols) *
+      (std::uint64_t{1} << std::min<u32>(req_depth, 12u)) * std::uint64_t(data.cols) *
           (std::uint64_t(data.histogram_bins) + 1u) * 16u +
       std::uint64_t(data.rows) * 16u + (4ULL << 20);
   std::uint64_t mem_budget = std::min<std::uint64_t>(3ULL << 30, Runtime::get().recommended_working_set() / 16u);
@@ -1623,7 +1697,7 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
                           !vector && integer("metal_gpu_tree", 1) != 0 &&
                           str("grow_policy", "depthwise") != "lossguide" &&
                           integer("max_leaves", 0) == 0 &&
-                          req_depth >= 2 && req_depth <= (data.cols <= 128 ? 10u : 6u) &&
+                          req_depth >= 2 && req_depth <= multi_depth_cap &&
                           data.histogram_bins <= 256 &&
                           integer("metal_partition_scan", 1) != 0 &&
                           integer("metal_fused_partition", 1) != 0 &&
@@ -1637,12 +1711,21 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
   u32 num_lanes = concurrent_trees ? std::min<u32>(static_cast<u32>(total_trees), max_lanes) : 0u;
   if (commit_early) command.flush();
   std::vector<GpuTreeRound> batch_rounds(batch_trees ? total_trees : 0);
-  Buffer batch_nodes, batch_metas;
+  Buffer batch_nodes, batch_metas, batch_bin_nodes;
   u32 async_multi_node_cap = 0;
+  bool async_multi_bins = false;
   if (async_multi) {
     async_multi_node_cap = (u32{1} << (req_depth + 1u)) - 1u;
     batch_nodes = round_output(checked_product(checked_product(total_trees, async_multi_node_cap), sizeof(Node)));
     batch_metas = round_output(checked_product(total_trees, sizeof(TreeMeta)));
+    auto input = data.is_sparse() ? Buffer{} : data.partition_data();
+    auto bounds = data.partition_category_bounds();
+    async_multi_bins = !data.is_sparse() && data.bins && data.cuts && data.cut_counts &&
+                       data.cuts_sorted && data.histogram_bins <= 65534 && !bounds &&
+                       input.native() == data.data.native();
+    if (async_multi_bins)
+      batch_bin_nodes = round_output(checked_product(checked_product(total_trees, async_multi_node_cap),
+                                                     sizeof(PredictBinNode)));
   }
   GpuTreeRound async_tree;
   std::size_t k = 0;
@@ -1672,6 +1755,10 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
         auto node_bytes = std::size_t(async_multi_node_cap) * sizeof(Node);
         batch_rounds[k].nodes = batch_nodes.subrange(std::size_t(group) * node_bytes, node_bytes);
         batch_rounds[k].meta = batch_metas.subrange(std::size_t(group) * sizeof(TreeMeta), sizeof(TreeMeta));
+        if (async_multi_bins) {
+          auto bin_bytes = std::size_t(async_multi_node_cap) * sizeof(PredictBinNode);
+          batch_rounds[k].bin_nodes = batch_bin_nodes.subrange(std::size_t(group) * bin_bytes, bin_bytes);
+        }
       }
       Buffer root_slice = precomputed_roots ?
           precomputed_roots.subrange(std::size_t(group) * root_hist_bytes, root_hist_bytes) : Buffer{};
@@ -1761,7 +1848,7 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
     auto next_prediction = round_buffers ? pooled_buffer(margin_pool_, margin_bytes) : Buffer(margin_bytes);
     command.commit();
     auto round_id = batch_rounds.front().round;
-    inflight_.push_back(InFlightRound{std::move(owned_command), std::move(batch_rounds), batch_nodes, batch_metas});
+    inflight_.push_back(InFlightRound{std::move(owned_command), std::move(batch_rounds), batch_nodes, batch_metas, batch_bin_nodes});
     pending.publish();
     ++rounds;
     active_tuning["prediction_cache_deferred"] = 1;
@@ -1777,10 +1864,7 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
     auto const& unused = batch_metas;
     bool use_bins_pred = !data.is_sparse() && data.bins && data.cuts && data.cut_counts &&
                          data.cuts_sorted && data.histogram_bins <= 65534 && !bounds &&
-                         input.native() == data.data.native() &&
-                         std::none_of(data.categorical.as<std::uint8_t>(),
-                                      data.categorical.as<std::uint8_t>() + data.cols,
-                                      [](auto t) { return t != 0; });
+                         input.native() == data.data.native();
     prediction_cache(data).deferred = DeferredPrediction{{input, batch_nodes, batch_metas, unused, prediction,
                                                           unused, unused, unused, bounds ? bounds : unused},
                                                          next_prediction, pp, rounds,
@@ -1789,7 +1873,9 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
                                                          use_bins_pred ? data.bins : Buffer{},
                                                          use_bins_pred ? data.cuts : Buffer{},
                                                          use_bins_pred ? data.cut_counts : Buffer{},
-                                                         use_bins_pred ? data.histogram_bins : 0u};
+                                                         use_bins_pred ? data.histogram_bins : 0u,
+                                                         use_bins_pred && async_multi_bins ? batch_bin_nodes : Buffer{},
+                                                         async_multi_node_cap};
     async_tuning_round_ = round_id;
     while (!inflight_.empty() && (inflight_.size() > async_depth || inflight_.front().command->completed()))
       retire_round();
@@ -1825,7 +1911,7 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
     command.commit();
     std::vector<GpuTreeRound> single_tree;
     single_tree.push_back(async_tree);
-    inflight_.push_back(InFlightRound{std::move(owned_command), std::move(single_tree), {}, {}});
+    inflight_.push_back(InFlightRound{std::move(owned_command), std::move(single_tree), {}, {}, {}});
     // The committed command now produces this cache version.
     pending.publish();
     ++rounds;
@@ -1845,19 +1931,19 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
     auto const& unused = async_tree.meta;
     bool use_bins_pred = !data.is_sparse() && data.bins && data.cuts && data.cut_counts &&
                          data.cuts_sorted && data.histogram_bins <= 65534 && !bounds &&
-                         input.native() == data.data.native() &&
-                         std::none_of(data.categorical.as<std::uint8_t>(),
-                                      data.categorical.as<std::uint8_t>() + data.cols,
-                                      [](auto t) { return t != 0; });
+                         input.native() == data.data.native();
     prediction_cache(data).deferred = DeferredPrediction{{input, async_tree.nodes, async_tree.meta, unused, prediction,
-                                                          unused, unused, unused, bounds ? bounds : unused},
+                                                          async_tree.categories ? async_tree.categories : unused,
+                                                          unused, unused, bounds ? bounds : unused},
                                                          next_prediction, pp, rounds,
                                                          data.is_sparse() ? data.sparse_->csr_col_idx : Buffer{},
                                                          data.is_sparse() ? data.partition_data() : Buffer{},
                                                          use_bins_pred ? data.bins : Buffer{},
                                                          use_bins_pred ? data.cuts : Buffer{},
                                                          use_bins_pred ? data.cut_counts : Buffer{},
-                                                         use_bins_pred ? data.histogram_bins : 0u};
+                                                         use_bins_pred ? data.histogram_bins : 0u,
+                                                         use_bins_pred ? async_tree.bin_nodes : Buffer{},
+                                                         async_tree.node_capacity};
     async_tuning_round_ = async_tree.round;
     // Retire completed rounds in order, then bound the rounds in flight.
     while (!inflight_.empty() && (inflight_.size() > async_depth || inflight_.front().command->completed()))
@@ -1917,6 +2003,9 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
                              std::none_of(data.categorical.as<std::uint8_t>(),
                                           data.categorical.as<std::uint8_t>() + data.cols,
                                           [](auto t) { return t != 0; });
+        u32 max_tree_nodes = 0;
+        for (std::size_t t = first_new_tree; t < trees.size(); ++t)
+          max_tree_nodes = std::max(max_tree_nodes, static_cast<u32>(trees[t].nodes.size()));
         cached.deferred = DeferredPrediction{{input, forest_nodes_, forest_trees_, base_buffer_, prediction,
                                               forest_categories_, forest_weights_, forest_leaf_weights_,
                                               bounds ? bounds : base_buffer_}, next_prediction, pp, version,
@@ -1924,7 +2013,8 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
                                              use_bins_pred ? data.bins : Buffer{},
                                              use_bins_pred ? data.cuts : Buffer{},
                                              use_bins_pred ? data.cut_counts : Buffer{},
-                                             use_bins_pred ? data.histogram_bins : 0u};
+                                             use_bins_pred ? data.histogram_bins : 0u,
+                                             Buffer{}, max_tree_nodes};
         active_tuning["prediction_cache_deferred"] = 1;
       } else {
         Command cache("update training predictions");

@@ -230,6 +230,7 @@ struct GpuTreeRound {
   bool record_paths{true}, emit_nodes{true}, root_is_batch_only{false};
   Buffer unit_mismatch{}, screen_counters{};
   u32 unit_groups{0};
+  Buffer bin_nodes{}, categories{}, history_categories{};
   explicit operator bool() const { return static_cast<bool>(state); }
 };
 // Host assembly of a completed GPU-driven tree, shared by both round modes.
@@ -339,7 +340,7 @@ class Learner {
   struct InFlightRound {
     std::unique_ptr<Command> command;
     std::vector<GpuTreeRound> trees;
-    Buffer batch_nodes, batch_metas;
+    Buffer batch_nodes, batch_metas, batch_bin_nodes;
   };
   std::deque<InFlightRound> inflight_;
   u32 async_tuning_round_{UINT32_MAX};
@@ -446,6 +447,8 @@ class Learner {
     Buffer csr_col_idx{}, csr_val{};
     Buffer bins{}, cuts{}, cut_counts{};
     u32 hist_bins{0};
+    Buffer bin_nodes{};
+    u32 tree_node_cap{0};
   };
   struct PredictionCache {
     std::weak_ptr<Matrix const> matrix;
