@@ -97,7 +97,13 @@ struct SketchFeature {
 };
 struct SketchParams { u32 tasks, width, features, reserved; };
 struct SketchCutParams { MatrixParams matrix; u32 tiles, capacity, padding; };
-enum : u32 { kGradientRoundedPlane = 2, kGradientRoundedPairPlane = 4, kGradientFusedScales = 8 };
+enum : u32 {
+  kGradientRoundedPlane = 2,
+  kGradientRoundedPairPlane = 4,
+  kGradientFusedScales = 8,
+  kGradientSkipLong2 = 16,
+  kGradientFp32Scales = 32
+};
 struct GradientParams {
   u32 rows, groups, label_cols, objective;
   u32 has_weight, seed, iteration, flags;
@@ -149,7 +155,8 @@ enum : u32 {
   kHistogramTileRecords = 1, kHistogramTileMajor = 2, kHistogramCertI32 = 4,
   kHistogramRootDepth = 8, kHistogramDirectRoot = 16, kHistogramImplicitTotal = 32,
   kHistogramGradientCodes = 64, kHistogramOrderedCodes = 128,
-  kHistogramPairSlots = 256, kHistogramI32Hi = 512, kHistogramPackedShift = 16,
+  kHistogramPairSlots = 256, kHistogramI32Hi = 512, kHistogramOrderedGrad = 1024,
+  kHistogramPackedShift = 16,
   kHistogramPlanTiles = 1, kHistogramPlanSingleOwner = 2, kHistogramPlanNoFill = 4,
   kHistogramSingleOwnerTag = 0x80000000u,
   kHistogramFirstTileTag = 0x40000000u,
@@ -178,11 +185,12 @@ struct SplitParams {
 enum : u32 {
   kScreenCsrMissing = 4, kScreenPairSlots = 8,
   kScreenBinCut = 16, kScreenCompactGains = 32,
-  kScreenTerminalSub = 64
+  kScreenTerminalSub = 64, kScreenCatConcurrent = 128
 };
 enum : u32 {
   kFusedPlanW8 = 0x80000000u,
-  kFusedPlanMaxRowsMask = 0x7fffffffu
+  kFusedPlanDirectEval = 0x40000000u,
+  kFusedPlanMaxRowsMask = 0x3fffffffu
 };
 struct ScreenParams { u32 cut_offset{0}, node_cut{0}, statistics{0}, inherit{0}; };
 struct ScreenInterval { float lo, hi; };
@@ -222,7 +230,16 @@ struct VectorSplitChoice { float gain; u32 bin, reverse, valid; };
 struct VectorWeight { float parent, left, right, hessian; IntPair left_sum{}, right_sum{}; };
 struct VectorLeafParams { SplitParams split; u32 rows, targets; float eta; u32 padding; };
 struct PartitionParams { u32 rows, cols, nodes, padding; };
-enum : u32 { kPartitionIdentityRows = 2, kPartitionImplicitTiles = 4, kPartitionCsrIndex = 8 };
+enum : u32 {
+  kPartitionIdentityRows = 2,
+  kPartitionImplicitTiles = 4,
+  kPartitionCsrIndex = 8,
+  kPartitionOrderedGradIn = 16,
+  kPartitionPackedBins = 32,
+  kPartitionPackedMask = 64,
+  kPartitionTile512 = 128,
+  kPartitionPackedDepth2Plus = 256
+};
 struct PartitionTask { u32 begin, end, node, segment; };
 struct PartitionSegment { u32 begin, end, task_begin, task_end, left, right; };
 // In the fused partition planner the left cursor also counts reservations.
@@ -264,6 +281,15 @@ struct TreeDriverControlBlock {
   TreeDriverDispatch subtract_args;       u32 pad_d7;
   TreeDriverDispatch zero_args;           u32 pad_d8;
   TreeDriverDispatch cat_evaluate_args;   u32 pad_d9;
+  // Phase-4 GPU-dynamic 8B packed ulong dispatch state (appended cleanly).
+  u32 level_u64, parent_u64, u64_count_bits, pad_u64;
+  TreeDriverDispatch hist_16b_grid;           u32 pad_u0;
+  TreeDriverDispatch hist_u64_grid;           u32 pad_u1;
+  TreeDriverDispatch fill_16b_grid;           u32 pad_u2;
+  TreeDriverDispatch fill_u64_grid;           u32 pad_u3;
+  TreeDriverDispatch split_16b_grid;          u32 pad_u4;
+  TreeDriverDispatch split_u64_grid;          u32 pad_u5;
+  TreeDriverDispatch split_u64_from_u16_grid; u32 pad_u6;
 };
 enum : u32 { kTreeDriverEvaluated = 1, kTreeDriverExpanded = 2 };
 enum : u32 { kTreeDriverCapacityError = 1, kTreeDriverNodeError = 2 };
@@ -277,7 +303,8 @@ enum : u32 {
   kTreeDriverSampledRows = 8, kTreeDriverMonotone = 16, kTreeDriverFillBuiltList = 32,
   kTreeDriverFusedEval = 64, kTreeDriverPlanPartitions = 128, kTreeDriverPreselected = 256,
   kTreeDriverHasBinCut = 512, kTreeDriverCompactGains = 1024, kTreeDriverCategorical = 2048,
-  kTreeDriverClearNodeCut = 4096, kTreeDriverClearFusedState = 8192, kTreeDriverInitRows = 16384
+  kTreeDriverClearNodeCut = 4096, kTreeDriverClearFusedState = 8192, kTreeDriverInitRows = 16384,
+  kTreeDriverDynamicU64 = 32768, kTreeDriverCatSeparate = 65536
 };
 enum : u32 { kTreeDriverSlots = 2048, kTreeSelectSlots = 32 };
 struct TreeSampleParams {
@@ -449,7 +476,7 @@ static_assert(sizeof(TreeDriverState) == 16);
 static_assert(sizeof(TreeDriverParams) == 136);
 static_assert(sizeof(QuantizeTreeInitParams) == 184);
 static_assert(sizeof(TreeDriverDispatch) == 12);
-static_assert(sizeof(TreeDriverControlBlock) == 304);
+static_assert(sizeof(TreeDriverControlBlock) == 432);
 static_assert(sizeof(TreeEmitParams) == 16);
 static_assert(sizeof(TreeEmitAppliedParams) == 32);
 static_assert(sizeof(TreeDriverEmitParams) == 168);

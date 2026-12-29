@@ -13,6 +13,7 @@ struct PendingQuantize {
   Buffer source, scales, output;
   GradientParams params{};
   bool active{false};
+  bool allow_skip_long2{false};
 };
 void set_pending_quantize(PendingQuantize* pending) noexcept;
 }  // namespace metalgb
@@ -1518,11 +1519,22 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
                                 integer("metal_fuse_predict_softmax", 1) != 0;
   // Determine rounded-plane mode and Last-TG-Out gradient_scales fusion up front
   // so partial-sum kernels can compute scales & reset their accumulators directly.
-  auto scale_buffer_bytes = [&](u32 cols, bool with_acc) {
+  auto scale_buffer_bytes = [&](u32 cols, bool with_acc, bool with_fp32) {
     auto prefix = checked_product(cols, sizeof(Pair) + sizeof(GradCert));
     if (!with_acc) return prefix;
     auto acc_u32 = ((std::size_t(cols) * 18u + 3u) & ~std::size_t{3u});
-    return checked_product(acc_u32 + checked_product(cols, kGradientPartialWords) + 4u, sizeof(u32));
+    auto w = checked_product(cols, kGradientPartialWords);
+    if (!with_fp32) return checked_product(acc_u32 + w + 4u, sizeof(u32));
+    auto b = ((std::size_t(cols) * 2u + 3u) & ~std::size_t{3u});
+    auto fb_args_off = acc_u32 + 2u * w + b + 4u;
+    auto total_u32 = ((fb_args_off + 4u + w + cols + 3u) & ~std::size_t{3u});
+    return checked_product(total_u32, sizeof(u32));
+  };
+  auto scale_fb_args_offset = [&](u32 cols) -> std::size_t {
+    auto acc_u32 = ((std::size_t(cols) * 18u + 3u) & ~std::size_t{3u});
+    auto w = checked_product(cols, kGradientPartialWords);
+    auto b = ((std::size_t(cols) * 2u + 3u) & ~std::size_t{3u});
+    return (acc_u32 + 2u * w + b + 4u) * sizeof(u32);
   };
   bool main_plane = gradient_groups == 1 && !vector && !p.has_weight && p.objective == 0 &&
                     !data.is_sparse() && !sampling && !is_tree_update() &&
@@ -1538,14 +1550,24 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
                          integer("metal_histogram_gradient_pair_plane", 1);
   bool fuse_grad_scales = (fused_grad_partial || fused_softmax_partial) && !vector &&
                           !(components < groups) && integer("metal_fuse_gradient_scales", 1) != 0;
+  bool use_fp32_scales = fuse_grad_scales && integer("metal_fp32_gradient_scales", 1) != 0;
   Buffer fused_partial, fused_scale;
   auto grad_p = p;
   if (fuse_grad_scales) {
     if (main_pair_plane) grad_p.flags |= kGradientRoundedPairPlane;
     else if (main_plane) grad_p.flags |= kGradientRoundedPlane;
     grad_p.flags |= kGradientFusedScales;
-    fused_scale = scratch(round_buffers_.scale, scale_buffer_bytes(gradient_groups, true));
+    if (use_fp32_scales) grad_p.flags |= kGradientFp32Scales;
+    fused_scale = scratch(round_buffers_.scale, scale_buffer_bytes(gradient_groups, true, use_fp32_scales));
   }
+  auto dispatch_fp32_fallback = [&]() {
+    if (!use_fp32_scales) return;
+    auto fb_args = fused_scale.subrange(scale_fb_args_offset(gradient_groups), sizeof(TreeDriverDispatch));
+    auto fbp = grad_p;
+    fbp.groups = gradient_groups;
+    command.dispatch_indirect("gradient_exact_scales_fallback", {gradient, fused_scale},
+                              fbp, fb_args, {256, 1, 1});
+  };
   if (fuse_pred_grad_single) {
     auto& def = *pending.cache->deferred;
     if (!def.output)
@@ -1564,11 +1586,22 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
     u32 bin_mode = def.bin_nodes ? (has_cat ? 2u : 1u) : 0u;
     PredictGradParams pg{def.params, grad_p, def.hist_bins, bin_mode, cap, 0};
     std::size_t tg_bytes = std::max<std::size_t>(16u, ((std::size_t(cap) * sizeof(PredictBinNode) + 15u) & ~std::size_t{15u}));
-    command.dispatch("predict_bins_and_gradients_partial_sums",
+    auto grad_fp32_tiles = [&](u32 rows) -> std::size_t {
+      // Cap tiles around 256 (max 4096 rows/TG) to eliminate L2 atomic contention
+      // while preserving full 40-core GPU saturation and <=53-add FP32 enclosure.
+      return std::max<std::size_t>(div_up(rows, 4096u),
+                                   std::min<std::size_t>(div_up(rows, kGradientRowsPerTile), 256u));
+    };
+    if (use_fp32_scales) command.set_coalescing(true);
+    command.dispatch(use_fp32_scales ? "predict_bins_and_gradients_partial_sums_fp32"
+                                     : "predict_bins_and_gradients_partial_sums",
                      {b[0], b[1], b[2], b[3], b[4], def.output, def.bins, def.cuts, def.cut_counts,
                       def.bin_nodes ? def.bin_nodes : b[1], data.labels, data.weights, gradient, fused_partial,
                       b[5]},
-                     pg, {div_up(data.rows, kGradientRowsPerTile), 1, 1}, {256, 1, 1}, tg_bytes);
+                     pg, {use_fp32_scales ? grad_fp32_tiles(data.rows) : div_up(data.rows, kGradientRowsPerTile), 1, 1},
+                     {256, 1, 1}, tg_bytes);
+    dispatch_fp32_fallback();
+    if (use_fp32_scales) command.set_coalescing(coalesce_prologue);
   } else if (fuse_pred_grad_softmax) {
     auto& def = *pending.cache->deferred;
     if (!def.output)
@@ -1583,11 +1616,17 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
     u32 cap = def.tree_node_cap;
     PredictGradParams pg{def.params, grad_p, def.hist_bins, static_cast<u32>(static_cast<bool>(def.bin_nodes)), cap, 0};
     std::size_t tg_bytes = std::max<std::size_t>(16u, ((std::size_t(groups) * cap * sizeof(PredictBinNode) + 15u) & ~std::size_t{15u}));
-    command.dispatch(groups <= 8 ? "predict_bins_and_gradients_softmax_partial_sums_8" :
-                                   "predict_bins_and_gradients_softmax_partial_sums",
+    if (use_fp32_scales) command.set_coalescing(true);
+    command.dispatch(use_fp32_scales
+                         ? (groups <= 8 ? "predict_bins_and_gradients_softmax_partial_sums_8_fp32"
+                                        : "predict_bins_and_gradients_softmax_partial_sums_fp32")
+                         : (groups <= 8 ? "predict_bins_and_gradients_softmax_partial_sums_8"
+                                        : "predict_bins_and_gradients_softmax_partial_sums"),
                      {b[0], b[1], b[2], b[3], b[4], def.output, def.bins, def.cuts, def.cut_counts,
                       def.bin_nodes ? def.bin_nodes : b[1], data.labels, data.weights, gradient, fused_partial},
                      pg, {div_up(data.rows, kGradientRowsPerTile), 1, 1}, {256, 1, 1}, tg_bytes);
+    dispatch_fp32_fallback();
+    if (use_fp32_scales) command.set_coalescing(coalesce_prologue);
     fused_grad_partial = true;
   } else {
     if (pending.cache) {
@@ -1599,19 +1638,33 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
           scratch(round_buffers_.partial,
                   checked_product(div_up(data.rows, kGradientRowsPerTile),
                                   kGradientPartialWords * sizeof(u32)));
-      command.dispatch("gradients_and_partial_sums",
+      auto gtiles = use_fp32_scales
+          ? std::max<std::size_t>(div_up(data.rows, 4096u),
+                                  std::min<std::size_t>(div_up(data.rows, kGradientRowsPerTile), 256u))
+          : div_up(data.rows, kGradientRowsPerTile);
+      if (use_fp32_scales) command.set_coalescing(true);
+      command.dispatch(use_fp32_scales ? "gradients_and_partial_sums_fp32" : "gradients_and_partial_sums",
                        {prediction, data.labels, data.weights, gradient, fused_partial}, grad_p,
-                       {div_up(data.rows, kGradientRowsPerTile), 1, 1}, {256, 1, 1});
+                       {gtiles, 1, 1}, {256, 1, 1});
+      dispatch_fp32_fallback();
+      if (use_fp32_scales) command.set_coalescing(coalesce_prologue);
     } else if (fused_softmax_partial) {
       fused_partial = fuse_grad_scales ? fused_scale :
           scratch(round_buffers_.partial,
                   checked_product(checked_product(div_up(data.rows, kGradientRowsPerTile), groups),
                                   kGradientPartialWords * sizeof(u32)));
-      command.dispatch(groups <= 8 ? "gradients_softmax_and_partial_sums_8" :
-                       groups <= 16 ? "gradients_softmax_and_partial_sums_16" :
-                                      "gradients_softmax_and_partial_sums",
+      if (use_fp32_scales) command.set_coalescing(true);
+      command.dispatch(use_fp32_scales
+                           ? (groups <= 8 ? "gradients_softmax_and_partial_sums_8_fp32"
+                              : groups <= 16 ? "gradients_softmax_and_partial_sums_16_fp32"
+                                             : "gradients_softmax_and_partial_sums_fp32")
+                           : (groups <= 8 ? "gradients_softmax_and_partial_sums_8"
+                              : groups <= 16 ? "gradients_softmax_and_partial_sums_16"
+                                             : "gradients_softmax_and_partial_sums"),
                        {prediction, data.labels, data.weights, gradient, fused_partial}, grad_p,
                        {div_up(data.rows, kGradientRowsPerTile), 1, 1}, {256, 1, 1});
+      dispatch_fp32_fallback();
+      if (use_fp32_scales) command.set_coalescing(coalesce_prologue);
       fused_grad_partial = true;
     } else if (!custom_gradient) {
       if (objective() == 11 || objective() == 12) smooth_gradients(command, data, prediction, gradient, p);
@@ -1649,7 +1702,8 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
                      integer("metal_batch_trees", 1) != 0;
   bool defer_quantize_init = fuse_gradient_root && !batch_trees && !sampling && !is_tree_update() &&
                              !vector && groups == 1 && gradient_groups == 1 && parallel == 1 &&
-                             !(value_gradient && vector) && data.rows > 0 && !commit_early &&
+                             !(value_gradient && vector) && data.rows > 0 &&
+                             (coalesce_prologue || async || async_multi) &&
                              integer("metal_fuse_quantize_tree_init", 1) != 0;
   PendingQuantize pending_quantize{};
   struct PendingQuantizeGuard {
@@ -1666,7 +1720,7 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
                                   kGradientPartialWords * sizeof(u32)));
       scale = use_fused_scales ? fused_scale :
           scratch(values ? round_buffers_.value_scale : round_buffers_.scale,
-                  scale_buffer_bytes(columns, !values));
+                  scale_buffer_bytes(columns, !values, false));
       // Counted histograms need only the gradient. A contiguous plane
       // of the already rounded binary32 values costs four bytes per row
       // and avoids gathering the full 16-byte integer pairs each level.
@@ -1682,10 +1736,36 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
         command.dispatch("gradient_partial_sums", {source, partial}, qp, {div_up(data.rows, kGradientRowsPerTile), columns, 1});
       if (!use_fused_scales)
         command.dispatch("gradient_scales", {partial, scale}, qp, {2, columns, 1});
+      bool allow_skip = !values && !custom_gradient && (plane || pair_plane) &&
+                        tree_updaters_.size() == 1 && integer("metal_skip_quantized_long2", 1) != 0;
       if (!values && defer_quantize_init) {
-        pending_quantize = PendingQuantize{source, scale, output, qp, true};
+        pending_quantize = PendingQuantize{source, scale, output, qp, true, allow_skip};
       } else {
-        command.dispatch("quantize_gradients", {source, scale, output}, qp, {div_up(data.rows, 256), columns, 1});
+        if (allow_skip && pair_plane && batch_trees && tree_groups > 1 && parallel == 1 && !vector &&
+            data.quantized_dense && data.rows >= 32768 && data.rows <= (1u << 24) &&
+            data.cols >= 16 && data.cols < 128 && (data.cols % 4u == 0u) &&
+            data.histogram_bins == 256 && req_depth >= 2 && req_depth <= 9 &&
+            str("grow_policy", "depthwise") != "lossguide" && integer("max_leaves", 0) == 0 &&
+            str("interaction_constraints").empty() && str("monotone_constraints").empty() &&
+            str("max_cached_hist_node", "18446744073709551615") == "18446744073709551615" &&
+            number("colsample_bylevel", 1) == 1 && number("colsample_bynode", 1) == 1 &&
+            integer("metal_gpu_tree", 1) != 0 && integer("metal_partition_scan", 1) != 0 &&
+            integer("metal_fused_partition", 1) != 0 && integer("metal_histogram_subtraction", 1) != 0 &&
+            integer("metal_tree_control_fusion", 1) != 0 && integer("metal_histogram_i32", 1) != 0 &&
+            integer("metal_histogram_packed_bins", 16) != 0 &&
+            integer("metal_histogram_multiclass_root", 1) != 0 &&
+            integer("metal_features_per_group", 4) == 4 &&
+            integer("metal_fused_hist_eval", 0) == 0 &&
+            integer("metal_histogram_first_bin", data.first_bin_share() >= 0.125) == 0 &&
+            std::none_of(data.categorical.as<std::uint8_t>(), data.categorical.as<std::uint8_t>() + data.cols,
+                         [](auto t) { return t != 0; }) &&
+            data.packed_bins(std::max<u32>(1u, std::min<u32>(integer("metal_histogram_packed_bins", 16) / 4u,
+                                                             div_up(data.cols, 4u))))) {
+          qp.flags |= kGradientSkipLong2;
+        }
+        auto q_target = std::max<std::size_t>(64u, 256u / std::max<u32>(columns, 1u));
+        auto q_tiles = std::min<std::size_t>(div_up(data.rows, 256u), q_target);
+        command.dispatch("quantize_gradients", {source, scale, output}, qp, {q_tiles, columns, 1});
       }
     };
     quantize(gradient, gradient_groups, scales, quantized, false);

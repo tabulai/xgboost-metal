@@ -249,6 +249,8 @@ kernel void evaluate_splits_cat_onehot(
   uint count = counts[feature];
   if (count >= p.max_cat_to_onehot) return;
   ulong index = ulong(node) * p.cols + feature;
+  bool cat_conc = (sp.inherit & kScreenCatConcurrent) != 0u;
+  ulong out_idx = cat_conc ? (ulong(node) * num_cat + cat_idx) : index;
   ulong bins_stride = ulong(p.bins + 1u) * 4u;
   bool derived = false;
   ulong built_off = index * bins_stride;
@@ -263,9 +265,33 @@ kernel void evaluate_splits_cat_onehot(
   }
   bool have_root_cert = (Mode == kScreenRoot) && Dense && (p.padding0 != 0u);
   bool need_present = !Dense || (Mode == kScreenRoot && !p.use_parent_sums && !have_root_cert);
-  bool materialize = (Mode == kScreenSubtracted) && derived;
+  bool materialize = !cat_conc && (Mode == kScreenSubtracted) && derived;
+  bool reg_cache = count <= 64u;
+  long2 rv0(0), rv1(0);
   long2 local_present(0);
-  if (materialize || need_present) {
+  if (reg_cache) {
+    if (lane < count) {
+      ulong w0 = ulong(lane) * 4u;
+      rv0 = (Mode == kScreenRoot) ? load_hist_int(histogram, out_off + w0) :
+            derived ? (load_hist_int(parent_histogram, parent_off + w0) - load_hist_int(histogram, built_off + w0)) :
+                      load_hist_int(histogram, built_off + w0);
+      if (materialize) *reinterpret_cast<device uint4*>(histogram + out_off + w0) = as_type<uint4>(rv0);
+      if (need_present) local_present += rv0;
+    }
+    if (lane + 32u < count) {
+      ulong w1 = ulong(lane + 32u) * 4u;
+      rv1 = (Mode == kScreenRoot) ? load_hist_int(histogram, out_off + w1) :
+            derived ? (load_hist_int(parent_histogram, parent_off + w1) - load_hist_int(histogram, built_off + w1)) :
+                      load_hist_int(histogram, built_off + w1);
+      if (materialize) *reinterpret_cast<device uint4*>(histogram + out_off + w1) = as_type<uint4>(rv1);
+      if (need_present) local_present += rv1;
+    }
+    if (!Dense && materialize && lane == 0u) {
+      ulong mw = ulong(p.bins) * 4u;
+      long2 miss = load_hist_int(parent_histogram, parent_off + mw) - load_hist_int(histogram, built_off + mw);
+      *reinterpret_cast<device uint4*>(histogram + out_off + mw) = as_type<uint4>(miss);
+    }
+  } else if (materialize || need_present) {
     for (uint b = lane; b < count; b += 32u) {
       ulong w = ulong(b) * 4u;
       long2 v = (Mode == kScreenRoot) ? load_hist_int(histogram, out_off + w) :
@@ -302,7 +328,7 @@ kernel void evaluate_splits_cat_onehot(
           cat_parent_stats(total_int, scale, p);
       Split best = {-INFINITY, 0, 0, 0, 0, 0, -1, 0, stats.x, stats.x, stats.y, stats.z};
       best.parent_weight = stats.x;
-      output[index] = best;
+      output[out_idx] = best;
     }
     return;
   }
@@ -312,31 +338,56 @@ kernel void evaluate_splits_cat_onehot(
   bool node_cut_enabled = Mode != kScreenRoot && sp.node_cut;
   device atomic_uint* cell = node_cut_enabled ? node_cut + sp.cut_offset + node : node_cut;
   bool need_rev = !Dense && (missing.x != 0 || missing.y != 0);
-  // Private per-lane TG scratch (1 KiB dense / 2 KiB missing) + 320 B survivor buffer.
+  // Private per-lane TG scratch (only used when count > 64) + 320 B survivor buffer.
   threadgroup float tg_hi[Dense ? 256 : 512];
   threadgroup uint s_entry[16];
   threadgroup long2 s_right[16];
+  float rhi0[2] = {-INFINITY, -INFINITY};
+  float rhi1[2] = {-INFINITY, -INFINITY};
   uint cls0_bits = 0u, cls1_bits = 0u;
   float lower = -INFINITY;
   uint it = 0u;
-  for (uint b = lane; b < count; b += 32u, ++it) {
-    ulong woff = ulong(b) * 4u;
-    long2 v = (Mode == kScreenRoot || materialize) ? load_hist_int(histogram, out_off + woff) :
-              derived ? (load_hist_int(parent_histogram, parent_off + woff) - load_hist_int(histogram, built_off + woff)) :
-                        load_hist_int(histogram, built_off + woff);
-    float lo = 0.0f, hi = 0.0f;
-    uint c0 = screen ? screen_candidate_fast<true>(total_int - v, v, scale, fs,
-                                                   parent_lo, parent_hi, p, lo, hi)
-                     : kScreenUncertain;
-    cls0_bits |= (c0 << (it * 2u));
-    if (c0 == kScreenValid) { tg_hi[it * 32u + lane] = hi; lower = max(lower, lo); }
-    if (!Dense && need_rev) {
-      long2 r1 = v + missing;
-      uint c1 = screen ? screen_candidate_fast<true>(total_int - r1, r1, scale, fs,
+  if (reg_cache) {
+    for (uint i = 0u; i < 2u; ++i) {
+      uint b = lane + i * 32u;
+      if (b >= count) break;
+      long2 v = (i == 0u) ? rv0 : rv1;
+      float lo = 0.0f, hi = 0.0f;
+      uint c0 = screen ? screen_candidate_fast<true>(total_int - v, v, scale, fs,
                                                      parent_lo, parent_hi, p, lo, hi)
                        : kScreenUncertain;
-      cls1_bits |= (c1 << (it * 2u));
-      if (c1 == kScreenValid) { tg_hi[256u + it * 32u + lane] = hi; lower = max(lower, lo); }
+      cls0_bits |= (c0 << (i * 2u));
+      if (c0 == kScreenValid) { rhi0[i] = hi; lower = max(lower, lo); }
+      if (!Dense && need_rev) {
+        long2 r1 = v + missing;
+        uint c1 = screen ? screen_candidate_fast<true>(total_int - r1, r1, scale, fs,
+                                                       parent_lo, parent_hi, p, lo, hi)
+                         : kScreenUncertain;
+        cls1_bits |= (c1 << (i * 2u));
+        if (c1 == kScreenValid) { rhi1[i] = hi; lower = max(lower, lo); }
+      }
+      ++it;
+    }
+  } else {
+    for (uint b = lane; b < count; b += 32u, ++it) {
+      ulong woff = ulong(b) * 4u;
+      long2 v = (Mode == kScreenRoot || materialize) ? load_hist_int(histogram, out_off + woff) :
+                derived ? (load_hist_int(parent_histogram, parent_off + woff) - load_hist_int(histogram, built_off + woff)) :
+                          load_hist_int(histogram, built_off + woff);
+      float lo = 0.0f, hi = 0.0f;
+      uint c0 = screen ? screen_candidate_fast<true>(total_int - v, v, scale, fs,
+                                                     parent_lo, parent_hi, p, lo, hi)
+                       : kScreenUncertain;
+      cls0_bits |= (c0 << (it * 2u));
+      if (c0 == kScreenValid) { tg_hi[it * 32u + lane] = hi; lower = max(lower, lo); }
+      if (!Dense && need_rev) {
+        long2 r1 = v + missing;
+        uint c1 = screen ? screen_candidate_fast<true>(total_int - r1, r1, scale, fs,
+                                                       parent_lo, parent_hi, p, lo, hi)
+                         : kScreenUncertain;
+        cls1_bits |= (c1 << (it * 2u));
+        if (c1 == kScreenValid) { tg_hi[256u + it * 32u + lane] = hi; lower = max(lower, lo); }
+      }
     }
   }
   float local_cutoff = simd_max(lower);
@@ -355,11 +406,13 @@ kernel void evaluate_splits_cat_onehot(
   uint n_it = it;
   for (uint i = 0u; i < n_it; ++i) {
     uint c0 = (cls0_bits >> (i * 2u)) & 3u;
-    if (c0 == kScreenUncertain || (c0 == kScreenValid && tg_hi[i * 32u + lane] >= cutoff))
+    float h0 = reg_cache ? rhi0[i] : tg_hi[i * 32u + lane];
+    if (c0 == kScreenUncertain || (c0 == kScreenValid && h0 >= cutoff))
       surv0 |= (1u << i);
     if (!Dense && need_rev) {
       uint c1 = (cls1_bits >> (i * 2u)) & 3u;
-      if (c1 == kScreenUncertain || (c1 == kScreenValid && tg_hi[256u + i * 32u + lane] >= cutoff))
+      float h1 = reg_cache ? rhi1[i] : tg_hi[256u + i * 32u + lane];
+      if (c1 == kScreenUncertain || (c1 == kScreenValid && h1 >= cutoff))
         surv1 |= (1u << i);
     }
   }
@@ -369,7 +422,7 @@ kernel void evaluate_splits_cat_onehot(
     if (lane == 0u) {
       if (cutoff > -INFINITY) {
         Split losing = {-INFINITY, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0};
-        output[index] = losing;
+        output[out_idx] = losing;
       } else {
         float3 stats = (Mode != kScreenRoot && (sp.inherit & 1u)) ?
             screen_inherited_parent<1>(total_int, scale, inherited + (node >> 1), bool(node & 1u)) :
@@ -378,7 +431,7 @@ kernel void evaluate_splits_cat_onehot(
         best.parent_weight = stats.x;
         best.split_type = 1u;
         best.category_begin = uint(dest);
-        output[index] = best;
+        output[out_idx] = best;
       }
     }
     return;
@@ -398,10 +451,15 @@ kernel void evaluate_splits_cat_onehot(
       bool s1 = !Dense && bool((surv1 >> i) & 1u);
       if (!s0 && !s1) continue;
       uint b = lane + i * 32u;
-      ulong woff = ulong(b) * 4u;
-      long2 v = (Mode == kScreenRoot || materialize) ? load_hist_int(histogram, out_off + woff) :
-                derived ? (load_hist_int(parent_histogram, parent_off + woff) - load_hist_int(histogram, built_off + woff)) :
-                          load_hist_int(histogram, built_off + woff);
+      long2 v;
+      if (reg_cache) {
+        v = (i == 0u) ? rv0 : rv1;
+      } else {
+        ulong woff = ulong(b) * 4u;
+        v = (Mode == kScreenRoot || materialize) ? load_hist_int(histogram, out_off + woff) :
+            derived ? (load_hist_int(parent_histogram, parent_off + woff) - load_hist_int(histogram, built_off + woff)) :
+                      load_hist_int(histogram, built_off + woff);
+      }
       if (s0) { s_entry[slot] = b << 1; s_right[slot] = v; ++slot; }
       if (s1) { s_entry[slot] = (b << 1) | 1u; s_right[slot] = v + missing; ++slot; }
     }
@@ -452,7 +510,7 @@ kernel void evaluate_splits_cat_onehot(
       }
       best.split_type = 1u;
       best.category_begin = uint(dest);
-      output[index] = best;
+      output[out_idx] = best;
     }
     return;
   }
@@ -465,10 +523,15 @@ kernel void evaluate_splits_cat_onehot(
       bool s1 = !Dense && bool((surv1 >> i) & 1u);
       if (!s0 && !s1) continue;
       uint b = lane + i * 32u;
-      ulong woff = ulong(b) * 4u;
-      long2 v = (Mode == kScreenRoot || materialize) ? load_hist_int(histogram, out_off + woff) :
-                derived ? (load_hist_int(parent_histogram, parent_off + woff) - load_hist_int(histogram, built_off + woff)) :
-                          load_hist_int(histogram, built_off + woff);
+      long2 v;
+      if (reg_cache) {
+        v = (i == 0u) ? rv0 : rv1;
+      } else {
+        ulong woff = ulong(b) * 4u;
+        v = (Mode == kScreenRoot || materialize) ? load_hist_int(histogram, out_off + woff) :
+            derived ? (load_hist_int(parent_histogram, parent_off + woff) - load_hist_int(histogram, built_off + woff)) :
+                      load_hist_int(histogram, built_off + woff);
+      }
       for (uint rev = 0u; rev < (Dense ? 1u : 2u); ++rev) {
         if (!(rev ? s1 : s0)) continue;
         long2 r = rev ? (v + missing) : v;
@@ -491,7 +554,7 @@ kernel void evaluate_splits_cat_onehot(
   }
   best.split_type = 1u;
   best.category_begin = uint(dest);
-  output[index] = best;
+  output[out_idx] = best;
 }
 
 // 256-thread partition-based categorical split evaluator (count >= max_cat_to_onehot).
@@ -528,6 +591,8 @@ kernel void evaluate_splits_cat_partition(
   uint count = counts[feature];
   if (count < p.max_cat_to_onehot) return;
   ulong index = ulong(node) * p.cols + feature;
+  bool cat_conc = (sp.inherit & kScreenCatConcurrent) != 0u;
+  ulong out_idx = cat_conc ? (ulong(node) * num_cat + cat_idx) : index;
   ulong bins_stride = ulong(p.bins + 1u) * 4u;
   long2 bin_val(0);
   if (Mode == kScreenRoot) {
@@ -544,10 +609,10 @@ kernel void evaluate_splits_cat_partition(
       if (tid < count) {
         ulong w = ulong(tid) * 4u;
         bin_val = load_hist_int(parent_histogram, parent_off + w) - load_hist_int(histogram, built_off + w);
-        if (Mode == kScreenSubtracted)
+        if (!cat_conc && Mode == kScreenSubtracted)
           *reinterpret_cast<device uint4*>(histogram + out_off + w) = as_type<uint4>(bin_val);
       }
-      if (!Dense && Mode == kScreenSubtracted && tid == 0) {
+      if (!cat_conc && !Dense && Mode == kScreenSubtracted && tid == 0) {
         ulong mw = ulong(p.bins) * 4u;
         long2 miss = load_hist_int(parent_histogram, parent_off + mw) - load_hist_int(histogram, built_off + mw);
         *reinterpret_cast<device uint4*>(histogram + out_off + mw) = as_type<uint4>(miss);
@@ -589,7 +654,7 @@ kernel void evaluate_splits_cat_partition(
           cat_parent_stats(total_int, scale, p);
       Split best = {-INFINITY, 0, 0, 0, 0, 0, -1, 0, stats.x, stats.x, stats.y, stats.z};
       best.parent_weight = stats.x;
-      output[index] = best;
+      output[out_idx] = best;
     }
     return;
   }
@@ -667,7 +732,7 @@ kernel void evaluate_splits_cat_partition(
     if (tid == 0u) {
       if (cutoff > -INFINITY) {
         Split losing = {-INFINITY, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0};
-        output[index] = losing;
+        output[out_idx] = losing;
       } else {
         float3 stats = (Mode != kScreenRoot && (sp.inherit & 1u)) ?
             screen_inherited_parent<1>(total_int, scale, inherited + (node >> 1), bool(node & 1u)) :
@@ -676,7 +741,7 @@ kernel void evaluate_splits_cat_partition(
         best.parent_weight = stats.x;
         best.split_type = 1u;
         best.category_begin = uint(dest);
-        output[index] = best;
+        output[out_idx] = best;
       }
     }
     return;
@@ -738,7 +803,7 @@ kernel void evaluate_splits_cat_partition(
   }
   best.split_type = 1u;
   best.category_begin = uint(dest);
-  output[index] = best;
+  output[out_idx] = best;
 }
 
 #define CAT_ONEHOT_INST(name, mode, dense) \

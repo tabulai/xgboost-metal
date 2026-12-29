@@ -100,6 +100,11 @@ class Command {
   }
   void zero(Buffer const& buffer);
   void set_coalescing(bool enabled);
+  // Open/close an MTLDispatchTypeConcurrent compute encoder so independent
+  // dispatches (e.g., numeric and categorical split evaluators on disjoint
+  // outputs) overlap on the GPU with full barriers before and after the span.
+  void begin_concurrent(std::string_view profile_label = "concurrent");
+  void end_concurrent();
   // Encode multiple independent recorded commands in lockstep inside one
   // MTLDispatchTypeConcurrent compute encoder with buffer barriers between steps.
   void replay_concurrent(std::span<Command const* const> lanes);
@@ -142,7 +147,7 @@ class Command {
   void* object_{nullptr};
   void* encoder_{nullptr};
   std::size_t encoder_count_{0};
-  bool coalesce_{false}, compute_fill_{false};
+  bool coalesce_{false}, compute_fill_{false}, concurrent_{false};
   bool submitted_{false};
 };
 inline std::size_t div_up(std::size_t n, std::size_t d) { return (n + d - 1) / d; }
