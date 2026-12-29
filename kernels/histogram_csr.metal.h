@@ -347,6 +347,7 @@ kernel void histogram_csr_rows(device const uint* csr_row_ptr [[buffer(0)]],
       // Submit independent low-word additions before consuming their
       // carries. Packed vectors only require the element's alignment.
       uint4 bits = as_type<uint4>(grad);
+      if (bits.x == 0u && bits.y == 0u && bits.w == 0u) continue;
       for (; end - e >= 4; e += 4) {
         uint4 bin = uint4(*reinterpret_cast<device const packed_ushort4*>(csr_bins + e));
         uint4 col = *reinterpret_cast<device const packed_uint4*>(csr_col_idx + e);
@@ -355,14 +356,17 @@ kernel void histogram_csr_rows(device const uint* csr_row_ptr [[buffer(0)]],
         for (uint i = 0; i < 4; ++i) {
           if (bin[i] == 65535u) continue;
           auto dst = hist + base + (ulong(col[i]) * stride + bin[i]) * 4;
-          old[i] = atomic_fetch_add_explicit(dst, bits.x, memory_order_relaxed);
-          atomic_fetch_add_explicit(dst + 3, bits.w, memory_order_relaxed);
+          if (bits.x) old[i] = atomic_fetch_add_explicit(dst, bits.x, memory_order_relaxed);
+          if (bits.w) atomic_fetch_add_explicit(dst + 3, bits.w, memory_order_relaxed);
         }
         #pragma unroll
         for (uint i = 0; i < 4; ++i) {
           if (bin[i] == 65535u) continue;
-          auto dst = hist + base + (ulong(col[i]) * stride + bin[i]) * 4;
-          atomic_fetch_add_explicit(dst + 1, bits.y + uint(old[i] + bits.x < old[i]), memory_order_relaxed);
+          uint hi_add = bits.y + (bits.x ? uint(old[i] + bits.x < old[i]) : 0u);
+          if (hi_add) {
+            auto dst = hist + base + (ulong(col[i]) * stride + bin[i]) * 4;
+            atomic_fetch_add_explicit(dst + 1, hi_add, memory_order_relaxed);
+          }
         }
       }
     }
@@ -416,12 +420,53 @@ kernel void histogram_csr_rows_masked(device const uint* csr_row_ptr [[buffer(0)
     uint end = csr_row_ptr[row + 1];
     uint e = csr_row_ptr[row];
     uint4 bits = as_type<uint4>(grad);
+    if ((bits.x | bits.y | bits.z | bits.w) == 0u) continue;
+    if (p.bins <= 65534 && bits.z == 0u && bits.w != 0u) {
+      // 4x vectorized pipelined accumulation (128B TG SRAM = full occupancy)
+      // with zero-load first-touch dirty-bin mask via old_h == 0u.
+      for (; end - e >= 4; e += 4) {
+        uint4 bin = uint4(*reinterpret_cast<device const packed_ushort4*>(csr_bins + e));
+        uint4 col = *reinterpret_cast<device const packed_uint4*>(csr_col_idx + e);
+        uint4 old_g(0), old_h(1u);
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i) {
+          if (bin[i] == 65535u) continue;
+          auto dst = hist + base + (ulong(col[i]) * stride + bin[i]) * 4;
+          old_g[i] = atomic_fetch_add_explicit(dst, bits.x, memory_order_relaxed);
+          old_h[i] = atomic_fetch_add_explicit(dst + 3, bits.w, memory_order_relaxed);
+        }
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i) {
+          if (bin[i] == 65535u) continue;
+          auto dst = hist + base + (ulong(col[i]) * stride + bin[i]) * 4;
+          atomic_fetch_add_explicit(dst + 1, bits.y + uint(old_g[i] + bits.x < old_g[i]), memory_order_relaxed);
+          if (old_h[i] == 0u && bin[i] < 256u) {
+            device atomic_uint* mcell = bin_mask + mask_base + ulong(col[i]) * 8ul + (bin[i] >> 5);
+            atomic_fetch_or_explicit(mcell, 1u << (bin[i] & 31u), memory_order_relaxed);
+          }
+        }
+      }
+      for (; e < end; ++e) {
+        uint bin = csr_bins[e];
+        if (bin == 65535u) continue;
+        uint col = csr_col_idx[e];
+        auto dst = hist + base + (ulong(col) * stride + bin) * 4;
+        uint old_g = atomic_fetch_add_explicit(dst, bits.x, memory_order_relaxed);
+        uint old_h = atomic_fetch_add_explicit(dst + 3, bits.w, memory_order_relaxed);
+        atomic_fetch_add_explicit(dst + 1, bits.y + uint(old_g + bits.x < old_g), memory_order_relaxed);
+        if (old_h == 0u && bin < 256u) {
+          device atomic_uint* mcell = bin_mask + mask_base + ulong(col) * 8ul + (bin >> 5);
+          atomic_fetch_or_explicit(mcell, 1u << (bin & 31u), memory_order_relaxed);
+        }
+      }
+      continue;
+    }
     for (; e < end; ++e) {
       uint bin = load_bin(csr_bins, e, p.bins);
       if (bin == 0xffffffffu) continue;
       uint col = csr_col_idx[e];
       auto dst = hist + base + (ulong(col) * stride + bin) * 4;
-      add64(dst, grad.x);
+      if (bits.x | bits.y) add64(dst, grad.x);
       if (bits.z == 0u) {
         if (bits.w) atomic_fetch_add_explicit(dst + 3, bits.w, memory_order_relaxed);
       } else {
@@ -477,12 +522,15 @@ kernel void histogram_csr_clear_masked(device uint4* histogram [[buffer(0)]],
   if (lane == 0u && !(p.tasks & kHistogramImplicitTotal))
     histogram[hist_off + p.bins] = uint4(0);
   uint word = lane < 8u ? bin_mask[mask_off + lane] : 0u;
-  uint any_set = simd_or(word);
-  if (!any_set) return;
+  uint nz_chunks = uint(simd_vote::vote_t(simd_ballot(word != 0u)));
+  if (!nz_chunks) return;
   if (lane < 8u && word) bin_mask[mask_off + lane] = 0u;
   uint bit = 1u << lane;
-  uint chunks = min(8u, (p.bins + 31u) >> 5);
-  for (uint c = 0; c < chunks; ++c) {
+  uint max_chunks = min(8u, (p.bins + 31u) >> 5);
+  nz_chunks &= (1u << max_chunks) - 1u;
+  while (nz_chunks) {
+    uint c = ctz(nz_chunks);
+    nz_chunks &= nz_chunks - 1u;
     uint m = simd_broadcast(word, ushort(c));
     if (m & bit) histogram[hist_off + c * 32u + lane] = uint4(0);
   }
