@@ -425,7 +425,11 @@ kernel void tree_driver_init_prepare_block(device TreeDriverState* state [[buffe
     uint cut_len = 1u << p.max_depth;
     for (uint i = tid; i < cut_len; i += threads) node_cut[i] = 0u;
   }
-  if ((p.control_flags & kTreeDriverClearFusedState) && tid < 8u) fused_state[tid] = 0u;
+  if (p.control_flags & kTreeDriverClearFusedState) {
+    uint sync_len = 8u + (1u << p.max_depth);
+    for (uint i = tid; i < sync_len; i += threads)
+      fused_state[i] = (i == 3u || i == 4u || i == 6u || i == 7u) ? 1u : 0u;
+  }
   if (tid < 15u) {
     TreeDriverState local_state{1, 1, 0, 0};
     if (tid == 0) {
@@ -538,7 +542,11 @@ kernel void quantize_gradients_and_tree_init(
       uint cut_len = 1u << tp.max_depth;
       for (uint i = tid; i < cut_len; i += 256u) node_cut[i] = 0u;
     }
-    if ((tp.control_flags & kTreeDriverClearFusedState) && tid < 8u) fused_state[tid] = 0u;
+    if (tp.control_flags & kTreeDriverClearFusedState) {
+      uint sync_len = 8u + (1u << tp.max_depth);
+      for (uint i = tid; i < sync_len; i += 256u)
+        fused_state[i] = (i == 3u || i == 4u || i == 6u || i == 7u) ? 1u : 0u;
+    }
     if (tid < 15u) {
       TreeDriverState local_state{1, 1, 0, 0};
       if (tid == 0u) {
@@ -1489,9 +1497,8 @@ inline void score_select_apply_body(
       else
         screen_exact<1>(cand, left, right, scale, threshold, uint(reverse), s.feature, sp);
       if (cand.feature < 0 || !(cand.gain > -INFINITY)) continue;
-      if ((scr.inherit & kScreenBinCut) && !reverse && sp.bins <= 65534u &&
-          (bin == 0u || fp32_less(cuts[ulong(s.feature) * sp.bins + bin - 1u], threshold)))
-        cand.reserved = as_type<float>(kSplitBinCutTag | bin);
+      if (scr.inherit & kScreenBinCut)
+        cand.reserved = screen_encode_bin_cut(bin, reverse, cut_counts[s.feature], s.feature, threshold, cuts, sp);
       uint gkey = fp32_order_key(cand.gain);
       if (gkey < atomic_load_explicit(node_sync + s.node * 2u + 1u, memory_order_relaxed)) continue;
       uint ord = reverse ? (256u + (255u - bin)) : bin;
@@ -1543,24 +1550,66 @@ inline void score_select_apply_body(
         uint order = 0xffffffffu;
         uint slot_h = node;
         device const uint* hsrc = histogram;
-        if (!dense_root && (fp.hp.tasks & kHistogramPairSlots)) {
+        bool term_sub = !dense_root && ((scr.inherit & kScreenTerminalSub) != 0u);
+        bool sub_derived = false;
+        ulong parent_bin_base = 0ul;
+        ulong built_bin_base = 0ul;
+        if (!dense_root && (term_sub || (fp.hp.tasks & kHistogramPairSlots))) {
           HistSubtract task = subtraction[node >> 1];
           bool derived = (node == task.other);
-          if (derived) hsrc = parent_histogram;
-          slot_h = derived ? task.parent : (node >> 1);
+          bool pair_slots = (fp.hp.tasks & kHistogramPairSlots) != 0u;
+          if (term_sub && derived) {
+            sub_derived = true;
+            parent_bin_base = (ulong(task.parent) * sp.cols + feature) * (sp.bins + 1u);
+            uint bslot = pair_slots ? (node >> 1) : task.built;
+            built_bin_base = (ulong(bslot) * sp.cols + feature) * (sp.bins + 1u);
+          } else if (derived) {
+            hsrc = parent_histogram;
+            slot_h = task.parent;
+          } else {
+            slot_h = pair_slots ? (node >> 1) : node;
+          }
         }
         ulong bin_base = (ulong(slot_h) * sp.cols + feature) * (sp.bins + 1u);
-        long2 miss = score_select_load_bin(hsrc, bin_base + sp.bins, is_8b,
-                                           sap.hist8_count_mask, sap.hist8_count_shift, sap.hist8_unit_hi);
+        long2 miss(0);
+        if (scr.inherit & kScreenCsrMissing) {
+          ulong2 part(0);
+          for (uint bin = lane; bin < count; bin += 32u) {
+            long2 bv = sub_derived
+                ? (score_select_load_bin(parent_histogram, parent_bin_base + bin, is_8b,
+                                         sap.hist8_count_mask, sap.hist8_count_shift, sap.hist8_unit_hi) -
+                   score_select_load_bin(histogram, built_bin_base + bin, is_8b,
+                                         sap.hist8_count_mask, sap.hist8_count_shift, sap.hist8_unit_hi))
+                : score_select_load_bin(hsrc, bin_base + bin, is_8b,
+                                        sap.hist8_count_mask, sap.hist8_count_shift, sap.hist8_unit_hi);
+            part += as_type<ulong2>(bv);
+          }
+          miss = total_int - as_type<long2>(histogram_simd_total<false>(part));
+        } else {
+          miss = sub_derived
+              ? (score_select_load_bin(parent_histogram, parent_bin_base + sp.bins, is_8b,
+                                       sap.hist8_count_mask, sap.hist8_count_shift, sap.hist8_unit_hi) -
+                 score_select_load_bin(histogram, built_bin_base + sp.bins, is_8b,
+                                       sap.hist8_count_mask, sap.hist8_count_shift, sap.hist8_unit_hi))
+              : score_select_load_bin(hsrc, bin_base + sp.bins, is_8b,
+                                      sap.hist8_count_mask, sap.hist8_count_shift, sap.hist8_unit_hi);
+        }
         bool has_missing = (miss.x != 0 || miss.y != 0);
         long2 present = total_int - miss;
         long2 carry(0);
         for (uint base = 0u; base < count; base += 32u) {
           uint bin = base + lane;
           bool in_range = bin < count;
-          long2 v = in_range ? score_select_load_bin(hsrc, bin_base + bin, is_8b,
-                                                     sap.hist8_count_mask, sap.hist8_count_shift, sap.hist8_unit_hi)
-                             : long2(0);
+          long2 v(0);
+          if (in_range) {
+            v = sub_derived
+                ? (score_select_load_bin(parent_histogram, parent_bin_base + bin, is_8b,
+                                         sap.hist8_count_mask, sap.hist8_count_shift, sap.hist8_unit_hi) -
+                   score_select_load_bin(histogram, built_bin_base + bin, is_8b,
+                                         sap.hist8_count_mask, sap.hist8_count_shift, sap.hist8_unit_hi))
+                : score_select_load_bin(hsrc, bin_base + bin, is_8b,
+                                        sap.hist8_count_mask, sap.hist8_count_shift, sap.hist8_unit_hi);
+          }
           long2 pfx = histogram_prefix(v, lane);
           long2 left = carry + pfx;
           carry = histogram_broadcast(left, 31);
@@ -1814,7 +1863,7 @@ inline void score_select_apply_body(
     }
   }
 
-  // Phase 5: Update state, reset fused_state for next level, prepare ctrl OR emit Nodes!
+  // Phase 5: Update state, reset fused_state + next-level node_sync, prepare ctrl OR emit Nodes!
   if (tid < 8u) {
     uint init_val = (tid == 3u || tid == 4u || tid == 6u || tid == 7u) ? 1u : 0u;
     atomic_store_explicit(fused_state + tid, init_val, memory_order_relaxed);
@@ -1829,6 +1878,9 @@ inline void score_select_apply_body(
     local_state.frontier_count = Emit ? 0u : (2u * (accepted >> 16));
   }
   if (!Emit) {
+    uint clear_sync = 2u * local_state.frontier_count;
+    for (uint i = tid; i < clear_sync; i += threads)
+      atomic_store_explicit(node_sync + i, 0u, memory_order_relaxed);
     if (tid < 15u) tree_driver_prepare_block(local_state, ctrl, p, tid, plan, total_tiles);
     if (tid == 0u) state[0] = local_state;
     return;

@@ -1885,23 +1885,53 @@ kernel void histogram_root_dense_w1_packed_unit_u64(HISTOGRAM_ROOT_U64_ARGUMENTS
 }
 #undef HISTOGRAM_ROOT_U64_ARGUMENTS
 
+__attribute__((noinline))
+static void histogram_tiled_dense_w4_packed_fallback(
+    device const ushort* bins, device const uint* row_ids,
+    device const long2* gradients, device const float2* scales,
+    device const HistTask* tasks, device atomic_uint* hist,
+    device const uint* unit_mismatch, constant HistParams& p,
+    uint2 block, uint2 grid, uint tid, uint threads,
+    threadgroup atomic_uint* local) {
+  histogram_tiled<1, false, false, false, 4 * 1024, 4, false>(
+      bins, row_ids, gradients, scales, tasks, hist, unit_mismatch, p, block, grid, tid, threads, local);
+}
+
 // Dedicated VGPR-clean two's-complement conditional-carry skip kernels for binary & multi
 // (zero bloat from other AbsMode/CertI32/BinaryH paths).
-// Precondition (i32hi): p.bins == 256, features == 4, (max_g >> tz_g) <= 0x7fffffff,
-//   (max_h >> tz_h) <= (h_signed ? 0x7fffffff : 0xffffffff).
-// Precondition (abs1_u32hi): p.bins == 256, features == 4, abs_mismatch == 0, (max_g >> tz_g) <= 0xffffffff.
+// Async-sound: falls back via noinline if GradCert fails i32hi bounds or cert_i32/binary_h applies.
 kernel void histogram_tiled_dense_w4_packed_i32hi(HISTOGRAM_TILED_ARGUMENTS,
                                                   uint2 threads [[threads_per_threadgroup]]) {
   threadgroup atomic_uint local[4 * 1024];
   HistogramWork work = histogram_work(tasks, p, block.x, grid.x);
-  uint slot = (p.tasks & kHistogramPairSlots) ? (work.node / 2u) : work.node;
-  ulong global_begin = ((ulong(slot) * max(p.padding1, 1u) + block.y) * p.cols + work.feature) * 257ul * 4ul;
+  uint features = min(4u, p.cols - work.feature);
   GradCert c = reinterpret_cast<device const GradCert*>(scales + p.groups)[p.group + block.y];
   ulong or_g = (ulong(c.or_g_hi) << 32) | ulong(c.or_g_lo);
+  ulong max_g = (ulong(c.max_g_hi) << 32) | ulong(c.max_g_lo);
   ulong or_h = (ulong(c.or_h_hi) << 32) | ulong(c.or_h_lo);
+  ulong max_h = (ulong(c.max_h_hi) << 32) | ulong(c.max_h_lo);
   uint shift_g = or_g ? uint(63 - clz(or_g & (0ul - or_g))) : 0u;
   uint shift_h = or_h ? uint(63 - clz(or_h & (0ul - or_h))) : 0u;
+  ulong smax_g = max_g >> shift_g;
+  ulong smax_h = max_h >> shift_h;
+  ulong rows_in_task = ulong(work.end - work.begin);
+  bool cert_i32 = (p.tasks & kHistogramCertI32) != 0u &&
+                  smax_g <= 0x7ffffffful && smax_g * rows_in_task <= 0x7ffffffful &&
+                  smax_h <= 0x7ffffffful && smax_h * rows_in_task <= 0x7ffffffful;
   bool h_signed = (c.or_h_hi & 0x80000000u) != 0u;
+  bool binary_h = (p.tasks & kHistogramCertI32) != 0u && !cert_i32 &&
+                  or_h == max_h && max_h != 0ul && (max_h >> 63) == 0ul &&
+                  (max_h & (max_h - 1ul)) == 0ul && uint(max_h) == 0u;
+  bool use_i32hi = !cert_i32 && !binary_h && features == 4u && p.bins == 256u &&
+                   c.abs_mismatch > 1u && smax_g <= 0x7ffffffful &&
+                   smax_h <= (h_signed ? 0x7ffffffful : 0xfffffffful);
+  if (!use_i32hi) {
+    histogram_tiled_dense_w4_packed_fallback(
+        bins, row_ids, gradients, scales, tasks, hist, unit_mismatch, p, block, grid, tid, threads.x, local);
+    return;
+  }
+  uint slot = (p.tasks & kHistogramPairSlots) ? (work.node / 2u) : work.node;
+  ulong global_begin = ((ulong(slot) * max(p.padding1, 1u) + block.y) * p.cols + work.feature) * 257ul * 4ul;
   uint h_bias = h_signed ? 0x80000000u : 0u;
   if (work.single && tid < 4u)
     reinterpret_cast<device uint4*>(hist)[global_begin / 4ul + tid * 257u + 256u] = uint4(0);
@@ -2061,6 +2091,8 @@ kernel void histogram_root_dense_w4_packed_multiclass(
 
   uint shift_g = 0, shift_h = 0;
   bool cert_i32 = false;
+  bool i32hi_active = false;
+  bool h_signed = (c.or_h_hi & 0x80000000u) != 0u;
   uint count_shift = 0, count_mask = 0, binary_h_unit_hi = 0;
   bool binary_h_active = false;
   if (p.tasks & kHistogramCertI32) {
@@ -2084,20 +2116,66 @@ kernel void histogram_root_dense_w4_packed_multiclass(
         binary_h_unit_hi = uint(max_h >> 32);
       }
     }
+    if ((p.tasks & kHistogramI32Hi) != 0u && !cert_i32 && !binary_h_active &&
+        features == 4u && p.bins == 256u && c.abs_mismatch > 1u &&
+        smax_g <= 0x7ffffffful && smax_h <= (h_signed ? 0x7ffffffful : 0xfffffffful)) {
+      i32hi_active = true;
+    }
   }
 
   uint abs_mode = c.abs_mismatch == 0u ? 1u : (c.abs_mismatch == 1u ? 2u : 0u);
   uint length = features * p.bins;
   uint clear_words = (cert_i32 || binary_h_active) ? (length * 2u) : (length * 4u);
+  uint h_bias = h_signed ? 0x80000000u : 0u;
   if (single && tid < features)
     reinterpret_cast<device uint4*>(hist)[global_begin / 4ul + tid * bins_per_feature + p.bins] = uint4(0);
-  for (uint j = tid; j < clear_words; j += threads)
-    atomic_store_explicit(local + j, 0u, memory_order_relaxed);
+  if (i32hi_active) {
+    for (uint j = tid; j < 4096u; j += threads) {
+      uint init = j < 1024u ? 0x80000000u : (j < 2048u ? h_bias : 0u);
+      atomic_store_explicit(local + j, init, memory_order_relaxed);
+    }
+  } else {
+    for (uint j = tid; j < clear_words; j += threads)
+      atomic_store_explicit(local + j, 0u, memory_order_relaxed);
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   uint chunk = p.tasks >> kHistogramPackedShift;
   ulong packed_base = ulong(fgroup / chunk) * p.rows * chunk + (fgroup % chunk);
   auto words = packed_words + packed_base;
+
+  if (i32hi_active) {
+    uint r = begin + tid;
+    if (r < end) {
+      uint w0 = words[ulong(r) * chunk];
+      long2 v0 = histogram_load_grad2(group_grads, rounded2, r);
+      for (;;) {
+        uint next_r = r + threads;
+        uint next_w = 0u;
+        long2 next_v(0);
+        if (next_r < end) {
+          next_w = words[ulong(next_r) * chunk];
+          next_v = histogram_load_grad2(group_grads, rounded2, next_r);
+        }
+        int gs = int(v0.x >> shift_g);
+        long hs = v0.y >> shift_h;
+        histogram_soa_add_pair4_i32hi(local, w0, gs, uint(hs), h_signed ? uint(hs >> 32) : 0u);
+        if (next_r >= end) break;
+        r = next_r; w0 = next_w; v0 = next_v;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint b = tid; b < 1024u; b += threads) {
+      uint gl = atomic_load_explicit(local + b, memory_order_relaxed);
+      uint hl = atomic_load_explicit(local + 1024u + b, memory_order_relaxed);
+      uint gh = atomic_load_explicit(local + 2048u + b, memory_order_relaxed);
+      uint hh = atomic_load_explicit(local + 3072u + b, memory_order_relaxed);
+      ulong g_u = (as_type<ulong>(uint2(gl, gh)) - 0x80000000ul) << shift_g;
+      ulong h_u = (as_type<ulong>(uint2(hl, hh)) - ulong(h_bias)) << shift_h;
+      histogram_publish_bin(hist, global_begin + (b + (b >> 8)) * 4u, as_type<long2>(ulong2(g_u, h_u)), single);
+    }
+    return;
+  }
 
   if (binary_h_active) {
     ulong dummy_miss[4] = {};

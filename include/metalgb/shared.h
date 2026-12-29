@@ -149,7 +149,7 @@ enum : u32 {
   kHistogramTileRecords = 1, kHistogramTileMajor = 2, kHistogramCertI32 = 4,
   kHistogramRootDepth = 8, kHistogramDirectRoot = 16, kHistogramImplicitTotal = 32,
   kHistogramGradientCodes = 64, kHistogramOrderedCodes = 128,
-  kHistogramPairSlots = 256, kHistogramPackedShift = 16,
+  kHistogramPairSlots = 256, kHistogramI32Hi = 512, kHistogramPackedShift = 16,
   kHistogramPlanTiles = 1, kHistogramPlanSingleOwner = 2, kHistogramPlanNoFill = 4,
   kHistogramSingleOwnerTag = 0x80000000u,
   kHistogramFirstTileTag = 0x40000000u,
@@ -177,7 +177,12 @@ struct SplitParams {
 // bit 5 writes 4-byte gains into cand_gains (buffer 10).
 enum : u32 {
   kScreenCsrMissing = 4, kScreenPairSlots = 8,
-  kScreenBinCut = 16, kScreenCompactGains = 32
+  kScreenBinCut = 16, kScreenCompactGains = 32,
+  kScreenTerminalSub = 64
+};
+enum : u32 {
+  kFusedPlanW8 = 0x80000000u,
+  kFusedPlanMaxRowsMask = 0x7fffffffu
 };
 struct ScreenParams { u32 cut_offset{0}, node_cut{0}, statistics{0}, inherit{0}; };
 struct ScreenInterval { float lo, hi; };

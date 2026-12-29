@@ -1765,7 +1765,8 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
                               {std::min<std::size_t>(div_up(bytes, 4096), 65535), 1, 1});
         }
         u32 tasks = (packed_chunk << kHistogramPackedShift) |
-                    (integer("metal_histogram_i32", 1) ? u32(kHistogramCertI32) : 0u);
+                    (integer("metal_histogram_i32", 1) ? u32(kHistogramCertI32) : 0u) |
+                    (integer("metal_histogram_multiclass_i32hi", 0) ? u32(kHistogramI32Hi) : 0u);
         HistParams rp{data.rows, data.cols, data.histogram_bins, tree_groups, 0u, tasks, root_rows, tree_groups};
         auto grid = div_up(data.rows, root_rows) * div_up(data.cols, 4u) * tree_groups;
         batch_cmd->dispatch("histogram_root_dense_w4_packed_multiclass",

@@ -1115,8 +1115,9 @@ inline void plan_child_histograms_fused(
   node_sync[small] = uint2(0u, 0u);
   node_sync[small ^ 1u] = uint2(0u, 0u);
   uint groups = (p.cols - 1) / p.features + 1;
-  if (small_count <= fused_max_rows) {
-    uint fgroups = (p.cols + 3u) >> 2;
+  uint max_rows = fused_max_rows & kFusedPlanMaxRowsMask;
+  if (small_count <= max_rows) {
+    uint fgroups = (fused_max_rows & kFusedPlanW8) ? ((p.cols + 7u) >> 3) : ((p.cols + 3u) >> 2);
     node_fused[small] = 1u;
     node_fused[small ^ 1u] = 1u;
     node_nz_valid[small] = 1u;
