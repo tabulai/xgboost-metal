@@ -161,3 +161,34 @@ kernel void fill_histogram_built_list(device uint4* histogram [[buffer(0)]],
   ulong offset = ((ulong(node) * max(p.padding1, 1u) + block.z) * p.cols + block.x) * (p.bins + 1);
   for (uint bin = tid; bin <= p.bins; bin += 256) histogram[offset + bin] = uint4(0);
 }
+
+// 8-byte packed ulong built-node zeroing twins (half DRAM write vs 16B uint4).
+kernel void fill_histogram_built_u64(device ulong* histogram [[buffer(0)]],
+                                     device const uint* counts [[buffer(1)]],
+                                     constant HistogramPlanParams& plan [[buffer(2)]],
+                                     constant HistParams& p [[buffer(3)]],
+                                     uint2 block [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]]) {
+  if (block.x >= p.cols || block.y >= plan.nodes) return;
+  if (plan.subtract) {
+    uint first = block.y & ~1u;
+    uint built = counts[first] <= counts[first + 1] ? first : first + 1;
+    if (block.y != built) return;
+  }
+  uint count = counts[block.y];
+  if ((plan.padding & kHistogramPlanSingleOwner) && count && count <= plan.rows_per_tile) return;
+  ulong offset = (ulong(block.y) * p.cols + block.x) * (p.bins + 1);
+  for (uint bin = tid; bin <= p.bins; bin += 256) histogram[offset + bin] = 0ul;
+}
+
+kernel void fill_histogram_built_list_u64(device ulong* histogram [[buffer(0)]],
+                                          device const uint* fill_nodes [[buffer(1)]],
+                                          constant HistParams& p [[buffer(2)]],
+                                          uint3 block [[threadgroup_position_in_grid]],
+                                          uint tid [[thread_index_in_threadgroup]]) {
+  if (block.x >= p.cols) return;
+  uint node = fill_nodes[block.y];
+  if (p.tasks & kHistogramPairSlots) node >>= 1;
+  ulong offset = ((ulong(node) * max(p.padding1, 1u) + block.z) * p.cols + block.x) * (p.bins + 1);
+  for (uint bin = tid; bin <= p.bins; bin += 256) histogram[offset + bin] = 0ul;
+}
