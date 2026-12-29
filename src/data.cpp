@@ -1559,9 +1559,13 @@ void Matrix::quantize(u32 requested_bins, Matrix const* reference) {
       }
       p.bins = histogram_bins;
     }
+    quantized_dense = false;
     slot_ranks = make_quantile_cuts(p);
   }
   auto bin_elem_bytes = histogram_bins <= 65534 ? sizeof(std::uint16_t) : sizeof(u32);
+  Buffer prepacked_bins;
+  u32 prepacked_chunk = 0;
+  double precomputed_first_bin_share = -1.0;
   if (is_sparse()) {
     bins = {};
     auto slice_parent = slice_parent_.lock();
@@ -1594,6 +1598,61 @@ void Matrix::quantize(u32 requested_bins, Matrix const* reference) {
       command.dispatch(histogram_bins <= 65534 ? "slice_bins_u16" : "slice_bins_u32",
                        {reference->bins, slice_indices_, bins, missing}, sp, {div_up(rows, 256), cols, 1});
       quantize_seconds += command.wait(); ++quantize_commands;
+      quantized_dense = !missing.as<u32>()[0];
+    } else if (rows > 0 && cols > 0 && histogram_bins <= 256) {
+      // Fuse quantize / resolve_cut_slots + pack_histogram_bins (+ missing plane) +
+      // exact GPU first_bin_share() into a single coalesced pass!
+      struct QuantizePackParams {
+        u32 rows, cols, bins, chunk;
+        u32 mask, do_pack, row_stride, col_stride;
+      };
+      static_assert(sizeof(QuantizePackParams) == 32);
+
+      u32 default_chunk = std::max<u32>(1, std::min<u32>(4, static_cast<u32>(div_up(cols, 4))));
+      auto word_groups = div_up(div_up(cols, 4), default_chunk) * default_chunk;
+      auto num_chunks = word_groups / default_chunk;
+      bool known_no_missing = (!reference && !slot_ranks && quantized_dense);
+      bool alloc_mask = (histogram_bins == 256) && !known_no_missing;
+      auto code_bytes = checked_product(checked_product(word_groups, rows), sizeof(u32));
+      auto mask_bytes = alloc_mask
+          ? div_up(checked_product(checked_product(num_chunks, rows), sizeof(std::uint16_t)), sizeof(u32)) * sizeof(u32)
+          : 0;
+      auto packed = Buffer::for_overwrite(code_bytes + mask_bytes);
+      Buffer packed_mask = alloc_mask ? packed.subrange(code_bytes, mask_bytes) : packed;
+      Buffer invalid(sizeof(u32)); invalid.zero();
+      Buffer share_counts(checked_product(static_cast<std::size_t>(cols) * 2, sizeof(u32)));
+      share_counts.zero();
+
+      u32 row_stride = std::max<u32>(1, rows / 4096);
+      u32 col_stride = std::max<u32>(1, cols / 1024);
+      QuantizePackParams qp{rows, cols, histogram_bins, default_chunk,
+                            static_cast<u32>(alloc_mask), 1u, row_stride, col_stride};
+      Command command("quantize", true);
+      if (slot_ranks) {
+        command.dispatch("resolve_cut_slots_pack",
+                         {bins, slot_ranks, packed, packed_mask, missing, invalid, share_counts},
+                         qp, {div_up(rows, 256), num_chunks, 1});
+      } else {
+        command.dispatch("quantize_pack_dense",
+                         {data, cuts, cut_counts, categorical, bins, packed, packed_mask,
+                          missing, invalid, share_counts},
+                         qp, {div_up(rows, 512), num_chunks, 1});
+      }
+      quantize_seconds += command.wait(); ++quantize_commands;
+      quantized_dense = !missing.as<u32>()[0];
+      if (!invalid.as<u32>()[0]) {
+        prepacked_bins = (alloc_mask && quantized_dense) ? packed.prefix(code_bytes) : std::move(packed);
+        prepacked_chunk = default_chunk;
+      }
+      auto const* sc = share_counts.as<u32>();
+      double total = 0;
+      u32 sampled = 0;
+      for (u32 f = 0; f < cols; f += col_stride, ++sampled) {
+        u32 present = sc[static_cast<std::size_t>(f) * 2];
+        u32 first = sc[static_cast<std::size_t>(f) * 2 + 1];
+        if (present) total += double(first) / double(present);
+      }
+      precomputed_first_bin_share = sampled ? (total / sampled) : 0.0;
     } else {
       Command command("quantize");
       if (slot_ranks)
@@ -1601,13 +1660,16 @@ void Matrix::quantize(u32 requested_bins, Matrix const* reference) {
       else
         command.dispatch("quantize", {data, cuts, cut_counts, bins, categorical, missing}, p, {div_up(rows, 256), cols, 1});
       quantize_seconds += command.wait(); ++quantize_commands;
+      quantized_dense = !missing.as<u32>()[0];
     }
-    quantized_dense = !missing.as<u32>()[0];
   }
   max_bin = requested_bins;
   quantized_types_changed_ = reference && reference->quantized_types_changed_;
   partition_data_ = {}; partition_bounds_ = {};
-  packed_bins_ = {}; packed_chunk_ = 0; nonzero_csc_ = {}; nonzero_csc_built_ = false; first_bin_share_ = -1;
+  packed_bins_ = std::move(prepacked_bins);
+  packed_chunk_ = prepacked_chunk;
+  nonzero_csc_ = {}; nonzero_csc_built_ = false;
+  first_bin_share_ = precomputed_first_bin_share;
   export_cuts();
 }
 void Matrix::decode_quantiles(Buffer const& output, bool representative, bool numeric_only) const {
