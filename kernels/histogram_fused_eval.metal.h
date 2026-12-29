@@ -923,6 +923,9 @@ inline void score_screened_survivors_body(
                               cuts[ulong(s.feature) * sp.bins + bin];
   screen_exact<Scorer>(cand, left, right, scale, threshold, uint(reverse), s.feature, sp);
   if (cand.feature < 0 || !(cand.gain > -INFINITY)) return;
+  if ((scr.inherit & kScreenBinCut) && !reverse && sp.bins <= 65534u &&
+      (bin == 0u || fp32_less(cuts[ulong(s.feature) * sp.bins + bin - 1u], threshold)))
+    cand.reserved = as_type<float>(kSplitBinCutTag | bin);
   uint gkey = fp32_order_key(cand.gain);
   if (gkey < atomic_load_explicit(node_sync + s.node * 2u + 1u, memory_order_relaxed)) return;
   uint ord = reverse ? (256u + (255u - bin)) : bin;
@@ -940,7 +943,7 @@ inline void score_screened_survivors_body(
       break;
     }
   }
-  float3 node_stats = scr.inherit ?
+  float3 node_stats = (scr.inherit & 1u) ?
       screen_inherited_parent<Scorer>(total_int, scale, inherited + s.node / 2, s.node & 1) :
       screen_parent_stats<Scorer>(total_int, scale, sp, node_bounds);
   cand.parent_weight = node_stats.x;
@@ -986,7 +989,7 @@ inline void evaluate_exact_pairs_body(
                     as_type<uint>(node_bounds.x) == 0xff800000u &&
                     as_type<uint>(node_bounds.y) == 0x7f800000u &&
                     screen_parent_gain_tight(total_int, scale, sp, parent_lo, parent_hi);
-  float3 node_stats = scr.inherit ?
+  float3 node_stats = (scr.inherit & 1u) ?
       screen_inherited_parent<Scorer>(total_int, scale, inherited + node / 2, node & 1) :
       screen_parent_stats<Scorer>(total_int, scale, sp, node_bounds);
   float w = node_stats.x;
@@ -1024,7 +1027,7 @@ inline void evaluate_exact_pairs_body(
       if (run_exact) {
         ScreenHeld held = {bin, kScreenValid, 0, left, total_int - left};
         screen_simd_score<Scorer, false>(best, order, held, initial, count, feature, scale,
-                                         cuts, minima, sp);
+                                         cuts, minima, sp, scr.inherit);
       }
     }
     if (has_missing && in_range && (nonzero || bin + 1 == count)) {
@@ -1039,7 +1042,7 @@ inline void evaluate_exact_pairs_body(
       if (run_exact) {
         ScreenHeld held = {bin | 0x100u, kScreenValid, 0, b_left, b_right};
         screen_simd_score<Scorer, false>(best, order, held, initial, count, feature, scale,
-                                         cuts, minima, sp);
+                                         cuts, minima, sp, scr.inherit);
       }
     }
   }
@@ -1074,7 +1077,7 @@ inline void select_splits_fused_body(
       float2 scale = scales[sp.group];
       float2 node_bounds = bounds[node];
       float3 stats;
-      if (scr.inherit) {
+      if (scr.inherit & 1u) {
         stats = screen_inherited_parent<Scorer>(total_int, scale, inherited + node / 2, node & 1);
       } else {
         stats = screen_parent_stats<Scorer>(total_int, scale, sp, node_bounds);

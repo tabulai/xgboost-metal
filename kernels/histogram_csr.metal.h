@@ -439,6 +439,26 @@ kernel void histogram_csr_rows_masked(device const uint* csr_row_ptr [[buffer(0)
     csr_add_tile_total(sum, sums, node_totals, node * 4, tid);
 }
 
+// Wave-2 sparse non-empty CSR root dirty-bin mask initializer (32 threads/col).
+// Populates slot 0's 256-bit bin_mask directly from static CSR root offsets.
+kernel void histogram_csr_root_mask(device const uint* offsets [[buffer(0)]],
+                                    device uint* bin_mask [[buffer(1)]],
+                                    constant HistParams& p [[buffer(2)]],
+                                    uint col [[threadgroup_position_in_grid]],
+                                    uint lane [[thread_index_in_threadgroup]]) {
+  if (col >= p.cols || lane >= 32u) return;
+  ulong base = ulong(col) * (p.bins + 1u);
+  uint chunks = min(8u, (p.bins + 31u) >> 5);
+  uint word = 0u;
+  for (uint c = 0; c < chunks; ++c) {
+    uint bin = c * 32u + lane;
+    bool nz = bin < p.bins && offsets[base + bin + 1u] > offsets[base + bin];
+    uint m = uint(simd_vote::vote_t(simd_ballot(nz)));
+    if (lane == c) word = m;
+  }
+  if (lane < 8u) bin_mask[ulong(col) * 8ul + lane] = word;
+}
+
 // Wave-2 sparse non-empty CSR histogram clear (32 threads per (col, built_node, target)).
 // Reads the 32-byte 256-bit dirty-bin mask and zeroes only previously touched bins
 // plus the mask itself, skipping empty CSR columns with zero histogram writes.

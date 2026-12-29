@@ -1734,6 +1734,29 @@ kernel void select_splits_simd_deferred(SELECT_SPLIT_ARGUMENTS) {
 }
 #undef SELECT_SPLIT_ARGUMENTS
 
+kernel void select_splits_simd_deferred_compact(device const Split* candidates [[buffer(0)]],
+                                                device Split* best [[buffer(1)]],
+                                                device const float2* scales [[buffer(2)]],
+                                                device const float2* bounds [[buffer(3)]],
+                                                device const float* cand_gains [[buffer(4)]],
+                                                constant SplitParams& p [[buffer(5)]],
+                                                uint node [[threadgroup_position_in_grid]],
+                                                uint lane [[thread_index_in_threadgroup]]) {
+  if (node >= p.nodes) return;
+  device const float* grow = cand_gains + ulong(node) * p.cols;
+  float gain = -INFINITY;
+  uint feature = 0xffffffffu;
+  for (uint f = lane; f < p.cols; f += 32u) {
+    float other = grow[f];
+    if (other > gain || (other == gain && f < feature)) { gain = other; feature = f; }
+  }
+  float maximum = simd_max(gain);
+  uint chosen = simd_min(gain == maximum ? feature : 0xffffffffu);
+  if (lane) return;
+  if (chosen == 0xffffffffu || isnan(grow[0])) chosen = 0;
+  best[node] = candidates[ulong(node) * p.cols + chosen];
+}
+
 inline bool category_member(device const uint* categories, uint begin, uint count, float value) {
   if (fp32_less(value, 0) || value >= 16777216.0f) return false;
   uint category = uint(value), lo = 0, hi = count;

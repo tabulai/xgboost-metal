@@ -172,8 +172,13 @@ struct SplitParams {
 // Certified split screening: cut_offset selects this level's node-cutoff
 // cells, node_cut enables them, statistics enables candidate counters and
 // inherit bit 0 takes statistics from the parent's selected split, bit 1
-// transposes the dispatch, bit 2 derives CSR missing sums during screening.
-enum : u32 { kScreenCsrMissing = 4, kScreenPairSlots = 8 };
+// transposes the dispatch, bit 2 derives CSR missing sums during screening,
+// bit 3 uses pair slots, bit 4 tags Split::reserved with sorted bin_cut,
+// bit 5 writes 4-byte gains into cand_gains (buffer 10).
+enum : u32 {
+  kScreenCsrMissing = 4, kScreenPairSlots = 8,
+  kScreenBinCut = 16, kScreenCompactGains = 32
+};
 struct ScreenParams { u32 cut_offset{0}, node_cut{0}, statistics{0}, inherit{0}; };
 struct ScreenInterval { float lo, hi; };
 struct FusedHistTask {

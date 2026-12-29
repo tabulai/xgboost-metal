@@ -25,7 +25,11 @@ Learner::SampledGradients Learner::sample_gradients(Buffer const& gradient, Samp
   };
   auto size = checked_product(rows, targets);
   auto values = buffer("values", checked_product(size, sizeof(Pair)));
-  auto quantized = buffer("quantized", checked_product(size, 2 * sizeof(std::int64_t)));
+  bool pair_plane = !replay && targets == 1 && rows >= 32768 && rows <= (1u << 24) &&
+                    integer("metal_gpu_tree", 1) && integer("metal_histogram_packed_bins", 16) &&
+                    integer("metal_histogram_gradient_pair_plane", 1);
+  auto width = 2 * sizeof(std::int64_t) + (pair_plane ? sizeof(Pair) : 0);
+  auto quantized = buffer("quantized", checked_product(size, width));
   auto scales = buffer("scales", checked_product(targets, sizeof(Pair) + sizeof(GradCert)));
   auto magnitude = sampling_buffer("magnitude", p.method && p.sample_rows ? checked_product(rows, sizeof(float)) : 0);
   auto threshold = sampling_buffer("threshold", sizeof(float));
@@ -66,7 +70,7 @@ Learner::SampledGradients Learner::sample_gradients(Buffer const& gradient, Samp
     command.dispatch("sampling_threshold", {first, prefix, threshold}, p, {1, 1, 1}, {1, 1, 1});
   }
   command.dispatch("sampling_apply", {gradient, magnitude, threshold, values}, p, {div_up(rows, 256), 1, 1});
-  GradientParams quantize{rows, targets, 1, 0, 0, 0, 0, 0, 1, 1, 0, 0};
+  GradientParams quantize{rows, targets, 1, 0, 0, 0, 0, pair_plane ? u32(kGradientRoundedPairPlane) : 0u, 1, 1, 0, 0};
   auto partial = buffer("partial", checked_product(checked_product(div_up(rows, kGradientRowsPerTile), targets),
                                                   kGradientPartialWords * sizeof(u32)));
   command.dispatch("gradient_partial_sums", {values, partial}, quantize, {div_up(rows, kGradientRowsPerTile), targets, 1});

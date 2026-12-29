@@ -105,7 +105,7 @@ kernel void evaluate_feature_simd(device uint* histogram [[buffer(0)]], device c
     // Numeric features on a mixed matrix have already had their full
     // histograms materialized. Reuse root screening without node cutoffs.
     evaluate_screened_feature_simd<1, kScreenRoot, false, true>(
-        histogram, scales, cuts, counts, minima, monotone, bounds, allowed, output, node_sums, p,
+        histogram, scales, cuts, counts, minima, monotone, bounds, allowed, output, nullptr, node_sums, p,
         nullptr, nullptr, nullptr, nullptr, nullptr, kMixedScreen, id, lane);
     return;
   }

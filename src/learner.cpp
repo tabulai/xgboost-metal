@@ -1618,7 +1618,7 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
                         data.rows >= 32768 && data.rows <= (1u << 24) && data.cols >= 16 &&
                         data.histogram_bins == 256 && req_depth >= 2 && req_depth <= 12 &&
                         integer("metal_gpu_tree", 1) && integer("metal_histogram_packed_bins", 16) &&
-                        integer("metal_histogram_gradient_pair_plane", 0);
+                        integer("metal_histogram_gradient_pair_plane", 1);
       auto width = 2 * sizeof(std::int64_t) + (pair_plane ? sizeof(Pair) : plane ? sizeof(float) : 0);
       output = scratch(values ? round_buffers_.value_quantized : round_buffers_.quantized,
                        checked_product(checked_product(data.rows, columns), width));
@@ -1684,6 +1684,44 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
       batch_cmd->dispatch("histogram_root_csc_multiclass",
                           {csc.col_ptr, csc.entries, quantized, scales, data.cut_counts, precomputed_roots, codes},
                           rp, {data.cols, tree_groups, 1}, {256, 1, 1});
+    }
+  } else if (batch_trees && !vector && tree_groups > 1 && data.quantized_dense && data.rows >= 16384 &&
+             data.rows <= (1u << 24) && data.cols >= 16 && data.histogram_bins <= 256 &&
+             integer("metal_gpu_tree", 1) != 0 && str("grow_policy", "depthwise") != "lossguide" &&
+             integer("max_leaves", 0) == 0 && req_depth >= 2 && req_depth <= multi_depth_cap &&
+             integer("metal_partition_scan", 1) != 0 && integer("metal_fused_partition", 1) != 0 &&
+             integer("metal_histogram_subtraction", 1) != 0 &&
+             integer("metal_histogram_packed_bins", 16) != 0 &&
+             integer("metal_histogram_multiclass_root", 1) != 0 &&
+             str("interaction_constraints").empty() &&
+             std::none_of(data.categorical.as<std::uint8_t>(), data.categorical.as<std::uint8_t>() + data.cols,
+                          [](auto t) { return t != 0; })) {
+    auto packed_request = integer("metal_histogram_packed_bins", 16);
+    if (packed_request == 4 || packed_request == 16) {
+      auto packed_chunk = std::max<u32>(1u, std::min<u32>(packed_request / 4u, div_up(data.cols, 4u)));
+      auto packed = data.packed_bins(packed_chunk);
+      if (packed) {
+        u32 base_tgs = div_up(data.cols, 4u) * tree_groups;
+        u32 default_root_rows = (base_tgs >= 160u && data.rows <= 65536u) ? data.rows : 16384u;
+        u32 root_rows = integer("metal_histogram_multiclass_root_rows",
+                                integer("metal_histogram_rows", default_root_rows));
+        root_rows = std::clamp<u32>(root_rows, 256u, 65536u);
+        root_hist_bytes = checked_product(checked_product(data.cols, std::size_t(data.histogram_bins) + 1),
+                                          4 * sizeof(u32));
+        auto total_bytes = checked_product(tree_groups, root_hist_bytes);
+        precomputed_roots = scratch(round_buffers_.root_hist, total_bytes);
+        if (data.rows > root_rows) {
+          u64 bytes = total_bytes;
+          batch_cmd->dispatch("fill_zero", {precomputed_roots}, bytes,
+                              {std::min<std::size_t>(div_up(bytes, 4096), 65535), 1, 1});
+        }
+        u32 tasks = (packed_chunk << kHistogramPackedShift) |
+                    (integer("metal_histogram_i32", 1) ? u32(kHistogramCertI32) : 0u);
+        HistParams rp{data.rows, data.cols, data.histogram_bins, tree_groups, 0u, tasks, root_rows, tree_groups};
+        auto grid = div_up(data.rows, root_rows) * div_up(data.cols, 4u) * tree_groups;
+        batch_cmd->dispatch("histogram_root_dense_w4_packed_multiclass",
+                            {packed, quantized, scales, precomputed_roots}, rp, {grid, 1, 1}, {256, 1, 1});
+      }
     }
   }
   std::uint64_t est_per_tree =
@@ -2041,6 +2079,7 @@ void Learner::reset(bool clear_dropout) {
   scored_trees_ = 0;
   tree_workspace_.clear(); tree_workspace_inputs_.clear();
   parallel_workspaces_.clear(); parallel_workspace_inputs_.clear();
+  csr_masked_caches_.clear();
   hist_pool_.clear();
   round_buffers_ = {}; margin_pool_.clear(); round_output_pool_.clear();
   refresh_workspace_.clear();
