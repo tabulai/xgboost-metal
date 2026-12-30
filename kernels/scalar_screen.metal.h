@@ -732,6 +732,72 @@ inline float3 screen_inherited_parent(long2 total_int, float2 scale, device cons
   return float3(w, cox_float_result(g), h);
 }
 
+// Fast radix-2048 quotient digit loop using 1-cycle native float reciprocal
+// inside the exact Euclidean-division fixup loops (100% bit-exact IEEE-754!).
+template <uint Digits>
+inline ulong screen_quotient_digits_fast(ulong d, thread ulong& r) {
+  float scale = fast::divide(2048.0f, float(uint(d >> 32)));
+  ulong fraction = 0;
+  #pragma clang loop unroll(full)
+  for (uint i = 0; i < Digits; ++i) {
+    uint digit = min(uint(float(uint(r >> 32)) * scale), 2047u);
+    ulong target = r << 11;
+    ulong trial = ulong(digit) * d;
+    while (trial > target) { --digit; trial -= d; }
+    r = target - trial;
+    while (r >= d) { ++digit; r -= d; }
+    fraction = (fraction << 11) | digit;
+  }
+  return fraction;
+}
+
+// 100% bit-exact RN32(RN64(a / b)) matching scalar_divide_float, using
+// screen_quotient_digits_fast<2> instead of -fno-fast-math IEEE float divide.
+inline bool screen_divide_float_fast(ulong a, ulong b, thread float& result) {
+  uint ae = uint((a >> 52) & 2047), be = uint((b >> 52) & 2047);
+  if (ae == 2047 || be == 2047 || !(a & ~kCoxSign) || !(b & ~kCoxSign)) return false;
+  int ax, bx;
+  ulong numerator = cox_finite_significand(a, ax);
+  ulong denominator = cox_finite_significand(b, bx);
+  int exponent = ax - bx;
+  if (numerator < denominator) { numerator <<= 1; --exponent; }
+  uint sign = uint((a ^ b) >> 32) & 0x80000000u;
+  if (exponent > 127) { result = as_type<float>(sign | 0x7f800000u); return true; }
+  if (exponent < -150) { result = as_type<float>(sign); return true; }
+  if (exponent == -150) {
+    result = as_type<float>(sign | uint(numerator != denominator));
+    return true;
+  }
+  uint precision = uint(min(23, exponent + 149));
+  ulong remainder = numerator - denominator;
+  uint quotient = 1;
+  uint consumed = 0;
+  if (precision == 23) {
+    quotient = (1u << 22) | uint(screen_quotient_digits_fast<2>(denominator, remainder));
+    consumed = 22;
+  }
+  for (uint bit = consumed; bit < precision; ++bit) {
+    remainder <<= 1;
+    bool selected = remainder >= denominator;
+    if (selected) remainder -= denominator;
+    quotient = (quotient << 1) | uint(selected);
+  }
+  ulong twice = remainder << 1;
+  ulong distance = twice >= denominator ? twice - denominator : denominator - twice;
+  bool tie = distance <= (denominator >> (52 - precision));
+  if (tie ? bool(quotient & 1) : twice > denominator) ++quotient;
+  uint bits;
+  if (exponent < -126) {
+    bits = quotient;
+  } else {
+    if (quotient & 0x1000000u) { quotient >>= 1; ++exponent; }
+    bits = exponent > 127 ? 0x7f800000u :
+        (uint(exponent + 127) << 23) | (quotient & 0x7fffffu);
+  }
+  result = as_type<float>(sign | bits);
+  return true;
+}
+
 // Evaluate RN64(RN64(G * G) / (H + lambda)) for a positive Hessian.
 // A nonzero scaled histogram sum is a rounded int64 times a power of two
 // from a float scale, so its magnitude lies between 2^-128 and 2^213.
@@ -757,7 +823,7 @@ inline ulong screen_score(ulong g, ulong curvature) {
 
   // Five base-2048 digits supply 52 fraction bits and three rounding bits.
   ulong r = n - d;
-  ulong fraction = quotient_digits<5>(d, r);
+  ulong fraction = screen_quotient_digits_fast<5>(d, r);
   uint tail = uint(fraction & 7);
   ulong up = ulong(tail > 4 || (tail == 4 && (r || (fraction & 8))));
   return (ulong(power) << 52) + (fraction >> 3) + up;
@@ -888,8 +954,8 @@ inline void screen_store_losing(device Split* output, device float* cand_gains,
 
 // With at most 15 candidates, assign adjacent lanes to the two children
 // and lane 31 to the common parent. This evaluates all three binary64
-// scores in a single pass through the software divider. Even lanes retain
-// the original forward/backward ordering for the final tie break.
+// scores in a single straight-line pass (ZERO loop-carried VGPRs!), then
+// defers screen_divide_float_fast to ONLY the winning pair (lanes 0, 1).
 template <bool Dense>
 inline void screen_paired_score(device Split* output, device float* cand_gains, ulong index,
                                 uint entry, long2 left, long2 total,
@@ -900,18 +966,14 @@ inline void screen_paired_score(device Split* output, device float* cand_gains, 
   long2 right = total - left;
   auto sums = scalar_histogram_sum_fast(parent ? total : (lane & 1u) ? right : left, scale);
   bool valid = (active || parent) && scalar_valid_hessian(sums.y, parent ? 0.0f : p.min_child_weight);
-  ulong score = 0;
-  float weight = -0.0f;
+  ulong d = 0ul, score = 0ul;
   if (valid) {
-    ulong d = cox_add_bits(sums.y, cox_float_bits(p.reg_lambda));
+    d = cox_add_bits(sums.y, cox_float_bits(p.reg_lambda));
     score = screen_score(sums.x, d);
-    scalar_divide_float(sums.x ^ kCoxSign, d, weight);
   }
   ulong before = as_type<ulong>(simd_broadcast(as_type<uint2>(score), 31));
   ulong peer = as_type<ulong>(simd_shuffle_xor(as_type<uint2>(score), 1));
   bool sibling_valid = simd_shuffle_xor(uint(valid), 1) != 0;
-  float2 own(weight, cox_float_result(sums.y));
-  float2 sibling = simd_shuffle_xor(own, 1);
   float gain = -INFINITY;
   if (!(lane & 1u) && active && valid && sibling_valid)
     gain = hist_rounded_loss_change(before, cox_add_bits(score, peer));
@@ -920,23 +982,40 @@ inline void screen_paired_score(device Split* output, device float* cand_gains, 
   uint order = reverse ? count + (count - 1u - bin) : bin;
   float maximum = simd_max(gain);
   uint first = simd_min(gain == maximum ? order : 0xffffffffu);
-  if (maximum == -INFINITY ? lane == 0 : gain == maximum && order == first) {
+  uint win_lane = maximum > -INFINITY ? simd_min(gain == maximum && order == first ? lane : 0xffffffffu) : 0u;
+  uint src_lane = (lane == 0u) ? win_lane : (win_lane | 1u);
+  ulong w_g = as_type<ulong>(simd_shuffle(as_type<uint2>(sums.x), ushort(src_lane)));
+  ulong w_y = as_type<ulong>(simd_shuffle(as_type<uint2>(sums.y), ushort(src_lane)));
+  ulong w_d = as_type<ulong>(simd_shuffle(as_type<uint2>(d), ushort(src_lane)));
+  float w_val = -0.0f;
+  if (lane < 2u && maximum > -INFINITY)
+    screen_divide_float_fast(w_g ^ kCoxSign, w_d, w_val);
+  float lw = simd_broadcast(w_val, 0);
+  float rw = simd_broadcast(w_val, 1);
+  float lh = cox_float_result(w_y);
+  float rh = simd_broadcast(lh, 1);
+  uint win_entry = simd_shuffle(entry, ushort(win_lane));
+  long2 win_left = screen_shuffle_long2(left, win_lane);
+  if (lane == 0u) {
     Split best = {-INFINITY, 0, 0, 0, 0, 0, -1, 0, stats.x, stats.x, stats.y, stats.z};
     best.parent_weight = stats.x;
-    if (gain > -INFINITY) {
-      best.gain = gain;
-      best.threshold = reverse ? (bin ? cuts[ulong(feature) * p.bins + bin - 1] : minima[feature])
-                               : cuts[ulong(feature) * p.bins + bin];
+    if (maximum > -INFINITY) {
+      uint wb = win_entry & 255u;
+      bool wrev = !Dense && (win_entry >> 8);
+      best.gain = maximum;
+      best.threshold = wrev ? (wb ? cuts[ulong(feature) * p.bins + wb - 1] : minima[feature])
+                            : cuts[ulong(feature) * p.bins + wb];
       if (inherit & kScreenBinCut)
-        best.reserved = screen_encode_bin_cut(bin, reverse, count, feature, best.threshold, cuts, p);
+        best.reserved = screen_encode_bin_cut(wb, wrev, count, feature, best.threshold, cuts, p);
       best.feature = feature;
-      best.default_left = uint(reverse);
-      best.left_h = own.y;
-      best.right_h = sibling.y;
-      best.left_weight = own.x;
-      best.right_weight = sibling.x;
-      best.left_sum = IntPair{left.x, left.y};
-      best.right_sum = IntPair{right.x, right.y};
+      best.default_left = uint(wrev);
+      best.left_h = lh;
+      best.right_h = rh;
+      best.left_weight = lw;
+      best.right_weight = rw;
+      best.left_sum = IntPair{win_left.x, win_left.y};
+      long2 wr = total - win_left;
+      best.right_sum = IntPair{wr.x, wr.y};
     }
     screen_store_split(output, cand_gains, index, best, inherit);
   }
@@ -974,7 +1053,7 @@ inline void screen_paired_score_multi(
     if (valid) {
       ulong d = cox_add_bits(sums.y, cox_float_bits(p.reg_lambda));
       score = screen_score(sums.x, d);
-      scalar_divide_float(sums.x ^ kCoxSign, d, weight);
+      screen_divide_float_fast(sums.x ^ kCoxSign, d, weight);
     }
     if (base == 0u) before = as_type<ulong>(simd_broadcast(as_type<uint2>(score), 31));
     ulong peer = as_type<ulong>(simd_shuffle_xor(as_type<uint2>(score), 1));
@@ -1023,6 +1102,114 @@ inline void screen_paired_score_multi(
       best.right_sum = IntPair{bright.x, bright.y};
     }
     screen_store_split(output, cand_gains, index, best, inherit);
+  }
+}
+
+// Phase-5 v8 straight-line 100%-LEAF paired binary64 scorer (0..15 candidates,
+// ZERO loops, ZERO Split structs, ZERO cox_divide_bits, winner-only deferred
+// screen_divide_float_fast on lanes 0/1 + in-lane-31 parent weight on lane 2!).
+template <bool Dense, uint Mode>
+inline void screen_paired_score_v8(
+    device Split* output, device float* cand_gains, ulong index,
+    uint entry, long2 left, long2 total, float2 scale, float2 node_bounds,
+    device const Split* inherited, uint node, uint count, uint feature,
+    device const float* cuts, device const float* minima,
+    constant SplitParams& p, uint candidates, uint lane, uint inherit) {
+  bool active = lane < 2u * candidates, parent = lane == 31u;
+  long2 right = total - left;
+  auto sums = scalar_histogram_sum_fast(parent ? total : ((lane & 1u) ? right : left), scale);
+  bool valid = (active || parent) && scalar_valid_hessian(sums.y, parent ? 0.0f : p.min_child_weight);
+  ulong d = 0ul, score = 0ul;
+  if (valid) {
+    d = cox_add_bits(sums.y, cox_float_bits(p.reg_lambda));
+    if (candidates > 0u) score = screen_score(sums.x, d);
+  }
+  float maximum = -INFINITY;
+  uint win_lane = 0u;
+  if (candidates > 0u) {
+    ulong before = as_type<ulong>(simd_broadcast(as_type<uint2>(score), 31u));
+    ulong peer = as_type<ulong>(simd_shuffle_xor(as_type<uint2>(score), 1));
+    bool sibling_valid = simd_shuffle_xor(uint(valid), 1) != 0;
+    float gain = -INFINITY;
+    if (!(lane & 1u) && active && valid && sibling_valid)
+      gain = hist_rounded_loss_change(before, cox_add_bits(score, peer));
+    uint bin = entry & 255u;
+    bool reverse = !Dense && (entry >> 8);
+    uint order = reverse ? count + (count - 1u - bin) : bin;
+    maximum = simd_max(gain);
+    if (maximum > -INFINITY) {
+      uint first = simd_min(gain == maximum ? order : 0xffffffffu);
+      win_lane = simd_min(gain == maximum && order == first ? lane : 0xffffffffu);
+    }
+  }
+  bool need_par_w = (Mode == kScreenRoot) || !(inherit & 1u);
+  uint src_lane = (lane == 0u) ? win_lane : ((lane == 1u) ? (win_lane | 1u) : 31u);
+  ulong w_g = as_type<ulong>(simd_shuffle(as_type<uint2>(sums.x), ushort(src_lane)));
+  ulong w_y = as_type<ulong>(simd_shuffle(as_type<uint2>(sums.y), ushort(src_lane)));
+  ulong w_d = as_type<ulong>(simd_shuffle(as_type<uint2>(d), ushort(src_lane)));
+  float w_val = 0.0f;
+  if (lane < 2u && maximum > -INFINITY) {
+    w_val = -0.0f;
+    screen_divide_float_fast(w_g ^ kCoxSign, w_d, w_val);
+  } else if (lane == 2u && need_par_w) {
+    if (!(w_y & kCoxSign) && (w_y & ~kCoxSign)) {
+      w_val = -0.0f;
+      if (w_g & ~kCoxSign) screen_divide_float_fast(w_g ^ kCoxSign, w_d, w_val);
+    }
+    if (fp32_less(w_val, node_bounds.x)) w_val = node_bounds.x;
+    if (fp32_less(node_bounds.y, w_val)) w_val = node_bounds.y;
+  }
+  float lw = simd_broadcast(w_val, 0);
+  float rw = simd_broadcast(w_val, 1);
+  float pw = need_par_w ? simd_broadcast(w_val, 2)
+                        : ((node & 1u) ? inherited[node / 2u].right_weight : inherited[node / 2u].left_weight);
+  float lh = cox_float_result(w_y);
+  float rh = simd_broadcast(lh, 1);
+  float th = need_par_w ? simd_broadcast(lh, 2)
+                        : ((node & 1u) ? inherited[node / 2u].right_h : inherited[node / 2u].left_h);
+  float tg = cox_float_result(as_type<ulong>(simd_broadcast(as_type<uint2>(sums.x), 31u)));
+  uint win_entry = simd_shuffle(entry, ushort(win_lane));
+  long2 win_left = screen_shuffle_long2(left, win_lane);
+  if (lane == 0u) {
+    device Split& dst = output[index];
+    dst.parent_weight = pw;
+    dst.total_g = tg;
+    dst.total_h = th;
+    dst.split_type = 0u;
+    dst.category_begin = 0u;
+    dst.category_count = 0u;
+    dst.reserved = 0.0f;
+    if (maximum > -INFINITY) {
+      uint wb = win_entry & 255u;
+      bool wrev = !Dense && (win_entry >> 8);
+      float thr = wrev ? (wb ? cuts[ulong(feature) * p.bins + wb - 1u] : minima[feature])
+                       : cuts[ulong(feature) * p.bins + wb];
+      dst.gain = maximum;
+      dst.threshold = thr;
+      if (inherit & kScreenBinCut)
+        dst.reserved = screen_encode_bin_cut(wb, wrev, count, feature, thr, cuts, p);
+      dst.feature = int(feature);
+      dst.default_left = uint(wrev);
+      dst.left_h = lh;
+      dst.right_h = rh;
+      dst.left_weight = lw;
+      dst.right_weight = rw;
+      dst.left_sum = IntPair{win_left.x, win_left.y};
+      long2 wr = total - win_left;
+      dst.right_sum = IntPair{wr.x, wr.y};
+    } else {
+      dst.gain = -INFINITY;
+      dst.threshold = 0.0f;
+      dst.feature = -1;
+      dst.default_left = 0u;
+      dst.left_h = 0.0f;
+      dst.right_h = 0.0f;
+      dst.left_weight = pw;
+      dst.right_weight = pw;
+      dst.left_sum = IntPair{0, 0};
+      dst.right_sum = IntPair{0, 0};
+    }
+    if (inherit & kScreenCompactGains) cand_gains[index] = maximum;
   }
 }
 
@@ -1089,6 +1276,7 @@ inline void evaluate_screened_feature(
   if (tid == 0) {
     atomic_store_explicit(survivor_count, 0u, memory_order_relaxed);
     bounded[2] = node_cut_enabled ? atomic_load_explicit(cell, memory_order_relaxed) : 0u;
+    bounded[3] = 0u;
   }
   float2 scale = scales[p.group];
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1096,7 +1284,9 @@ inline void evaluate_screened_feature(
   long2 preceding = histogram_group_scan(group_sums, group, lane, present);
   long2 total_int = Mode != kScreenRoot ? node_sums[node] :
       csr_missing ? screen_root_total(scales, p) :
-      Dense ? present : present + screen_load_bin(histogram, offset + ulong(p.bins) * 4);
+      Dense ? (p.use_parent_sums ? node_sums[node] :
+               (p.padding0 != 0 ? screen_root_total(scales, p) : present)) :
+      (p.use_parent_sums ? node_sums[node] : present + screen_load_bin(histogram, offset + ulong(p.bins) * 4));
   long2 left = preceding + prefix;
   long2 missing = Dense ? long2(0) : (total_int - present);
   if (Mode != kScreenTerminal && csr_missing && tid == 0)
@@ -1136,7 +1326,16 @@ inline void evaluate_screened_feature(
   }
   float simd_lower = simd_max(lower);
   if (lane == 0) group_lower[group] = simd_lower;
+  if (FastBounds && node_cut_enabled && pre_key) {
+    bool may_f = forward_class == kScreenUncertain || (forward_class == kScreenValid && forward_hi >= pre_cutoff);
+    bool may_b = !Dense && (backward_class == kScreenUncertain || (backward_class == kScreenValid && backward_hi >= pre_cutoff));
+    if (simd_any(may_f || may_b) && lane == 0) bounded[3] = 1u;
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (FastBounds && node_cut_enabled && pre_key && !bounded[3]) {
+    if (tid == 0) screen_store_losing(output, cand_gains, index, sp.inherit);
+    return;
+  }
   float local_cutoff = simd_max(lane < 8 ? group_lower[lane] : -INFINITY);
   if (node_cut_enabled && tid == 0) {
     uint key = pre_key;
@@ -1190,6 +1389,17 @@ inline void evaluate_screened_feature(
   if (!FastBounds && sp.statistics && tid == 0 && survivor_total) {
     atomic_fetch_add_explicit(statistics + 3, survivor_total, memory_order_relaxed);
     atomic_fetch_add_explicit(statistics + 5, 1u, memory_order_relaxed);
+  }
+  if (FastBounds && Scorer && survivor_total <= 15) {
+    uint entry = survivor_total ? uint(survivors[min(lane / 2u, survivor_total - 1u)]) : 0u;
+    uint bin = entry & 255u;
+    long2 sum = survivor_total
+        ? (!Dense && (entry >> 8) ? missing + (bin ? prefixes[bin - 1] : long2(0)) : prefixes[bin])
+        : long2(0);
+    screen_paired_score_v8<Dense, Mode>(
+        output, cand_gains, index, entry, sum, total_int, scale, node_bounds,
+        inherited, node, count, feature, cuts, minima, p, survivor_total, lane, sp.inherit);
+    return;
   }
   float3 node_stats;
   if (Mode != kScreenRoot && (sp.inherit & 1u)) {
@@ -2313,6 +2523,386 @@ inline void evaluate_screened_feature_simd_fp32(
   if (lane == winner) screen_store_split(output, cand_gains, index, best, sp.inherit);
 }
 
+// Ultra-lean 14-op cancellation-free exact-int64 Delta candidate screener
+// (identical mathematical enclosure to screen_candidate_delta<true>, 2x fewer
+// int64->fp32 conversions than screen_candidate_fast, zero division on rejected bins).
+inline uint screen_candidate_delta_fast(long2 left, long2 right, long2 total_int,
+                                        ScreenFastScale fs, ScreenDeltaNode dn,
+                                        float lam, float k_rej,
+                                        thread float& lo, thread float& hi) {
+  if (left.y <= 0 || right.y <= 0) return kScreenInvalid;
+  if (ulong(min(left.y, right.y)) < fs.minimum_h) return kScreenInvalid;
+  if (ulong(left.y) >= ulong(total_int.y) ||
+      ((left.x ^ total_int.x) & (right.x ^ total_int.x)) < 0) return kScreenUncertain;
+  long2 a = (left.y <= right.y) ? left : right;
+  float h = screen_native_pos(a.y, fs.inv_h);
+  float g = screen_native_mag(a.x, fs.inv_g);
+  float d_a = h + lam;
+  if (h >= 0x1p-60f && d_a >= 0x1p-20f && d_a <= 0x1p21f &&
+      (g == 0.0f || g >= 0x1p-20f) && g <= 0x1p20f) {
+    float p1 = g * dn.q_p;
+    float p2 = dn.abs_gp * d_a;
+    float m = p1 + p2;
+    float ad = ((a.x ^ total_int.x) < 0) ? m : fabs(p1 - p2);
+    float err = m * 0x1p-19f;
+    float d_hi = ad + err;
+    float sq_hi = d_hi * d_hi;
+    float den = d_a * (dn.q_p - d_a);
+    if (sq_hi < k_rej * den) {
+      lo = -INFINITY;
+      hi = -INFINITY;
+      return kScreenValid;
+    }
+    float inv_den;
+    if (screen_native_quotient(dn.inv_qp, den, inv_den)) {
+      float q_hi = sq_hi * inv_den;
+      if (q_hi <= 0x1p100f) {
+        float t1_hi = fmax(q_hi * (1.0f + 0x1p-16f), 0x1p-98f);
+        float d_lo = fmax(0.0f, ad - err);
+        float q_lo = (d_lo * d_lo) * inv_den;
+        float t1_lo = q_lo >= 0x1p-60f ? q_lo * (1.0f - 0x1p-16f) : 0.0f;
+        lo = screen_down_fast(t1_lo - dn.c_hi);
+        hi = screen_up_fast(t1_hi - dn.c_lo);
+        return kScreenValid;
+      }
+    }
+  }
+  return kScreenUncertain;
+}
+
+// Cold out-of-line default-split emitter (used by high-occupancy SIMD CSR kernels).
+template <uint Scorer, uint Mode>
+__attribute__((noinline))
+static void screen_store_default_split(
+    device Split* output, device float* cand_gains, ulong index,
+    long2 total_int, float2 scale, float2 node_bounds,
+    device const Split* inherited, uint node,
+    constant SplitParams& p, uint inherit) {
+  float3 stats = (Mode != kScreenRoot && (inherit & 1u)) ?
+      screen_inherited_parent<Scorer>(total_int, scale, inherited + node / 2u, node & 1u) :
+      screen_parent_stats<Scorer>(total_int, scale, p, node_bounds);
+  Split result = {-INFINITY, 0, 0, 0, 0, 0, -1, 0, stats.x, stats.x, stats.y, stats.z};
+  result.parent_weight = stats.x;
+  screen_store_split(output, cand_gains, index, result, inherit);
+}
+
+// Phase-5 v8 100%-LEAF 128-thread shallow split kernel (400 B TG SRAM, 12x
+// smaller than 256-thr -> 100% M4 Max 32-warp occupancy):
+// - 1 single exact int64 prefix scan + cancellation-free screen_candidate_delta_fast
+// - 2-barrier instant exit for warm rejected TGs (ZERO cell atomic!)
+// - 3-barrier instant exit for Wave-1 features pruned by peer's cell update!
+// - Straight-line ZERO-LOOP screen_paired_score_v8 (zero Split structs, zero
+//   cox_divide_bits, winner-only deferred weights, in-lane-31 parent)!
+template <uint Scorer, uint Mode, bool Dense, bool HasNodeCut = (Mode != kScreenRoot)>
+inline void evaluate_screened_feature_shallow128_v8(
+    device uint* histogram, device const float2* scales,
+    device const float* cuts, device const uint* counts, device const float* minima,
+    device const int* monotone, device const float2* bounds, device const uchar* allowed,
+    device Split* output, device float* cand_gains, device const long2* node_sums, constant SplitParams& p,
+    device const uint* parent_histogram, device const HistSubtract* subtraction,
+    device atomic_uint* node_cut, device const Split* inherited,
+    constant ScreenParams& sp, uint2 id, uint tid,
+    threadgroup float* wlo, threadgroup float* whi,
+    threadgroup long2* isums, threadgroup ushort* surv_entry, threadgroup long2* surv_left,
+    threadgroup uint* bkey, threadgroup atomic_uint* surv_count) {
+  if (id.x >= p.cols || id.y >= p.nodes || tid >= 128u) return;
+  uint lane = tid & 31u, group = tid >> 5;
+  uint feature = id.x, node = id.y, count = counts[feature];
+  uint bin0 = group * 64u + lane, bin1 = bin0 + 32u;
+  bool csr_missing = !Dense && (sp.inherit & kScreenCsrMissing);
+  bool paired = Mode == kScreenTerminal && (sp.inherit & kScreenPairSlots);
+  ulong index = ulong(node) * p.cols + feature;
+  ulong slot = paired ? ulong(node / 2u) * p.cols + feature : index;
+  ulong stride = ulong(p.bins) + 1ul;
+  device uint4* hist_p = reinterpret_cast<device uint4*>(histogram) + slot * stride;
+  long2 v0(0), v1(0);
+  if (Mode != kScreenRoot) {
+    HistSubtract task = subtraction[node / 2u];
+    bool derived = node == task.other;
+    if (derived) {
+      ulong entries = ulong(p.cols) * stride;
+      ulong feat_off = ulong(feature) * stride;
+      device const uint4* par_p = reinterpret_cast<device const uint4*>(parent_histogram) +
+                                  ulong(task.parent) * entries + feat_off;
+      device const uint4* built_p = paired ? hist_p :
+          (reinterpret_cast<device const uint4*>(histogram) + ulong(task.built) * entries + feat_off);
+      if (Mode == kScreenSubtracted) {
+        if (bin0 < p.bins) {
+          long2 s0 = as_type<long2>(par_p[bin0]) - as_type<long2>(built_p[bin0]);
+          hist_p[bin0] = as_type<uint4>(s0);
+          if (bin0 < count) v0 = s0;
+        }
+        if (bin1 < p.bins) {
+          long2 s1 = as_type<long2>(par_p[bin1]) - as_type<long2>(built_p[bin1]);
+          hist_p[bin1] = as_type<uint4>(s1);
+          if (bin1 < count) v1 = s1;
+        }
+        if (tid == 0u && !csr_missing) {
+          long2 miss = Dense ? long2(0) :
+              (as_type<long2>(par_p[p.bins]) - as_type<long2>(built_p[p.bins]));
+          hist_p[p.bins] = as_type<uint4>(miss);
+        }
+      } else {
+        if (bin0 < count) v0 = as_type<long2>(par_p[bin0]) - as_type<long2>(built_p[bin0]);
+        if (bin1 < count) v1 = as_type<long2>(par_p[bin1]) - as_type<long2>(built_p[bin1]);
+      }
+    } else {
+      if (bin0 < count) v0 = as_type<long2>(hist_p[bin0]);
+      if (bin1 < count) v1 = as_type<long2>(hist_p[bin1]);
+    }
+  } else {
+    if (bin0 < count) v0 = as_type<long2>(hist_p[bin0]);
+    if (bin1 < count) v1 = as_type<long2>(hist_p[bin1]);
+  }
+
+  long2 ip0 = histogram_prefix(v0, lane);
+  long2 ic0 = histogram_broadcast(ip0, 31u);
+  long2 ip1 = ic0 + histogram_prefix(v1, lane);
+  if (lane == 31u) isums[group] = ip1;
+  bool node_cut_enabled = HasNodeCut && sp.node_cut;
+  device atomic_uint* cell = node_cut_enabled ? node_cut + sp.cut_offset + node : node_cut;
+  if (tid == 0u) {
+    atomic_store_explicit(surv_count, 0u, memory_order_relaxed);
+    if (HasNodeCut) bkey[0] = node_cut_enabled ? atomic_load_explicit(cell, memory_order_relaxed) : 0u;
+  }
+  float2 scale = scales[p.group];
+  threadgroup_barrier(mem_flags::mem_threadgroup); // BARRIER 1
+
+  long2 icarry(0), exact_present(0);
+  #pragma unroll
+  for (uint w = 0u; w < 4u; ++w) {
+    long2 t = isums[w];
+    if (w < group) icarry += t;
+    exact_present += t;
+  }
+  long2 ex_l0 = icarry + ip0;
+  long2 ex_l1 = icarry + ip1;
+  long2 total_int(0);
+  if (Mode != kScreenRoot) {
+    total_int = node_sums[node];
+  } else if (csr_missing) {
+    total_int = screen_root_total(scales, p);
+  } else if (Dense) {
+    total_int = p.use_parent_sums ? node_sums[node] :
+                (p.padding0 != 0 ? screen_root_total(scales, p) : exact_present);
+  } else {
+    long2 miss_r = p.use_parent_sums ? (node_sums[node] - exact_present)
+                                     : as_type<long2>(hist_p[p.bins]);
+    total_int = exact_present + miss_r;
+  }
+  long2 missing = Dense ? long2(0) : (total_int - exact_present);
+  if (Mode != kScreenTerminal && csr_missing && tid == 0u)
+    hist_p[p.bins] = as_type<uint4>(missing);
+  bool has_missing = !Dense && (missing.x != 0 || missing.y != 0);
+  ScreenFastScale fs = make_screen_fast_scale(scale, p);
+  bool open = allowed[index] != 0;
+  if (!Dense && csr_missing && fs.valid && p.padding0 != 0 && ulong(exact_present.y) < fs.minimum_h) {
+    auto cert = reinterpret_cast<device const GradCert*>(scales + p.padding0);
+    if (!(cert[p.group].or_h_hi & 0x80000000u)) open = false;
+  }
+  float2 node_bounds = bounds[node];
+  uint pre_key = HasNodeCut ? bkey[0] : 0u;
+  if (!open) {
+    if (HasNodeCut) {
+      if (node_cut_enabled && pre_key == 0u) {
+        if (tid == 0u) bkey[1] = atomic_load_explicit(cell, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        pre_key = bkey[1];
+      }
+      if (pre_key) {
+        if (tid == 0u) screen_store_losing(output, cand_gains, index, sp.inherit);
+        return;
+      }
+    }
+    if (group == 0u)
+      screen_paired_score_v8<Dense, Mode>(
+          output, cand_gains, index, 0u, long2(0), total_int, scale, node_bounds,
+          inherited, node, count, feature, cuts, minima, p, 0u, lane, sp.inherit);
+    return;
+  }
+
+  float dlo = 0.0f, dhi = 0.0f;
+  ScreenDeltaNode dn;
+  bool screen = !(as_type<uint>(p.reg_alpha) & 0x7fffffffu) &&
+                !(as_type<uint>(p.max_delta_step) & 0x7fffffffu) && isfinite(p.reg_lambda) &&
+                monotone[feature] == 0 && as_type<uint>(node_bounds.x) == 0xff800000u &&
+                as_type<uint>(node_bounds.y) == 0x7f800000u &&
+                screen_prepare_delta_node<true>(total_int, scale, fs, p, dlo, dhi, dn) &&
+                dn.inv_qp > 0.0f;
+  float pre_cut = pre_key ? screen_safe_cutoff(screen_decode_key(pre_key)) : -INFINITY;
+  float k_rej = (HasNodeCut && screen) ? screen_delta_reject_k(dn, pre_cut) : 0.0f;
+  uint fc0 = kScreenInvalid, bc0 = kScreenInvalid, fc1 = kScreenInvalid, bc1 = kScreenInvalid;
+  float fh0 = -INFINITY, bh0 = -INFINITY, fh1 = -INFINITY, bh1 = -INFINITY;
+  float lo = -INFINITY;
+  for (uint s = 0u; s < 2u; ++s) {
+    uint b = s ? bin1 : bin0;
+    long2 v = s ? v1 : v0;
+    long2 ex_l = s ? ex_l1 : ex_l0;
+    bool nz = (v.x != 0 || v.y != 0);
+    for (uint dir = 0u; dir < (Dense ? 1u : 2u); ++dir) {
+      bool act = dir ? (has_missing && b < count && (nz || b + 1u == count))
+                     : (b < count && (nz || b == 0u) && (!Dense || b + 1u < count));
+      uint cls = kScreenInvalid;
+      float hi = -INFINITY;
+      if (act) {
+        if (screen) {
+          long2 cl = dir ? (total_int - (exact_present - (ex_l - v))) : ex_l;
+          float l_i = -INFINITY;
+          cls = screen_candidate_delta_fast(cl, total_int - cl, total_int, fs, dn, p.reg_lambda, k_rej, l_i, hi);
+          if (cls == kScreenValid) lo = max(lo, l_i);
+          else if (cls == kScreenUncertain) hi = INFINITY;
+        } else {
+          cls = kScreenUncertain;
+          hi = INFINITY;
+        }
+      }
+      if (s == 0u) { if (dir) { bc0 = cls; bh0 = hi; } else { fc0 = cls; fh0 = hi; } }
+      else         { if (dir) { bc1 = cls; bh1 = hi; } else { fc1 = cls; fh1 = hi; } }
+    }
+  }
+  float mlo = simd_max(lo);
+  if (lane == 0u) wlo[group] = mlo;
+  if (HasNodeCut) {
+    float lhi = max(max(fh0, bh0), max(fh1, bh1));
+    float mhi = simd_max(lhi);
+    if (lane == 0u) whi[group] = mhi;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup); // BARRIER 2
+
+  float final_cut = -INFINITY;
+  uint final_key = 0u;
+  if (HasNodeCut) {
+    float tg_max_hi = max(max(whi[0], whi[1]), max(whi[2], whi[3]));
+    if (pre_key && tg_max_hi < pre_cut) {
+      if (tid == 0u) screen_store_losing(output, cand_gains, index, sp.inherit);
+      return;
+    }
+    float loc_cut = max(max(wlo[0], wlo[1]), max(wlo[2], wlo[3]));
+    if (tid == 0u) {
+      uint k = pre_key;
+      uint lk = loc_cut > -INFINITY ? fp32_order_key(screen_safe_cutoff(loc_cut)) : 0u;
+      if (node_cut_enabled) {
+        if (lk > k) k = max(lk, atomic_fetch_max_explicit(cell, lk, memory_order_relaxed));
+        else k = max(k, atomic_load_explicit(cell, memory_order_relaxed));
+      } else {
+        k = max(k, lk);
+      }
+      bkey[1] = k;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup); // BARRIER 3
+    final_key = bkey[1];
+    final_cut = final_key ? screen_safe_cutoff(screen_decode_key(final_key)) : -INFINITY;
+    if (final_key && tg_max_hi < final_cut) {
+      if (tid == 0u) screen_store_losing(output, cand_gains, index, sp.inherit);
+      return;
+    }
+  } else {
+    float loc_cut = max(max(wlo[0], wlo[1]), max(wlo[2], wlo[3]));
+    final_cut = loc_cut > -INFINITY ? screen_safe_cutoff(loc_cut) : -INFINITY;
+  }
+
+  bool r_f0 = (fc0 == kScreenUncertain) || (fc0 == kScreenValid && fh0 >= final_cut);
+  bool r_b0 = !Dense && ((bc0 == kScreenUncertain) || (bc0 == kScreenValid && bh0 >= final_cut));
+  bool r_f1 = (fc1 == kScreenUncertain) || (fc1 == kScreenValid && fh1 >= final_cut);
+  bool r_b1 = !Dense && ((bc1 == kScreenUncertain) || (bc1 == kScreenValid && bh1 >= final_cut));
+  uint mine = uint(r_f0) + uint(r_b0) + uint(r_f1) + uint(r_b1);
+  uint wt = simd_sum(mine);
+  if (wt) {
+    uint rank = simd_prefix_exclusive_sum(mine);
+    uint base = 0u;
+    if (lane == 0u) base = atomic_fetch_add_explicit(surv_count, wt, memory_order_relaxed);
+    base = simd_broadcast(base, 0u) + rank;
+    if (r_f0) { if (base < 16u) { surv_entry[base] = ushort(bin0); surv_left[base] = ex_l0; } ++base; }
+    if (!Dense && r_b0) {
+      if (base < 16u) { surv_entry[base] = ushort(bin0 | 0x100u); surv_left[base] = total_int - (exact_present - (ex_l0 - v0)); }
+      ++base;
+    }
+    if (r_f1) { if (base < 16u) { surv_entry[base] = ushort(bin1); surv_left[base] = ex_l1; } ++base; }
+    if (!Dense && r_b1 && base < 16u) {
+      surv_entry[base] = ushort(bin1 | 0x100u); surv_left[base] = total_int - (exact_present - (ex_l1 - v1));
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup); // BARRIER 3 (root) or 4 (sub)
+  uint st = atomic_load_explicit(surv_count, memory_order_relaxed);
+  if (st == 0u && final_key) {
+    if (tid == 0u) screen_store_losing(output, cand_gains, index, sp.inherit);
+    return;
+  }
+
+  uint n_score = st;
+  if (st > 15u) {
+    // Rare (>15 survivors / ties) 4-warp exact reduction (1 screen_score loop!).
+    int2 sexp(split_stat_scale_exponent(scale.x), split_stat_scale_exponent(scale.y));
+    ulong lam_b = cox_float_bits(p.reg_lambda);
+    auto tot_s = scalar_histogram_sum_exp(total_int, sexp);
+    ulong before = scalar_valid_hessian(tot_s.y, 0.0f) ? screen_score(tot_s.x, cox_add_bits(tot_s.y, lam_b)) : 0ul;
+    float best_gain = -INFINITY;
+    uint best_order = 0xffffffffu, best_entry = 0u;
+    long2 best_left(0);
+    for (uint s = 0u; s < 2u; ++s) {
+      uint b = s ? bin1 : bin0;
+      long2 v = s ? v1 : v0;
+      long2 ex_l = s ? ex_l1 : ex_l0;
+      for (uint dir = 0u; dir < (Dense ? 1u : 2u); ++dir) {
+        bool act = s ? (dir ? r_b1 : r_f1) : (dir ? r_b0 : r_f0);
+        if (act) {
+          long2 cl = dir ? (total_int - (exact_present - (ex_l - v))) : ex_l;
+          long2 cr = total_int - cl;
+          auto ls = scalar_histogram_sum_exp(cl, sexp);
+          auto rs = scalar_histogram_sum_exp(cr, sexp);
+          if (scalar_valid_hessian(ls.y, p.min_child_weight) &&
+              scalar_valid_hessian(rs.y, p.min_child_weight)) {
+            ulong after = cox_add_bits(screen_score(ls.x, cox_add_bits(ls.y, lam_b)),
+                                       screen_score(rs.x, cox_add_bits(rs.y, lam_b)));
+            float g = hist_rounded_loss_change(before, after);
+            uint ord = dir ? (count + (count - 1u - b)) : b;
+            if (g > best_gain || (g == best_gain && g > -INFINITY && ord < best_order)) {
+              best_gain = g;
+              best_order = ord;
+              best_entry = dir ? (b | 0x100u) : b;
+              best_left = cl;
+            }
+          }
+        }
+      }
+    }
+    float wmax = simd_max(best_gain);
+    uint wfirst = simd_min(best_gain == wmax ? best_order : 0xffffffffu);
+    uint wwin = simd_min(best_gain == wmax && best_order == wfirst ? lane : 0xffffffffu);
+    if (lane == wwin) {
+      wlo[group] = best_gain;
+      whi[group] = as_type<float>(best_order);
+      surv_entry[group] = ushort(best_entry);
+      surv_left[group] = best_left;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (group != 0u) return;
+    float g = lane < 4u ? wlo[lane] : -INFINITY;
+    uint ord = lane < 4u ? as_type<uint>(whi[lane]) : 0xffffffffu;
+    float gmax = simd_max(g);
+    if (gmax > -INFINITY) {
+      uint gfirst = simd_min(g == gmax ? ord : 0xffffffffu);
+      uint sel = simd_min(lane < 4u && g == gmax && ord == gfirst ? lane : 0xffffffffu);
+      if (lane == 0u) {
+        surv_entry[0] = surv_entry[sel];
+        surv_left[0] = surv_left[sel];
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      n_score = 1u;
+    } else {
+      n_score = 0u;
+    }
+  }
+
+  if (group != 0u) return;
+  uint slot_i = n_score ? min(lane >> 1, n_score - 1u) : 0u;
+  uint s_ent = n_score ? uint(surv_entry[slot_i]) : 0u;
+  long2 s_lft = n_score ? surv_left[slot_i] : long2(0);
+  screen_paired_score_v8<Dense, Mode>(
+      output, cand_gains, index, s_ent, s_lft, total_int, scale, node_bounds,
+      inherited, node, count, feature, cuts, minima, p, n_score, lane, sp.inherit);
+}
+
 #define SCREEN_SPLIT_STORAGE \
   threadgroup long2 sums[8], prefixes[256]; \
   threadgroup float lower[8]; \
@@ -2338,9 +2928,10 @@ inline void evaluate_screened_feature_simd_fp32(
 #define SCREEN_SPLIT_KERNEL(name, scorer, mode, dense, fast_bounds) \
   kernel void name(SCREEN_SPLIT_ARGUMENTS) { \
     SCREEN_SPLIT_STORAGE; \
+    uint2 pair_id = (sp.inherit & 2u) ? uint2(id.y, id.x) : id; \
     evaluate_screened_feature<scorer, mode, dense, fast_bounds>(histogram, scales, cuts, counts, minima, monotone, \
         bounds, allowed, output, cand_gains, node_sums, p, parent_histogram, subtraction, node_cut, statistics, \
-        inherited, sp, id, tid, sums, prefixes, lower, bounded, survivors, &survivor_count, choices, parent); \
+        inherited, sp, pair_id, tid, sums, prefixes, lower, bounded, survivors, &survivor_count, choices, parent); \
   }
 
 #define SCREEN_SPLIT_NATIVE_KERNEL(name, scorer, mode, dense) \
@@ -2410,9 +3001,10 @@ SCREEN_ROOT_NATIVE_KERNEL(evaluate_splits_screened_root_gain_stats_score_native,
 #define SCREEN_ROOT_CUT_KERNEL(name, scorer, dense) \
   kernel void name(SCREEN_ROOT_CUT_ARGUMENTS) { \
     SCREEN_SPLIT_STORAGE; \
+    uint2 pair_id = (sp.inherit & 2u) ? uint2(id.y, id.x) : id; \
     evaluate_screened_feature<scorer, kScreenRoot, dense, true, true>(histogram, scales, cuts, counts, minima, monotone, \
         bounds, allowed, output, cand_gains, node_sums, p, histogram, nullptr, node_cut, statistics, nullptr, \
-        sp, id, tid, sums, prefixes, lower, bounded, survivors, &survivor_count, choices, parent); \
+        sp, pair_id, tid, sums, prefixes, lower, bounded, survivors, &survivor_count, choices, parent); \
   }
 
 SCREEN_ROOT_CUT_KERNEL(evaluate_splits_screened_root_cut_gain_stats_missing_native, 1, false)
@@ -3109,325 +3701,39 @@ SCREEN_PAIRED_KERNEL(evaluate_splits_screened_paired_subtracted_csr, 2, kScreenS
 SCREEN_PAIRED_KERNEL(evaluate_splits_screened_paired_terminal_csr, 2, kScreenTerminal, false, true)
 #undef SCREEN_PAIRED_KERNEL
 
-// Low-barrier 128-thread (4 warps x 2 contiguous 32-bin chunks) shallow split kernel
-// for depths 0..2: 2 barriers and 880B TG SRAM on the common path (<=32 survivors).
-template <uint Scorer, uint Mode, bool Dense, bool HasNodeCut = (Mode != kScreenRoot)>
-inline void evaluate_screened_feature_shallow128(
-    device uint* histogram, device const float2* scales,
-    device const float* cuts, device const uint* counts, device const float* minima,
-    device const int* monotone, device const float2* bounds, device const uchar* allowed,
-    device Split* output, device float* cand_gains, device const long2* node_sums, constant SplitParams& p,
-    device const uint* parent_histogram, device const HistSubtract* subtraction,
-    device atomic_uint* node_cut, device const Split* inherited,
-    constant ScreenParams& sp, uint2 id, uint tid,
-    threadgroup long2* group_sums, threadgroup float* group_lower, threadgroup uint* bounded,
-    threadgroup ushort* surv_entry, threadgroup float* surv_hi, threadgroup long2* surv_left,
-    threadgroup atomic_uint* surv_count, threadgroup uint* choices, threadgroup uint* parent) {
-  if (id.x >= p.cols || id.y >= p.nodes || tid >= 128u) return;
-  uint lane = tid & 31u, group = tid >> 5;
-  uint feature = id.x, node = id.y, count = counts[feature];
-  uint bin0 = group * 64u + lane, bin1 = bin0 + 32u;
-  bool csr_missing = !Dense && (sp.inherit & kScreenCsrMissing);
-  ulong index = ulong(node) * p.cols + feature;
-  ulong offset = index * (p.bins + 1u) * 4ul;
-  long2 v0(0), v1(0);
-  if (Mode != kScreenRoot) {
-    HistSubtract task = subtraction[node / 2u];
-    bool derived = node == task.other;
-    if (derived) {
-      ulong entries = ulong(p.cols) * (p.bins + 1u);
-      ulong feat_off = ulong(feature) * (p.bins + 1u);
-      ulong p_off = (ulong(task.parent) * entries + feat_off) * 4ul;
-      ulong b_off = (ulong(task.built) * entries + feat_off) * 4ul;
-      ulong o_off = (ulong(task.other) * entries + feat_off) * 4ul;
-      if (Mode == kScreenSubtracted) {
-        if (bin0 < p.bins) {
-          ulong w0 = ulong(bin0) * 4ul;
-          long2 s0 = screen_load_bin(parent_histogram, p_off + w0) - screen_load_bin(histogram, b_off + w0);
-          *reinterpret_cast<device uint4*>(histogram + o_off + w0) = as_type<uint4>(s0);
-          if (bin0 < count) v0 = s0;
-        }
-        if (bin1 < p.bins) {
-          ulong w1 = ulong(bin1) * 4ul;
-          long2 s1 = screen_load_bin(parent_histogram, p_off + w1) - screen_load_bin(histogram, b_off + w1);
-          *reinterpret_cast<device uint4*>(histogram + o_off + w1) = as_type<uint4>(s1);
-          if (bin1 < count) v1 = s1;
-        }
-        if (tid == 0 && !csr_missing) {
-          ulong mw = ulong(p.bins) * 4ul;
-          long2 miss = Dense ? long2(0) :
-              screen_load_bin(parent_histogram, p_off + mw) - screen_load_bin(histogram, b_off + mw);
-          *reinterpret_cast<device uint4*>(histogram + o_off + mw) = as_type<uint4>(miss);
-        }
-      } else {
-        if (bin0 < count) {
-          ulong w0 = ulong(bin0) * 4ul;
-          v0 = screen_load_bin(parent_histogram, p_off + w0) - screen_load_bin(histogram, b_off + w0);
-        }
-        if (bin1 < count) {
-          ulong w1 = ulong(bin1) * 4ul;
-          v1 = screen_load_bin(parent_histogram, p_off + w1) - screen_load_bin(histogram, b_off + w1);
-        }
-      }
-    } else {
-      if (bin0 < count) v0 = screen_load_bin(histogram, offset + ulong(bin0) * 4ul);
-      if (bin1 < count) v1 = screen_load_bin(histogram, offset + ulong(bin1) * 4ul);
-    }
-  } else {
-    if (bin0 < count) v0 = screen_load_bin(histogram, offset + ulong(bin0) * 4ul);
-    if (bin1 < count) v1 = screen_load_bin(histogram, offset + ulong(bin1) * 4ul);
-  }
-  long2 p0 = histogram_prefix(v0, lane);
-  long2 s0 = histogram_broadcast(p0, 31);
-  long2 p1 = s0 + histogram_prefix(v1, lane);
-  if (lane == 31u) group_sums[group] = p1;
-  bool node_cut_enabled = HasNodeCut && sp.node_cut;
-  device atomic_uint* cell = node_cut_enabled ? node_cut + sp.cut_offset + node : node_cut;
-  if (tid == 0) {
-    atomic_store_explicit(surv_count, 0u, memory_order_relaxed);
-    bounded[2] = node_cut_enabled ? atomic_load_explicit(cell, memory_order_relaxed) : 0u;
-  }
-  float2 scale = scales[p.group];
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  long2 gpart = (lane && lane <= 4u) ? group_sums[lane - 1u] : long2(0);
-  long2 gscan = histogram_prefix(gpart, lane);
-  long2 present = histogram_broadcast(gscan, 4);
-  long2 preceding = histogram_broadcast(gscan, group);
-  long2 left0 = preceding + p0, left1 = preceding + p1;
-  long2 total_int = Mode != kScreenRoot ? node_sums[node] :
-      csr_missing ? screen_root_total(scales, p) :
-      Dense ? present : present + screen_load_bin(histogram, offset + ulong(p.bins) * 4ul);
-  long2 missing = Dense ? long2(0) : (total_int - present);
-  if (Mode != kScreenTerminal && csr_missing && tid == 0)
-    *reinterpret_cast<device long2*>(histogram + offset + ulong(p.bins) * 4ul) = missing;
-
-  bool feat_open = allowed[index] != 0;
-  bool has_missing = !Dense && (missing.x != 0 || missing.y != 0);
-  float2 node_bounds = bounds[node];
-  ScreenFastScale fs = make_screen_fast_scale(scale, p);
-  float plo = 0, phi = 0;
-  bool screen = feat_open && !(as_type<uint>(p.reg_alpha) & 0x7fffffffu) &&
-                !(as_type<uint>(p.max_delta_step) & 0x7fffffffu) && isfinite(p.reg_lambda) &&
-                monotone[feature] == 0 && as_type<uint>(node_bounds.x) == 0xff800000u &&
-                as_type<uint>(node_bounds.y) == 0x7f800000u &&
-                screen_parent_gain<true>(total_int, scale, p, plo, phi);
-  uint pre_key = node_cut_enabled ? bounded[2] : 0u;
-  float pre_cutoff = pre_key ? screen_safe_cutoff(screen_decode_key(pre_key)) : -INFINITY;
-  float t_safe = (node_cut_enabled && screen) ? screen_reject_threshold(plo, pre_cutoff) : 0.0f;
-
-  uint cls[4] = {kScreenInvalid, kScreenInvalid, kScreenInvalid, kScreenInvalid};
-  float hi_v[4] = {0, 0, 0, 0};
-  long2 cand_l[4] = {left0, long2(0), left1, long2(0)};
-  ushort cand_e[4] = {ushort(bin0), ushort(bin0 | 0x100u), ushort(bin1), ushort(bin1 | 0x100u)};
-  bool act[4] = {false, false, false, false};
-  if (feat_open) {
-    bool nz0 = v0.x != 0 || v0.y != 0, nz1 = v1.x != 0 || v1.y != 0;
-    act[0] = bin0 < count && (nz0 || bin0 == 0);
-    act[2] = bin1 < count && (nz1 || bin1 == 0);
-    if (has_missing) {
-      act[1] = bin0 < count && (nz0 || bin0 + 1u == count);
-      act[3] = bin1 < count && (nz1 || bin1 + 1u == count);
-      cand_l[1] = total_int - (present - (left0 - v0));
-      cand_l[3] = total_int - (present - (left1 - v1));
-    }
-  }
-  float lane_lo = -INFINITY;
-  #pragma unroll
-  for (uint k = 0; k < 4u; ++k) {
-    if (Dense && (k & 1u)) continue;
-    if (act[k]) {
-      float lo = 0, hi = 0;
-      cls[k] = screen ? screen_candidate_fast<true>(cand_l[k], total_int - cand_l[k], scale, fs,
-                                                    plo, phi, p, lo, hi, t_safe)
-                      : kScreenUncertain;
-      if (cls[k] == kScreenValid) { hi_v[k] = hi; lane_lo = max(lane_lo, lo); }
-    }
-  }
-  float warp_lower = simd_max(lane_lo);
-  float warp_cutoff = pre_cutoff;
-  if (warp_lower > -INFINITY) warp_cutoff = max(warp_cutoff, screen_safe_cutoff(warp_lower));
-  bool surv[4] = {false, false, false, false};
-  #pragma unroll
-  for (uint k = 0; k < 4u; ++k) {
-    if (Dense && (k & 1u)) continue;
-    surv[k] = cls[k] == kScreenUncertain || (cls[k] == kScreenValid && hi_v[k] >= warp_cutoff);
-  }
-  if (lane == 0) group_lower[group] = warp_lower;
-  uint mine = uint(surv[0]) + uint(surv[1]) + uint(surv[2]) + uint(surv[3]);
-  uint rank = simd_prefix_exclusive_sum(mine);
-  uint simd_total = simd_sum(mine);
-  uint base = 0;
-  if (lane == 0 && simd_total)
-    base = atomic_fetch_add_explicit(surv_count, simd_total, memory_order_relaxed);
-  base = simd_broadcast(base, 0) + rank;
-  uint cur = base;
-  #pragma unroll
-  for (uint k = 0; k < 4u; ++k) {
-    if (Dense && (k & 1u)) continue;
-    if (surv[k]) {
-      if (cur < 32u) {
-        surv_entry[cur] = cand_e[k];
-        surv_hi[cur] = cls[k] == kScreenUncertain ? INFINITY : hi_v[k];
-        surv_left[cur] = cand_l[k];
-      }
-      ++cur;
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint surv_total = atomic_load_explicit(surv_count, memory_order_relaxed);
-  if (surv_total <= 32u) {
-    if (group) return;
-    float local_cutoff = simd_max(lane < 4u ? group_lower[lane] : -INFINITY);
-    float final_cutoff = max(pre_cutoff, local_cutoff > -INFINITY ? screen_safe_cutoff(local_cutoff) : -INFINITY);
-    if (node_cut_enabled) {
-      uint key = pre_key;
-      if (lane == 0) {
-        uint local_key = local_cutoff > -INFINITY ? fp32_order_key(screen_safe_cutoff(local_cutoff)) : 0u;
-        if (local_key > key)
-          key = max(local_key, atomic_fetch_max_explicit(cell, local_key, memory_order_relaxed));
-        else
-          key = max(key, atomic_load_explicit(cell, memory_order_relaxed));
-      }
-      float node_val = screen_decode_key(simd_broadcast(key, 0));
-      if (node_val > -INFINITY) final_cutoff = max(final_cutoff, screen_safe_cutoff(node_val));
-    }
-    bool keep = lane < surv_total && surv_hi[lane] >= final_cutoff;
-    uint final_survivors = simd_sum(uint(keep));
-    float s_hi = keep ? surv_hi[lane] : -INFINITY;
-    long2 s_left = keep ? surv_left[lane] : long2(0);
-    if (final_survivors && screen) {
-      keep = screen_delta_filter_warp(keep, s_left, total_int, fs, plo, phi, p,
-                                      node_cut_enabled, cell, lane, s_hi, final_cutoff);
-      final_survivors = simd_sum(uint(keep));
-    }
-    if (!final_survivors && final_cutoff > -INFINITY) {
-      if (lane == 0) screen_store_losing(output, cand_gains, index, sp.inherit);
-      return;
-    }
-    float3 node_stats = Mode != kScreenRoot && (sp.inherit & 1u) ?
-        screen_inherited_parent<Scorer>(total_int, scale, inherited + node / 2u, node & 1u) :
-        screen_parent_stats<Scorer>(total_int, scale, p, node_bounds);
-    if (!final_survivors) {
-      if (lane == 0) {
-        Split result = {-INFINITY, 0, 0, 0, 0, 0, -1, 0, node_stats.x, node_stats.x, node_stats.y, node_stats.z};
-        result.parent_weight = node_stats.x;
-        screen_store_split(output, cand_gains, index, result, sp.inherit);
-      }
-      return;
-    }
-    if (Scorer && final_survivors <= 15u) {
-      uint mask = uint(simd_vote::vote_t(simd_ballot(keep)));
-      uint src = screen_select_nth_bit(mask, min(lane / 2u, final_survivors - 1u));
-      screen_paired_score<Dense>(output, cand_gains, index, surv_entry[src], surv_left[src], total_int, scale,
-                                 node_stats, count, feature, cuts, minima, p, final_survivors, lane, sp.inherit);
-      return;
-    }
-    float w = node_stats.x;
-    Split initial = {-INFINITY, 0, 0, 0, 0, 0, -1, 0, w, w, node_stats.y, node_stats.z};
-    initial.parent_weight = w;
-    Split best = initial;
-    uint order = 0xffffffffu;
-    if (keep) {
-      ScreenHeld held = {surv_entry[lane], kScreenValid, surv_hi[lane], surv_left[lane], total_int - surv_left[lane]};
-      screen_simd_score<Scorer, Dense>(best, order, held, initial, count, feature, scale, cuts, minima, p, sp.inherit);
-    }
-    float maximum = simd_max(best.gain);
-    uint first_order = simd_min(best.gain == maximum ? order : 0xffffffffu);
-    uint winner = simd_min(best.gain == maximum && order == first_order ? lane : 0xffffffffu);
-    if (lane == winner) screen_store_split(output, cand_gains, index, best, sp.inherit);
-    return;
-  }
-  // Rare >32 survivor overflow: score directly from register-held cand_l[0..3].
-  float local_cutoff = simd_max(lane < 4u ? group_lower[lane] : -INFINITY);
-  if (node_cut_enabled && tid == 0) {
-    uint key = pre_key;
-    uint local_key = local_cutoff > -INFINITY ? fp32_order_key(screen_safe_cutoff(local_cutoff)) : 0u;
-    if (local_key > key)
-      key = max(local_key, atomic_fetch_max_explicit(cell, local_key, memory_order_relaxed));
-    else
-      key = max(key, atomic_load_explicit(cell, memory_order_relaxed));
-    bounded[0] = key;
-  }
-  if (node_cut_enabled) threadgroup_barrier(mem_flags::mem_threadgroup);
-  float final_cutoff = max(pre_cutoff, local_cutoff > -INFINITY ? screen_safe_cutoff(local_cutoff) : -INFINITY);
-  if (node_cut_enabled) {
-    float node_val = screen_decode_key(bounded[0]);
-    if (node_val > -INFINITY) final_cutoff = max(final_cutoff, screen_safe_cutoff(node_val));
-  }
-  float3 node_stats;
-  if (Mode != kScreenRoot && (sp.inherit & 1u)) {
-    node_stats = screen_inherited_parent<Scorer>(total_int, scale, inherited + node / 2u, node & 1u);
-  } else {
-    if (tid == 0) screen_parent<Scorer>(total_int, scale, p, node_bounds, parent);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    node_stats = float3(as_type<float>(parent[0]), as_type<float>(parent[1]), as_type<float>(parent[2]));
-  }
-  float w = node_stats.x;
-  Split initial = {-INFINITY, 0, 0, 0, 0, 0, -1, 0, w, w, node_stats.y, node_stats.z};
-  initial.parent_weight = w;
-  Split best = initial;
-  uint order = 0xffffffffu;
-  #pragma unroll
-  for (uint k = 0; k < 4u; ++k) {
-    if (Dense && (k & 1u)) continue;
-    if (surv[k] && (cls[k] == kScreenUncertain || hi_v[k] >= final_cutoff)) {
-      ScreenHeld held = {cand_e[k], kScreenValid, 0, cand_l[k], total_int - cand_l[k]};
-      screen_simd_score<Scorer, Dense>(best, order, held, initial, count, feature, scale, cuts, minima, p, sp.inherit);
-    }
-  }
-  float maximum = simd_max(best.gain);
-  uint first_order = simd_min(best.gain == maximum ? order : 0xffffffffu);
-  uint winner = simd_min(best.gain == maximum && order == first_order ? lane : 0xffffffffu);
-  if (lane == winner) {
-    choices[group * 3u] = as_type<uint>(best.gain);
-    choices[group * 3u + 1u] = order;
-    choices[group * 3u + 2u] = tid;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (group == 0) {
-    float g = lane < 4u ? as_type<float>(choices[lane * 3u]) : -INFINITY;
-    uint pos = lane < 4u ? choices[lane * 3u + 1u] : 0xffffffffu;
-    float gmax = simd_max(g);
-    uint gfirst = simd_min(g == gmax ? pos : 0xffffffffu);
-    uint sel = simd_min(lane < 4u && g == gmax && pos == gfirst ? lane : 0xffffffffu);
-    if (lane == 0) choices[12] = choices[sel * 3u + 2u];
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid == choices[12]) screen_store_split(output, cand_gains, index, best, sp.inherit);
-}
-
 #define SCREEN_SHALLOW_STORAGE \
-  threadgroup long2 group_sums[4]; \
-  threadgroup float group_lower[4]; \
-  threadgroup uint bounded[4]; \
-  threadgroup ushort surv_entry[32]; \
-  threadgroup float surv_hi[32]; \
-  threadgroup long2 surv_left[32]; \
-  threadgroup atomic_uint surv_count; \
-  threadgroup uint choices[13], parent[3]
+  threadgroup float wlo[4], whi[4]; \
+  threadgroup long2 isums[4]; \
+  threadgroup ushort surv_entry[16]; \
+  threadgroup long2 surv_left[16]; \
+  threadgroup uint bkey[2]; \
+  threadgroup atomic_uint surv_count
 
 #define SCREEN_SHALLOW_SPLIT_KERNEL(name, scorer, mode, dense) \
   kernel void name(SCREEN_SPLIT_ARGUMENTS) { \
     SCREEN_SHALLOW_STORAGE; \
-    evaluate_screened_feature_shallow128<scorer, mode, dense>(histogram, scales, cuts, counts, minima, monotone, \
-        bounds, allowed, output, cand_gains, node_sums, p, parent_histogram, subtraction, node_cut, inherited, sp, id, tid, \
-        group_sums, group_lower, bounded, surv_entry, surv_hi, surv_left, &surv_count, choices, parent); \
+    uint2 pair_id = (sp.inherit & 2u) ? uint2(id.y, id.x) : id; \
+    evaluate_screened_feature_shallow128_v8<scorer, mode, dense>(histogram, scales, cuts, counts, minima, monotone, \
+        bounds, allowed, output, cand_gains, node_sums, p, parent_histogram, subtraction, node_cut, inherited, sp, pair_id, tid, \
+        wlo, whi, isums, surv_entry, surv_left, bkey, &surv_count); \
   }
 
 #define SCREEN_SHALLOW_ROOT_KERNEL(name, scorer, dense) \
   kernel void name(SCREEN_ROOT_ARGUMENTS) { \
     SCREEN_SHALLOW_STORAGE; \
-    evaluate_screened_feature_shallow128<scorer, kScreenRoot, dense>(histogram, scales, cuts, counts, minima, monotone, \
-        bounds, allowed, output, cand_gains, node_sums, p, histogram, nullptr, nullptr, nullptr, sp, id, tid, \
-        group_sums, group_lower, bounded, surv_entry, surv_hi, surv_left, &surv_count, choices, parent); \
+    uint2 pair_id = (sp.inherit & 2u) ? uint2(id.y, id.x) : id; \
+    evaluate_screened_feature_shallow128_v8<scorer, kScreenRoot, dense, false>(histogram, scales, cuts, counts, minima, monotone, \
+        bounds, allowed, output, cand_gains, node_sums, p, histogram, nullptr, nullptr, nullptr, sp, pair_id, tid, \
+        wlo, whi, isums, surv_entry, surv_left, bkey, &surv_count); \
   }
 
 #define SCREEN_SHALLOW_ROOT_CUT_KERNEL(name, scorer, dense) \
   kernel void name(SCREEN_ROOT_CUT_ARGUMENTS) { \
     SCREEN_SHALLOW_STORAGE; \
-    evaluate_screened_feature_shallow128<scorer, kScreenRoot, dense, true>(histogram, scales, cuts, counts, minima, monotone, \
-        bounds, allowed, output, cand_gains, node_sums, p, histogram, nullptr, node_cut, nullptr, sp, id, tid, \
-        group_sums, group_lower, bounded, surv_entry, surv_hi, surv_left, &surv_count, choices, parent); \
+    uint2 pair_id = (sp.inherit & 2u) ? uint2(id.y, id.x) : id; \
+    evaluate_screened_feature_shallow128_v8<scorer, kScreenRoot, dense, true>(histogram, scales, cuts, counts, minima, monotone, \
+        bounds, allowed, output, cand_gains, node_sums, p, histogram, nullptr, node_cut, nullptr, sp, pair_id, tid, \
+        wlo, whi, isums, surv_entry, surv_left, bkey, &surv_count); \
   }
 
 SCREEN_SHALLOW_ROOT_KERNEL(evaluate_splits_screened_root_gain_stats_native_shallow128, 1, true)
@@ -3451,9 +3757,145 @@ SCREEN_SHALLOW_SPLIT_KERNEL(evaluate_splits_screened_terminal_gain_stats_score_m
 #undef SCREEN_SHALLOW_SPLIT_KERNEL
 #undef SCREEN_SHALLOW_STORAGE
 
-// Wave-2 sparse-masked CSR split kernel (companion to histogram_csr_rows_masked +
-// histogram_csr_clear_masked). Uses 256-bit per-(node, feature) dirty-bin masks
-// (8 uint words/feature) to skip empty CSR columns and untouched 32-bin chunks.
+// Rare (<1.5%) out-of-line winning-warp exact int64 prefix reconstruct + paired
+// B64 scorer for >32-bin CSR masked columns.
+template <uint Mode>
+__attribute__((noinline))
+static void screen_csr_masked_win_score(
+    device const uint4* hist_p, device const uint4* par_p, device const uint4* built_p,
+    device const float* cuts, device const float* minima,
+    device Split* output, device float* cand_gains, device const Split* inherited,
+    constant SplitParams& p, uint inherit,
+    uint node, uint feature, uint count, ulong index,
+    bool derived, bool has_missing, uint nz_read, uint w_read, uint w_par, uint w_blt,
+    long2 total_int, long2 assumed_present, float2 scale, float2 node_bounds,
+    uint s_entry, uint final_survivors, uint lane) {
+  uint target_bin = s_entry & 0xffu;
+  bool target_rev = (s_entry & 0x100u) != 0u;
+  uint max_bin = simd_max(lane < final_survivors ? target_bin : 0u);
+  long2 s_left(0), rcarry(0);
+  uint bit = 1u << lane;
+  uint rc = nz_read;
+  while (rc) {
+    uint c = ctz(rc);
+    rc &= rc - 1u;
+    if (c * 32u > max_bin) break;
+    uint bin = c * 32u + lane;
+    uint m_read = simd_broadcast(w_read, ushort(c));
+    uint m_par = derived ? simd_broadcast(w_par, ushort(c)) : 0u;
+    uint m_blt = derived ? simd_broadcast(w_blt, ushort(c)) : 0u;
+    long2 v(0);
+    if ((m_read & bit) && bin < count) {
+      if (Mode == kScreenSubtracted) {
+        v = as_type<long2>(hist_p[bin]);
+      } else if (derived) {
+        long2 pv = (m_par & bit) ? as_type<long2>(par_p[bin]) : long2(0);
+        long2 bv = (m_blt & bit) ? as_type<long2>(built_p[bin]) : long2(0);
+        v = pv - bv;
+      } else {
+        v = as_type<long2>(hist_p[bin]);
+      }
+    }
+    long2 pfx = histogram_prefix(v, lane);
+    long2 left = rcarry + pfx;
+    rcarry = histogram_broadcast(left, 31u);
+    uint src = target_bin & 31u;
+    long2 picked = screen_shuffle_long2(left, src);
+    long2 picked_v = has_missing ? screen_shuffle_long2(v, src) : long2(0);
+    if (lane < final_survivors && (target_bin >> 5) == c)
+      s_left = target_rev ? (total_int - (assumed_present - (picked - picked_v))) : picked;
+  }
+  float3 node_stats = (inherit & 1u) ?
+      screen_inherited_parent<2>(total_int, scale, inherited + node / 2u, node & 1u) :
+      screen_parent_stats<2>(total_int, scale, p, node_bounds);
+  screen_paired_score_multi<false>(output, cand_gains, index, s_entry & 0x1ffu, s_left,
+                                   total_int, scale, node_stats, count, feature, cuts,
+                                   minima, p, final_survivors, lane, inherit);
+}
+
+// Ultra-rare (<0.01%) out-of-line exact int64 fallback for CSR masked SIMD.
+template <uint Mode>
+__attribute__((noinline))
+static void screen_csr_masked_exact_fallback(
+    device uint4* hist_p, device const uint4* par_p, device const uint4* built_p,
+    device uint* cur_bin_mask, ulong cur_mask_off,
+    device const float* cuts, device const float* minima,
+    device Split* output, device float* cand_gains, device const Split* inherited,
+    constant SplitParams& p, uint inherit,
+    uint node, uint feature, uint count, ulong index,
+    bool derived, bool do_mat, bool has_missing,
+    uint nz_read, uint nz_touch, uint w_read, uint w_par, uint w_blt, uint w_touch,
+    long2 total_int, long2 assumed_present, float2 scale, float2 node_bounds, uint lane) {
+  float3 node_stats = (inherit & 1u) ?
+      screen_inherited_parent<2>(total_int, scale, inherited + node / 2u, node & 1u) :
+      screen_parent_stats<2>(total_int, scale, p, node_bounds);
+  float w = node_stats.x;
+  Split initial = {-INFINITY, 0, 0, 0, 0, 0, -1, 0, w, w, node_stats.y, node_stats.z};
+  initial.parent_weight = w;
+  Split best = initial;
+  uint order = 0xffffffffu;
+  long2 fb_carry(0);
+  uint bit = 1u << lane;
+  uint new_mask_lane = 0u;
+  uint ac = do_mat ? nz_touch : nz_read;
+  while (ac) {
+    uint c = ctz(ac);
+    ac &= ac - 1u;
+    uint bin = c * 32u + lane;
+    bool in_range = bin < count;
+    uint m_read = simd_broadcast(w_read, ushort(c));
+    uint m_par = derived ? simd_broadcast(w_par, ushort(c)) : 0u;
+    uint m_blt = derived ? simd_broadcast(w_blt, ushort(c)) : 0u;
+    long2 v(0);
+    if ((m_read & bit) && bin < p.bins) {
+      if (derived) {
+        if (!do_mat && Mode == kScreenSubtracted) {
+          v = as_type<long2>(hist_p[bin]);
+        } else {
+          long2 pv = (m_par & bit) ? as_type<long2>(par_p[bin]) : long2(0);
+          long2 bv = (m_blt & bit) ? as_type<long2>(built_p[bin]) : long2(0);
+          v = pv - bv;
+        }
+      } else {
+        v = as_type<long2>(hist_p[bin]);
+      }
+    }
+    if (do_mat) {
+      uint m_touch = simd_broadcast(w_touch, ushort(c));
+      if ((m_touch & bit) && bin < p.bins) hist_p[bin] = as_type<uint4>(v);
+      bool nz_m = in_range && (v.x != 0 || v.y != 0);
+      uint nz_bits = uint(simd_vote::vote_t(simd_ballot(nz_m)));
+      if (lane == c) new_mask_lane = nz_bits;
+      if (!m_read) continue;
+    }
+    if (!in_range) v = long2(0);
+    long2 pfx = histogram_prefix(v, lane);
+    long2 left = fb_carry + pfx;
+    fb_carry = histogram_broadcast(left, 31u);
+    bool nonzero = (v.x != 0 || v.y != 0);
+    bool f_act = in_range && (nonzero || bin == 0u);
+    bool b_act = has_missing && in_range && (nonzero || bin + 1u == count);
+    for (uint dir = 0u; dir < 2u; ++dir) {
+      bool active = dir ? b_act : f_act;
+      if (active) {
+        long2 lsum = dir ? (total_int - (assumed_present - (left - v))) : left;
+        ScreenHeld held = {dir ? (bin | 0x100u) : bin, kScreenValid, 0.0f, lsum, total_int - lsum};
+        screen_simd_score<2, false>(best, order, held, initial, count, feature, scale,
+                                    cuts, minima, p, inherit);
+      }
+    }
+  }
+  if (do_mat && lane < 8u) cur_bin_mask[cur_mask_off + lane] = new_mask_lane;
+  float maximum = simd_max(best.gain);
+  uint first_order = simd_min(best.gain == maximum ? order : 0xffffffffu);
+  uint winner = simd_min(best.gain == maximum && order == first_order ? lane : 0xffffffffu);
+  if (lane == winner) screen_store_split(output, cand_gains, index, best, inherit);
+}
+
+// Phase-5 Idea-B sparse-masked CSR split kernel (zero-overhead 128 B
+// histogram_csr_rows_masked + L1-hot built_p pre-sum + par_p[p.bins] single-pass
+// over par_p[0..255], ZERO mem_device barrier, ZERO rbin/rv cache bloat, and
+// out-of-line noinline B64 tails for full M4 Max SIMD occupancy!).
 template <uint Mode>
 inline void evaluate_screened_csr_masked_simd(
     device uint* histogram, device const float2* scales,
@@ -3469,13 +3911,16 @@ inline void evaluate_screened_csr_masked_simd(
   ulong index = ulong(node) * p.cols + feature;
   bool pair_slots = Mode == kScreenTerminal && (sp.inherit & kScreenPairSlots);
   ulong slot = pair_slots ? ulong(node / 2u) * p.cols + feature : index;
-  ulong offset = slot * (p.bins + 1u) * 4ul;
+  ulong stride = ulong(p.bins) + 1ul;
+  device uint4* hist_p = reinterpret_cast<device uint4*>(histogram) + slot * stride;
   HistSubtract task = subtraction[node / 2u];
   bool derived = node == task.other;
-  ulong entries = ulong(p.cols) * (p.bins + 1u);
-  ulong feat_off = ulong(feature) * (p.bins + 1u);
-  ulong parent_offset = (ulong(task.parent) * entries + feat_off) * 4ul;
-  ulong built_offset = pair_slots ? offset : (ulong(task.built) * entries + feat_off) * 4ul;
+  ulong entries = ulong(p.cols) * stride;
+  ulong feat_off = ulong(feature) * stride;
+  device const uint4* par_p = reinterpret_cast<device const uint4*>(parent_histogram) +
+                              ulong(task.parent) * entries + feat_off;
+  device const uint4* built_p = pair_slots ? hist_p :
+      (reinterpret_cast<device const uint4*>(histogram) + ulong(task.built) * entries + feat_off);
 
   ulong cur_mask_off = slot * 8ul;
   ulong par_mask_off = (ulong(task.parent) * p.cols + feature) * 8ul;
@@ -3484,32 +3929,31 @@ inline void evaluate_screened_csr_masked_simd(
   uint w_par = (derived && lane < 8u) ? parent_bin_mask[par_mask_off + lane] : 0u;
   uint w_blt = (derived && lane < 8u) ? cur_bin_mask[blt_mask_off + lane] : w_old;
   uint w_read = derived ? (w_par | w_blt) : w_blt;
-  uint w_touch = (Mode == kScreenSubtracted && derived) ? (w_read | w_old) : w_read;
+  bool materialize = (Mode == kScreenSubtracted) && derived;
+  uint w_touch = materialize ? (w_read | w_old) : w_read;
 
   long2 total_int = node_sums[node];
-  uint max_chunks = min(8u, (max(count, Mode == kScreenSubtracted && derived ? p.bins : count) + 31u) >> 5);
+  uint max_chunks = min(8u, (max(count, materialize ? p.bins : count) + 31u) >> 5);
   uint chunk_mask = (1u << max_chunks) - 1u;
   uint nz_read = uint(simd_vote::vote_t(simd_ballot(w_read != 0u))) & chunk_mask;
   if (!nz_read) {
-    // Entire column is empty in this node: clear any stale bins if Subtracted+derived,
-    // record implicit missing == total_int, and exit without screening or Pass 2.
-    if (Mode == kScreenSubtracted && derived) {
-      uint nz_old = uint(simd_vote::vote_t(simd_ballot(w_old != 0u))) & chunk_mask;
-      if (nz_old) {
-        if (lane < 8u && w_old) cur_bin_mask[cur_mask_off + lane] = 0u;
-        uint bit = 1u << lane;
-        while (nz_old) {
-          uint c = ctz(nz_old);
-          nz_old &= nz_old - 1u;
-          uint m = simd_broadcast(w_old, ushort(c));
-          uint bin = c * 32u + lane;
-          if ((m & bit) && bin < p.bins)
-            *reinterpret_cast<device uint4*>(histogram + offset + ulong(bin) * 4ul) = uint4(0);
+    if (Mode == kScreenSubtracted) {
+      if (derived) {
+        uint nz_old = uint(simd_vote::vote_t(simd_ballot(w_old != 0u))) & chunk_mask;
+        if (nz_old) {
+          if (lane < 8u && w_old) cur_bin_mask[cur_mask_off + lane] = 0u;
+          uint bit = 1u << lane;
+          while (nz_old) {
+            uint c = ctz(nz_old);
+            nz_old &= nz_old - 1u;
+            uint m = simd_broadcast(w_old, ushort(c));
+            uint bin = c * 32u + lane;
+            if ((m & bit) && bin < p.bins) hist_p[bin] = uint4(0);
+          }
         }
       }
+      if (!lane) hist_p[p.bins] = uint4(0);
     }
-    if (Mode != kScreenTerminal && !lane)
-      *reinterpret_cast<device long2*>(histogram + offset + ulong(p.bins) * 4ul) = total_int;
     if (sp.node_cut) {
       uint key = 0u;
       if (!lane) key = atomic_load_explicit(node_cut + sp.cut_offset + node, memory_order_relaxed);
@@ -3518,117 +3962,104 @@ inline void evaluate_screened_csr_masked_simd(
         return;
       }
     }
-    if (!lane) {
-      float2 scale = scales[p.group];
-      float3 stats = (sp.inherit & 1u) ?
-          screen_inherited_parent<2>(total_int, scale, inherited + node / 2u, node & 1u) :
-          screen_parent_stats<2>(total_int, scale, p, bounds[node]);
-      Split result = {-INFINITY, 0, 0, 0, 0, 0, -1, 0, stats.x, stats.x, stats.y, stats.z};
-      result.parent_weight = stats.x;
-      screen_store_split(output, cand_gains, index, result, sp.inherit);
-    }
+    if (!lane)
+      screen_store_default_split<2, Mode>(output, cand_gains, index, total_int, scales[p.group],
+                                          bounds[node], inherited, node, p, sp.inherit);
     return;
   }
 
-  ulong2 part(0);
-  CsrScreenBins packed{0u, 0xffffffffu, 0u};
-  uint rbin = 0u;
-  long2 rv(0);
-  uint new_mask_lane = 0u;
-  for (uint c = 0; c < max_chunks; ++c) {
-    uint base = c * 32u;
-    uint bin = base + lane;
-    uint m_touch = simd_broadcast(w_touch, ushort(c));
-    uint m_read = simd_broadcast(w_read, ushort(c));
-    uint m_par = simd_broadcast(w_par, ushort(c));
-    uint m_blt = simd_broadcast(w_blt, ushort(c));
-    long2 v(0);
-    if (m_touch) {
-      uint bit = 1u << lane;
-      if ((m_read & bit) && bin < p.bins) {
-        ulong word = ulong(bin) * 4ul;
-        if (derived) {
-          long2 pv = (m_par & bit) ? screen_load_bin(parent_histogram, parent_offset + word) : long2(0);
-          long2 bv = (m_blt & bit) ? screen_load_bin(histogram, built_offset + word) : long2(0);
-          v = pv - bv;
-        } else {
-          v = screen_load_bin(histogram, offset + word);
-        }
-      }
-      if (Mode == kScreenSubtracted && derived && (m_touch & bit) && bin < p.bins) {
-        *reinterpret_cast<device uint4*>(histogram + offset + ulong(bin) * 4ul) = as_type<uint4>(v);
-      }
+  uint nz_blt = uint(simd_vote::vote_t(simd_ballot(w_blt != 0u))) & chunk_mask;
+  uint bit = 1u << lane;
+  long2 built_present(0);
+  if (nz_blt) {
+    ulong2 bpart(0);
+    uint bc = nz_blt;
+    while (bc) {
+      uint c = ctz(bc);
+      bc &= bc - 1u;
+      uint m_blt = simd_broadcast(w_blt, ushort(c));
+      uint bin = c * 32u + lane;
+      if ((m_blt & bit) && bin < count) bpart += as_type<ulong2>(built_p[bin]);
     }
-    bool nz = bin < count && (v.x != 0 || v.y != 0);
-    uint nz_bits = uint(simd_vote::vote_t(simd_ballot(nz)));
-    if (lane == c) new_mask_lane = nz_bits;
-    if (nz) part += as_type<ulong2>(v);
-    bool keep_bin = bin < count && (bin == 0 || bin + 1 == count || nz);
-    uint active = uint(simd_vote::vote_t(simd_ballot(keep_bin)));
-    uint prev_size = packed.size;
-    if (lane == c) { packed.begin = prev_size; packed.mask = active; }
-    uint add_n = popcount(active);
-    if (active && prev_size + add_n <= 32u) {
-      bool take = lane >= prev_size && lane < prev_size + add_n;
-      uint src = take ? screen_select_nth_bit(active, lane - prev_size) : 0u;
-      uint sb = simd_shuffle(bin, ushort(src));
-      long2 sv = screen_shuffle_long2(v, src);
-      if (take) { rbin = sb; rv = sv; }
-    }
-    packed.size = prev_size + add_n;
+    built_present = as_type<long2>(histogram_simd_total<false>(bpart));
   }
-  if (Mode == kScreenSubtracted && derived && lane < 8u)
-    cur_bin_mask[cur_mask_off + lane] = new_mask_lane;
-
-  long2 assumed_present = as_type<long2>(histogram_simd_total<false>(part));
+  long2 assumed_present;
+  if (derived) {
+    long2 par_present;
+    if (sp.cut_offset == 1u) {
+      long2 par_total = node_sums[task.built] + node_sums[task.other];
+      par_present = par_total - as_type<long2>(par_p[p.bins]);
+    } else {
+      par_present = as_type<long2>(par_p[p.bins]);
+    }
+    assumed_present = par_present - built_present;
+  } else {
+    assumed_present = built_present;
+  }
+  if (Mode == kScreenSubtracted && !lane) hist_p[p.bins] = as_type<uint4>(assumed_present);
   long2 miss = total_int - assumed_present;
-  if (Mode != kScreenTerminal && !lane)
-    *reinterpret_cast<device long2*>(histogram + offset + ulong(p.bins) * 4ul) = miss;
   bool has_missing = miss.x != 0 || miss.y != 0;
-  bool cached = packed.size <= 32u;
-  if (!cached && Mode == kScreenSubtracted && derived)
-    simdgroup_barrier(mem_flags::mem_device);
+
+  uint nz_touch = materialize ? (uint(simd_vote::vote_t(simd_ballot(w_touch != 0u))) & chunk_mask) : nz_read;
 
   float2 scale = scales[p.group];
   ScreenFastScale fs = make_screen_fast_scale(scale, p);
   bool open = allowed[index] != 0;
-  if (fs.valid && ulong(assumed_present.y) < fs.minimum_h) {
+  if (fs.valid && (assumed_present.y <= 0 || ulong(assumed_present.y) < fs.minimum_h)) {
     auto cert = reinterpret_cast<device const GradCert*>(scales + p.padding0);
     if (!(cert[p.group].or_h_hi & 0x80000000u)) open = false;
   }
   float2 node_bounds = bounds[node];
+  bool node_cut_enabled = sp.node_cut != 0u;
+  device atomic_uint* cell = node_cut_enabled ? node_cut + sp.cut_offset + node : node_cut;
   uint obs_key = 0u;
   float cutoff = -INFINITY;
-  if (sp.node_cut) {
-    if (lane == 0u) obs_key = atomic_load_explicit(node_cut + sp.cut_offset + node, memory_order_relaxed);
+  if (node_cut_enabled) {
+    if (lane == 0u) obs_key = atomic_load_explicit(cell, memory_order_relaxed);
     obs_key = simd_broadcast(obs_key, 0);
     if (obs_key) cutoff = screen_safe_cutoff(screen_decode_key(obs_key));
   }
   if (!open) {
+    if (materialize) {
+      uint new_mask_lane = 0u;
+      uint tc = nz_touch;
+      while (tc) {
+        uint c = ctz(tc);
+        tc &= tc - 1u;
+        uint bin = c * 32u + lane;
+        uint m_touch = simd_broadcast(w_touch, ushort(c));
+        uint m_read = simd_broadcast(w_read, ushort(c));
+        uint m_par = simd_broadcast(w_par, ushort(c));
+        uint m_blt = simd_broadcast(w_blt, ushort(c));
+        long2 v(0);
+        if ((m_read & bit) && bin < p.bins) {
+          long2 pv = (m_par & bit) ? as_type<long2>(par_p[bin]) : long2(0);
+          long2 bv = (m_blt & bit) ? as_type<long2>(built_p[bin]) : long2(0);
+          v = pv - bv;
+        }
+        if ((m_touch & bit) && bin < p.bins) hist_p[bin] = as_type<uint4>(v);
+        bool nz = bin < count && (v.x != 0 || v.y != 0);
+        uint nz_bits = uint(simd_vote::vote_t(simd_ballot(nz)));
+        if (lane == c) new_mask_lane = nz_bits;
+      }
+      if (lane < 8u) cur_bin_mask[cur_mask_off + lane] = new_mask_lane;
+    }
     if (cutoff > -INFINITY) {
       if (lane == 0u) screen_store_losing(output, cand_gains, index, sp.inherit);
       return;
     }
-    if (lane == 0u) {
-      float3 stats = (sp.inherit & 1u) ?
-          screen_inherited_parent<2>(total_int, scale, inherited + node / 2u, node & 1u) :
-          screen_parent_stats<2>(total_int, scale, p, node_bounds);
-      Split result = {-INFINITY, 0, 0, 0, 0, 0, -1, 0, stats.x, stats.x, stats.y, stats.z};
-      result.parent_weight = stats.x;
-      screen_store_split(output, cand_gains, index, result, sp.inherit);
-    }
+    if (lane == 0u)
+      screen_store_default_split<2, Mode>(output, cand_gains, index, total_int, scale,
+                                          node_bounds, inherited, node, p, sp.inherit);
     return;
   }
+
   bool screen_elig = !(as_type<uint>(p.reg_alpha) & 0x7fffffffu) &&
                      !(as_type<uint>(p.max_delta_step) & 0x7fffffffu) && isfinite(p.reg_lambda) &&
                      monotone[feature] == 0 && as_type<uint>(node_bounds.x) == 0xff800000u &&
                      as_type<uint>(node_bounds.y) == 0x7f800000u;
-  bool compact = !cached && packed.size + 32u < count && packed.size <= 128u;
-  uint extent = (cached || compact) ? packed.size : count;
 
-  // Phase-4 Cancellation-Free Unified Certified FP32 Delta Screener for CSR masked:
-  bool node_cut_enabled = sp.node_cut != 0u;
-  device atomic_uint* cell = node_cut_enabled ? node_cut + sp.cut_offset + node : node_cut;
+  bool already_materialized = false;
   ScreenDeltaNode dn;
   float tot_g = 0.0f, tot_h = 0.0f;
   if (screen_elig && count <= 256u && assumed_present.y >= 0 && miss.y >= 0 &&
@@ -3645,6 +4076,7 @@ inline void evaluate_screened_csr_masked_simd(
         (pres_h <= max_h) && (miss_h <= max_h) && (abs_pres_g <= max_abs_g)) {
       float err_hr_f = fma(tot_h, 0x1p-17f, kScreenFloor);
       float err_hl_b = fma(pres_h, 0x1p-17f, kScreenFloor);
+      float err_b_base = fma(abs_pres_g, 0x1p-20f, 0x1p-40f);
       float k_rej = screen_fp32_delta_k(dn, cutoff);
       float2 fcarry(0.0f);
       float sum_abs_g = 0.0f;
@@ -3652,36 +4084,46 @@ inline void evaluate_screened_csr_masked_simd(
       float held_hi = -INFINITY, best_lower = -INFINITY;
       bool overflow = false;
       bool neg_h_seen = false;
-      for (uint base = 0; base < extent; base += 32u) {
-        uint pos = base + lane;
-        uint bin = pos;
-        bool in = pos < extent;
+      uint new_mask_lane = 0u;
+      uint ac = nz_touch;
+      while (ac) {
+        uint c = ctz(ac);
+        ac &= ac - 1u;
+        uint bin = c * 32u + lane;
+        bool in = bin < count;
+        uint m_read = simd_broadcast(w_read, ushort(c));
+        uint m_par = derived ? simd_broadcast(w_par, ushort(c)) : 0u;
+        uint m_blt = derived ? simd_broadcast(w_blt, ushort(c)) : 0u;
         long2 v(0);
-        if (cached) {
-          bin = rbin;
-          v = in ? rv : long2(0);
-        } else {
-          if (compact) bin = packed.select_bin(min(pos, packed.size - 1u));
-          if (in) {
-            ulong word = ulong(bin) * 4ul;
-            v = (Mode == kScreenTerminal && derived) ?
-                (screen_load_bin(parent_histogram, parent_offset + word) -
-                 screen_load_bin(histogram, built_offset + word)) :
-                screen_load_bin(histogram, offset + word);
+        if ((m_read & bit) && bin < p.bins) {
+          if (derived) {
+            long2 pv = (m_par & bit) ? as_type<long2>(par_p[bin]) : long2(0);
+            long2 bv = (m_blt & bit) ? as_type<long2>(built_p[bin]) : long2(0);
+            v = pv - bv;
+          } else {
+            v = as_type<long2>(hist_p[bin]);
           }
         }
-        bool nonzero = (v.x != 0 || v.y != 0);
+        if (materialize) {
+          uint m_touch = simd_broadcast(w_touch, ushort(c));
+          if ((m_touch & bit) && bin < p.bins) hist_p[bin] = as_type<uint4>(v);
+          bool nz_m = in && (v.x != 0 || v.y != 0);
+          uint nz_bits = uint(simd_vote::vote_t(simd_ballot(nz_m)));
+          if (lane == c) new_mask_lane = nz_bits;
+          if (!m_read) continue;
+        }
+        bool nonzero = in && (v.x != 0 || v.y != 0);
         uint nz = uint(simd_vote::vote_t(simd_ballot(nonzero)));
-        if (!nz && base > 0 && (!has_missing || base + 32u < extent)) continue;
-        neg_h_seen = neg_h_seen || (v.y < 0);
-        float2 fv(screen_native_sgn(v.x, fs.inv_g), screen_native_pos(v.y, fs.inv_h));
+        if (!nz && bin > 31u && (!has_missing || c * 32u + 32u < count)) continue;
+        neg_h_seen = neg_h_seen || (in && v.y < 0);
+        float2 fv = in ? float2(screen_native_sgn(v.x, fs.inv_g), screen_native_pos(v.y, fs.inv_h)) : float2(0.0f);
         float2 fpfx = simd_prefix_inclusive_sum(fv);
         float2 fleft = fcarry + fpfx;
         float2 fexcl = has_missing ? ((lane == 0u) ? fcarry : simd_shuffle_up(fleft, 1)) : float2(0.0f);
-        fcarry = simd_broadcast(fleft, 31);
+        fcarry = simd_broadcast(fleft, 31u);
         sum_abs_g += simd_sum(fabs(fv.x));
         float err_g_f = fma(sum_abs_g, 0x1p-17f, 0x1p-40f);
-        float err_g_b = fma(sum_abs_g, 0x1p-17f, fma(abs_pres_g, 0x1p-20f, 0x1p-40f));
+        float err_g_b = fma(sum_abs_g, 0x1p-17f, err_b_base);
         bool forward = in && (nonzero || bin == 0u);
         bool backward = has_missing && pres_h > 0.0f && in && (nonzero || bin + 1u == count);
         bool f_may = forward && screen_fp32_delta_may_beat(
@@ -3708,7 +4150,7 @@ inline void evaluate_screened_csr_masked_simd(
               float ehr = dir ? fma(b_rh, 0x1p-17f, kScreenFloor) : err_hr_f;
               float lo = -INFINITY;
               cls = screen_fp32_delta_enclose(lg, lh, rh, tot_g, dn, eg, ehl, ehr,
-                                              mcw, lam, k_rej, !dir, bool(dir), lo, hi);
+                                              mcw, lam, k_rej, !dir, dir != 0u, lo, hi);
               if (cls == kScreenValid) lane_lo = max(lane_lo, lo);
             }
             if (dir) { b_cls = cls; b_hi = hi; } else { f_cls = cls; f_hi = hi; }
@@ -3717,8 +4159,22 @@ inline void evaluate_screened_csr_masked_simd(
           if (chunk_lo > best_lower) {
             best_lower = chunk_lo;
             if (best_lower > -INFINITY) {
-              cutoff = max(cutoff, screen_safe_cutoff(best_lower));
-              k_rej = screen_fp32_delta_k(dn, cutoff);
+              float safe_lo = screen_safe_cutoff(best_lower);
+              if (safe_lo > cutoff) {
+                cutoff = safe_lo;
+                if (node_cut_enabled) {
+                  uint lk = fp32_order_key(safe_lo);
+                  if (lk > obs_key) {
+                    uint gk = obs_key;
+                    if (lane == 0u)
+                      gk = max(lk, atomic_fetch_max_explicit(cell, lk, memory_order_relaxed));
+                    obs_key = simd_broadcast(gk, 0);
+                    float nv = screen_decode_key(obs_key);
+                    if (nv > -INFINITY) cutoff = max(cutoff, screen_safe_cutoff(nv));
+                  }
+                }
+                k_rej = screen_fp32_delta_k(dn, cutoff);
+              }
             }
           }
           for (uint dir = 0u; dir < 2u; ++dir) {
@@ -3728,10 +4184,14 @@ inline void evaluate_screened_csr_masked_simd(
             bool surv = (cls == kScreenUncertain) || (cls == kScreenValid && hi >= cutoff);
             uint mask = uint(simd_vote::vote_t(simd_ballot(surv)));
             if (mask)
-              screen_fp32_compact(mask, bin | (dir ? 0x100u : 0u) | (pos << 16), cls, hi,
+              screen_fp32_compact(mask, bin | (dir ? 0x100u : 0u), cls, hi,
                                   cutoff, lane, held_entry, held_hi, surv_n, overflow);
           }
         }
+      }
+      if (materialize) {
+        if (lane < 8u) cur_bin_mask[cur_mask_off + lane] = new_mask_lane;
+        already_materialized = true;
       }
       if (!simd_any(neg_h_seen) && isfinite(sum_abs_g) &&
           (sum_abs_g <= max_abs_g) && isfinite(fcarry.x) &&
@@ -3741,10 +4201,11 @@ inline void evaluate_screened_csr_masked_simd(
           uint key = obs_key;
           if (lane == 0u) {
             uint local_key = best_lower > -INFINITY ? fp32_order_key(screen_safe_cutoff(best_lower)) : 0u;
-            if (local_key > key)
+            uint cur = atomic_load_explicit(cell, memory_order_relaxed);
+            if (local_key > cur)
               key = max(local_key, atomic_fetch_max_explicit(cell, local_key, memory_order_relaxed));
             else
-              key = max(key, atomic_load_explicit(cell, memory_order_relaxed));
+              key = max(key, cur);
           }
           float node_val = screen_decode_key(simd_broadcast(key, 0));
           if (node_val > -INFINITY) final_cutoff = max(final_cutoff, screen_safe_cutoff(node_val));
@@ -3756,108 +4217,30 @@ inline void evaluate_screened_csr_masked_simd(
             if (lane == 0u) screen_store_losing(output, cand_gains, index, sp.inherit);
             return;
           }
-          float3 node_stats = (sp.inherit & 1u) ?
-              screen_inherited_parent<2>(total_int, scale, inherited + node / 2u, node & 1u) :
-              screen_parent_stats<2>(total_int, scale, p, node_bounds);
           if (!final_survivors) {
-            if (lane == 0u) {
-              Split result = {-INFINITY, 0, 0, 0, 0, 0, -1, 0, node_stats.x, node_stats.x, node_stats.y, node_stats.z};
-              result.parent_weight = node_stats.x;
-              screen_store_split(output, cand_gains, index, result, sp.inherit);
-            }
+            if (lane == 0u)
+              screen_store_default_split<2, Mode>(output, cand_gains, index, total_int, scale,
+                                                  node_bounds, inherited, node, p, sp.inherit);
             return;
           }
           uint keep_mask = uint(simd_vote::vote_t(simd_ballot(keep)));
           uint ksrc = lane < final_survivors ? screen_select_nth_bit(keep_mask, lane) : 0u;
           uint s_entry = simd_shuffle(held_entry, ushort(ksrc));
-          uint target_pos = s_entry >> 16;
-          bool target_rev = (s_entry & 0x100u) != 0u;
-          uint max_pos = simd_max(lane < final_survivors ? target_pos : 0u);
-          long2 s_left(0), rcarry(0);
-          for (uint base = 0; base <= max_pos; base += 32u) {
-            uint pos = base + lane;
-            uint bin = pos;
-            bool in_r = pos < extent;
-            long2 v(0);
-            if (cached) {
-              v = in_r ? rv : long2(0);
-            } else {
-              if (compact) bin = packed.select_bin(min(pos, packed.size - 1u));
-              if (in_r) {
-                ulong word = ulong(bin) * 4ul;
-                v = (Mode == kScreenTerminal && derived) ?
-                    (screen_load_bin(parent_histogram, parent_offset + word) -
-                     screen_load_bin(histogram, built_offset + word)) :
-                    screen_load_bin(histogram, offset + word);
-              }
-            }
-            long2 pfx = histogram_prefix(v, lane);
-            long2 left = rcarry + pfx;
-            rcarry = histogram_broadcast(left, 31);
-            uint src = target_pos & 31u;
-            long2 picked = screen_shuffle_long2(left, src);
-            long2 picked_v = has_missing ? screen_shuffle_long2(v, src) : long2(0);
-            if (lane < final_survivors && (target_pos & ~31u) == base)
-              s_left = target_rev ? (total_int - (assumed_present - (picked - picked_v))) : picked;
-          }
-          screen_paired_score_multi<false>(output, cand_gains, index, s_entry & 0x1ffu, s_left,
-                                           total_int, scale, node_stats, count, feature, cuts,
-                                           minima, p, final_survivors, lane, sp.inherit);
+          screen_csr_masked_win_score<Mode>(hist_p, par_p, built_p, cuts, minima, output, cand_gains,
+              inherited, p, sp.inherit, node, feature, count, index, derived, has_missing,
+              nz_read, w_read, w_par, w_blt, total_int, assumed_present, scale, node_bounds,
+              s_entry, final_survivors, lane);
           return;
         }
       }
     }
   }
 
-  // Ultra-rare exact int64 fallback (!screen, negative H, int64 wrap, or >32 ties).
-  // Kept strictly minimal (ZERO screen_candidate_delta, SINGLE screen_simd_score call site).
-  float3 node_stats = (sp.inherit & 1u) ?
-      screen_inherited_parent<2>(total_int, scale, inherited + node / 2u, node & 1u) :
-      screen_parent_stats<2>(total_int, scale, p, node_bounds);
-  float w = node_stats.x;
-  Split initial = {-INFINITY, 0, 0, 0, 0, 0, -1, 0, w, w, node_stats.y, node_stats.z};
-  initial.parent_weight = w;
-  Split best = initial;
-  uint order = 0xffffffffu;
-  long2 fb_carry(0);
-  for (uint base = 0; base < extent; base += 32u) {
-    uint pos = base + lane;
-    uint bin = pos;
-    bool in_range = pos < extent;
-    long2 v(0);
-    if (cached) {
-      bin = rbin;
-      v = in_range ? rv : long2(0);
-    } else {
-      if (compact) bin = packed.select_bin(min(pos, packed.size - 1u));
-      if (in_range) {
-        ulong word = ulong(bin) * 4ul;
-        v = (Mode == kScreenTerminal && derived) ?
-            (screen_load_bin(parent_histogram, parent_offset + word) -
-             screen_load_bin(histogram, built_offset + word)) :
-            screen_load_bin(histogram, offset + word);
-      }
-    }
-    long2 pfx = histogram_prefix(v, lane);
-    long2 left = fb_carry + pfx;
-    fb_carry = histogram_broadcast(left, 31);
-    bool nonzero = (v.x != 0 || v.y != 0);
-    bool f_act = in_range && (nonzero || bin == 0u);
-    bool b_act = has_missing && in_range && (nonzero || bin + 1u == count);
-    for (uint dir = 0u; dir < 2u; ++dir) {
-      bool active = dir ? b_act : f_act;
-      if (active) {
-        long2 lsum = dir ? (total_int - (assumed_present - (left - v))) : left;
-        ScreenHeld held = {dir ? (bin | 0x100u) : bin, kScreenValid, 0.0f, lsum, total_int - lsum};
-        screen_simd_score<2, false>(best, order, held, initial, count, feature, scale,
-                                    cuts, minima, p, sp.inherit);
-      }
-    }
-  }
-  float maximum = simd_max(best.gain);
-  uint first_order = simd_min(best.gain == maximum ? order : 0xffffffffu);
-  uint winner = simd_min(best.gain == maximum && order == first_order ? lane : 0xffffffffu);
-  if (lane == winner) screen_store_split(output, cand_gains, index, best, sp.inherit);
+  // Ultra-rare (<0.01%) exact int64 fallback:
+  screen_csr_masked_exact_fallback<Mode>(hist_p, par_p, built_p, cur_bin_mask, cur_mask_off,
+      cuts, minima, output, cand_gains, inherited, p, sp.inherit, node, feature, count, index,
+      derived, materialize && !already_materialized, has_missing, nz_read, nz_touch,
+      w_read, w_par, w_blt, w_touch, total_int, assumed_present, scale, node_bounds, lane);
 }
 
 #define SCREEN_CSR_MASKED_KERNEL(name, mode) \
@@ -4505,84 +4888,63 @@ inline void screen_only_csr_masked_simd(
   uint max_chunks = min(8u, (max(count, Mode == kScreenSubtracted && derived ? p.bins : count) + 31u) >> 5);
   uint chunk_mask = (1u << max_chunks) - 1u;
   uint nz_read = uint(simd_vote::vote_t(simd_ballot(w_read != 0u))) & chunk_mask;
+  bool materialize = (Mode == kScreenSubtracted) && derived;
   if (!nz_read) {
-    if (Mode == kScreenSubtracted && derived) {
-      uint nz_old = uint(simd_vote::vote_t(simd_ballot(w_old != 0u))) & chunk_mask;
-      if (nz_old) {
-        if (lane < 8u && w_old) cur_bin_mask[cur_mask_off + lane] = 0u;
-        uint bit = 1u << lane;
-        while (nz_old) {
-          uint c = ctz(nz_old);
-          nz_old &= nz_old - 1u;
-          uint m = simd_broadcast(w_old, ushort(c));
-          uint bin = c * 32u + lane;
-          if ((m & bit) && bin < p.bins)
-            *reinterpret_cast<device uint4*>(histogram + offset + ulong(bin) * 4ul) = uint4(0);
+    if (Mode == kScreenSubtracted) {
+      if (derived) {
+        uint nz_old = uint(simd_vote::vote_t(simd_ballot(w_old != 0u))) & chunk_mask;
+        if (nz_old) {
+          if (lane < 8u && w_old) cur_bin_mask[cur_mask_off + lane] = 0u;
+          uint bit = 1u << lane;
+          while (nz_old) {
+            uint c = ctz(nz_old);
+            nz_old &= nz_old - 1u;
+            uint m = simd_broadcast(w_old, ushort(c));
+            uint bin = c * 32u + lane;
+            if ((m & bit) && bin < p.bins)
+              *reinterpret_cast<device uint4*>(histogram + offset + ulong(bin) * 4ul) = uint4(0);
+          }
         }
       }
+      if (!lane)
+        *reinterpret_cast<device uint4*>(histogram + offset + ulong(p.bins) * 4ul) = uint4(0);
     }
-    if (Mode != kScreenTerminal && !lane)
-      *reinterpret_cast<device long2*>(histogram + offset + ulong(p.bins) * 4ul) = total_int;
     return;
   }
 
-  ulong2 part(0);
-  CsrScreenBins packed{0u, 0xffffffffu, 0u};
-  uint rbin = 0u;
-  long2 rv(0);
-  uint new_mask_lane = 0u;
-  for (uint c = 0; c < max_chunks; ++c) {
-    uint base = c * 32u;
-    uint bin = base + lane;
-    uint m_touch = simd_broadcast(w_touch, ushort(c));
-    uint m_read = simd_broadcast(w_read, ushort(c));
-    uint m_par = simd_broadcast(w_par, ushort(c));
-    uint m_blt = simd_broadcast(w_blt, ushort(c));
-    long2 v(0);
-    if (m_touch) {
-      uint bit = 1u << lane;
-      if ((m_read & bit) && bin < p.bins) {
-        ulong word = ulong(bin) * 4ul;
-        if (derived) {
-          long2 pv = (m_par & bit) ? screen_load_bin(parent_histogram, parent_offset + word) : long2(0);
-          long2 bv = (m_blt & bit) ? screen_load_bin(histogram, built_offset + word) : long2(0);
-          v = pv - bv;
-        } else {
-          v = screen_load_bin(histogram, offset + word);
-        }
-      }
-      if (Mode == kScreenSubtracted && derived && (m_touch & bit) && bin < p.bins)
-        *reinterpret_cast<device uint4*>(histogram + offset + ulong(bin) * 4ul) = as_type<uint4>(v);
+  uint nz_blt = uint(simd_vote::vote_t(simd_ballot(w_blt != 0u))) & chunk_mask;
+  uint bit = 1u << lane;
+  long2 built_present(0);
+  if (nz_blt) {
+    ulong2 bpart(0);
+    uint bc = nz_blt;
+    while (bc) {
+      uint c = ctz(bc);
+      bc &= bc - 1u;
+      uint m_blt = simd_broadcast(w_blt, ushort(c));
+      uint bin = c * 32u + lane;
+      if ((m_blt & bit) && bin < count)
+        bpart += as_type<ulong2>(screen_load_bin(histogram, built_offset + ulong(bin) * 4ul));
     }
-    bool nz = bin < count && (v.x != 0 || v.y != 0);
-    uint nz_bits = uint(simd_vote::vote_t(simd_ballot(nz)));
-    if (lane == c) new_mask_lane = nz_bits;
-    if (nz) part += as_type<ulong2>(v);
-    bool keep_bin = bin < count && (bin == 0 || bin + 1 == count || nz);
-    uint active = uint(simd_vote::vote_t(simd_ballot(keep_bin)));
-    uint prev_size = packed.size;
-    if (lane == c) { packed.begin = prev_size; packed.mask = active; }
-    uint add_n = popcount(active);
-    if (active && prev_size + add_n <= 32u) {
-      bool take = lane >= prev_size && lane < prev_size + add_n;
-      uint src = take ? screen_select_nth_bit(active, lane - prev_size) : 0u;
-      uint sb = simd_shuffle(bin, ushort(src));
-      long2 sv = screen_shuffle_long2(v, src);
-      if (take) { rbin = sb; rv = sv; }
-    }
-    packed.size = prev_size + add_n;
+    built_present = as_type<long2>(histogram_simd_total<false>(bpart));
   }
-  if (Mode == kScreenSubtracted && derived && lane < 8u)
-    cur_bin_mask[cur_mask_off + lane] = new_mask_lane;
-
-  long2 assumed_present = as_type<long2>(histogram_simd_total<false>(part));
+  long2 assumed_present;
+  if (derived) {
+    long2 par_present;
+    if (sp.cut_offset == 1u) {
+      long2 par_total = node_sums[task.built] + node_sums[task.other];
+      par_present = par_total - screen_load_bin(parent_histogram, parent_offset + ulong(p.bins) * 4ul);
+    } else {
+      par_present = screen_load_bin(parent_histogram, parent_offset + ulong(p.bins) * 4ul);
+    }
+    assumed_present = par_present - built_present;
+  } else {
+    assumed_present = built_present;
+  }
+  if (Mode == kScreenSubtracted && !lane)
+    *reinterpret_cast<device long2*>(histogram + offset + ulong(p.bins) * 4ul) = assumed_present;
   long2 miss = total_int - assumed_present;
-  if (Mode != kScreenTerminal && !lane)
-    *reinterpret_cast<device long2*>(histogram + offset + ulong(p.bins) * 4ul) = miss;
   bool has_missing = miss.x != 0 || miss.y != 0;
-  bool cached = packed.size <= 32u;
-  if (!cached && Mode == kScreenSubtracted && derived)
-    simdgroup_barrier(mem_flags::mem_device);
 
   float2 scale = scales[p.group];
   ScreenFastScale fs = make_screen_fast_scale(scale, p);
@@ -4591,56 +4953,72 @@ inline void screen_only_csr_masked_simd(
     auto cert = reinterpret_cast<device const GradCert*>(scales + p.padding0);
     if (!(cert[p.group].or_h_hi & 0x80000000u)) open = false;
   }
-  if (!open) return;
+  uint nz_touch = materialize ? (uint(simd_vote::vote_t(simd_ballot(w_touch != 0u))) & chunk_mask) : nz_read;
+  if (!open && !materialize) return;
   float2 node_bounds = bounds[node];
   float plo = 0, phi = 0;
-  bool screen = !(as_type<uint>(p.reg_alpha) & 0x7fffffffu) &&
+  bool screen = open && !(as_type<uint>(p.reg_alpha) & 0x7fffffffu) &&
                 !(as_type<uint>(p.max_delta_step) & 0x7fffffffu) && isfinite(p.reg_lambda) &&
                 monotone[feature] == 0 && as_type<uint>(node_bounds.x) == 0xff800000u &&
                 as_type<uint>(node_bounds.y) == 0x7f800000u &&
                 screen_parent_gain<true>(total_int, scale, p, plo, phi);
-  if (!screen) {
-    screen_only_emit_exact(node, feature, fused_state, exact_pairs, lane);
-    return;
-  }
   bool node_cut_enabled = sp.node_cut != 0u;
   device atomic_uint* cell = node_cut_enabled ? node_cut + sp.cut_offset + node : node_cut;
   uint obs_key = 0u;
   float cutoff = -INFINITY;
-  if (node_cut_enabled) {
+  if (node_cut_enabled && screen) {
     if (lane == 0) obs_key = atomic_load_explicit(cell, memory_order_relaxed);
     obs_key = simd_broadcast(obs_key, 0);
     if (obs_key) cutoff = screen_safe_cutoff(screen_decode_key(obs_key));
   }
-  float t_safe = screen_reject_threshold(plo, cutoff);
+  float t_safe = screen ? screen_reject_threshold(plo, cutoff) : 0.0f;
   uint held_entry = 0u, surv_n = 0u;
   float held_hi = -INFINITY, best_lower = -INFINITY;
   long2 held_left(0), carry(0);
   bool overflow = false;
-  bool compact = !cached && packed.size + 32u < count && packed.size <= 128u;
-  uint extent = (cached || compact) ? packed.size : count;
-  for (uint base = 0; base < extent; base += 32) {
-    uint bin = base + lane;
-    bool in = bin < extent;
+  uint new_mask_lane = 0u;
+  uint ac = nz_touch;
+  while (ac) {
+    uint c = ctz(ac);
+    ac &= ac - 1u;
+    uint bin = c * 32u + lane;
+    bool in = bin < count;
+    uint m_read = simd_broadcast(w_read, ushort(c));
+    uint m_par = derived ? simd_broadcast(w_par, ushort(c)) : 0u;
+    uint m_blt = derived ? simd_broadcast(w_blt, ushort(c)) : 0u;
     long2 v(0);
-    if (cached) {
-      bin = rbin;
-      v = in ? rv : long2(0);
-    } else {
-      if (compact) bin = packed.select_bin(min(bin, packed.size - 1u));
-      if (in) {
-        ulong word = ulong(bin) * 4ul;
-        v = (Mode == kScreenTerminal && derived) ?
-            (screen_load_bin(parent_histogram, parent_offset + word) -
-             screen_load_bin(histogram, built_offset + word)) :
-            screen_load_bin(histogram, offset + word);
+    if ((m_read & bit) && bin < p.bins) {
+      ulong word = ulong(bin) * 4ul;
+      if (derived) {
+        long2 pv = (m_par & bit) ? screen_load_bin(parent_histogram, parent_offset + word) : long2(0);
+        long2 bv = (m_blt & bit) ? screen_load_bin(histogram, built_offset + word) : long2(0);
+        v = pv - bv;
+      } else {
+        v = screen_load_bin(histogram, offset + word);
       }
     }
+    if (materialize) {
+      uint m_touch = simd_broadcast(w_touch, ushort(c));
+      if ((m_touch & bit) && bin < p.bins)
+        *reinterpret_cast<device uint4*>(histogram + offset + ulong(bin) * 4ul) = as_type<uint4>(v);
+      bool nz_m = in && (v.x != 0 || v.y != 0);
+      uint nz_bits = uint(simd_vote::vote_t(simd_ballot(nz_m)));
+      if (lane == c) new_mask_lane = nz_bits;
+      if (!m_read) continue;
+    }
+    if (!screen) continue;
+    if (!in) v = long2(0);
     uint nz = uint(simd_vote::vote_t(simd_ballot(v.x != 0 || v.y != 0)));
-    if (!nz && base > 0 && (!has_missing || base + 32 < extent)) continue;
+    if (!nz && c > 0u && (!has_missing || c * 32u + 32u < count)) continue;
     screen_simd_eval_fast_chunk<false>(
         bin, v, in, count, true, has_missing, total_int, assumed_present, scale, fs, plo, phi, p, lane,
         carry, best_lower, cutoff, t_safe, held_entry, held_hi, held_left, surv_n, overflow);
+  }
+  if (materialize && lane < 8u) cur_bin_mask[cur_mask_off + lane] = new_mask_lane;
+  if (!open) return;
+  if (!screen) {
+    screen_only_emit_exact(node, feature, fused_state, exact_pairs, lane);
+    return;
   }
   float final_cutoff = screen_only_publish_cutoff(cutoff, best_lower, node_cut_enabled,
                                                   obs_key, cell, lane);

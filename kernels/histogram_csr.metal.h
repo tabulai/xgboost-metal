@@ -385,10 +385,9 @@ kernel void histogram_csr_rows(device const uint* csr_row_ptr [[buffer(0)]],
     csr_add_tile_total(sum, sums, node_totals, node * 4, tid);
 }
 
-// Wave-2 sparse-clear CSR accumulation: identical to histogram_csr_rows while
-// recording a 256-bit per-(node_slot, feature) dirty-bin bitmap (8 uint words
-// per feature, stride = 8) so histogram_csr_clear_masked clears only non-empty
-// bins instead of zeroing the full built histogram tensor.
+// Wave-2 sparse-clear CSR accumulation (Phase-5 v5): 128 B TG SRAM (full
+// M4 Max occupancy, zero present_sum atomic contention), 4x vectorized
+// pipelined accumulation, and zero-load first-touch dirty-bin mask via old_h == 0u.
 kernel void histogram_csr_rows_masked(device const uint* csr_row_ptr [[buffer(0)]],
                                       device const uint* csr_col_idx [[buffer(1)]],
                                       device const ushort* csr_bins [[buffer(2)]],
@@ -403,6 +402,7 @@ kernel void histogram_csr_rows_masked(device const uint* csr_row_ptr [[buffer(0)
                                       uint tid [[thread_index_in_threadgroup]]) {
   threadgroup uint4 sums[8];
   HistTask task = tasks[block.x];
+  if (task.begin >= task.end) return;
   uint target = block.y;
   uint grad_group = p.padding1 > 1 ? target : p.group;
   ulong stride = ulong(p.bins) + 1;
@@ -422,8 +422,6 @@ kernel void histogram_csr_rows_masked(device const uint* csr_row_ptr [[buffer(0)
     uint4 bits = as_type<uint4>(grad);
     if ((bits.x | bits.y | bits.z | bits.w) == 0u) continue;
     if (p.bins <= 65534 && bits.z == 0u && bits.w != 0u) {
-      // 4x vectorized pipelined accumulation (128B TG SRAM = full occupancy)
-      // with zero-load first-touch dirty-bin mask via old_h == 0u.
       for (; end - e >= 4; e += 4) {
         uint4 bin = uint4(*reinterpret_cast<device const packed_ushort4*>(csr_bins + e));
         uint4 col = *reinterpret_cast<device const packed_uint4*>(csr_col_idx + e);
@@ -439,7 +437,8 @@ kernel void histogram_csr_rows_masked(device const uint* csr_row_ptr [[buffer(0)
         for (uint i = 0; i < 4; ++i) {
           if (bin[i] == 65535u) continue;
           auto dst = hist + base + (ulong(col[i]) * stride + bin[i]) * 4;
-          atomic_fetch_add_explicit(dst + 1, bits.y + uint(old_g[i] + bits.x < old_g[i]), memory_order_relaxed);
+          uint hi_b = bits.y + uint(old_g[i] + bits.x < old_g[i]);
+          if (hi_b) atomic_fetch_add_explicit(dst + 1, hi_b, memory_order_relaxed);
           if (old_h[i] == 0u && bin[i] < 256u) {
             device atomic_uint* mcell = bin_mask + mask_base + ulong(col[i]) * 8ul + (bin[i] >> 5);
             atomic_fetch_or_explicit(mcell, 1u << (bin[i] & 31u), memory_order_relaxed);
@@ -453,7 +452,8 @@ kernel void histogram_csr_rows_masked(device const uint* csr_row_ptr [[buffer(0)
         auto dst = hist + base + (ulong(col) * stride + bin) * 4;
         uint old_g = atomic_fetch_add_explicit(dst, bits.x, memory_order_relaxed);
         uint old_h = atomic_fetch_add_explicit(dst + 3, bits.w, memory_order_relaxed);
-        atomic_fetch_add_explicit(dst + 1, bits.y + uint(old_g + bits.x < old_g), memory_order_relaxed);
+        uint hi_b = bits.y + uint(old_g + bits.x < old_g);
+        if (hi_b) atomic_fetch_add_explicit(dst + 1, hi_b, memory_order_relaxed);
         if (old_h == 0u && bin < 256u) {
           device atomic_uint* mcell = bin_mask + mask_base + ulong(col) * 8ul + (bin >> 5);
           atomic_fetch_or_explicit(mcell, 1u << (bin & 31u), memory_order_relaxed);
