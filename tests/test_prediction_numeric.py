@@ -198,16 +198,42 @@ def test_parallel_tree_ranges_preserve_round_order(objective, layout):
                 same(model.inplace_predict(x, base_margin=base, iteration_range=bounds), expected)
 
 
-@pytest.mark.parametrize("objective", ["reg:squarederror", "multi:softprob"])
-def test_dropout_traversal_preserves_training_weights_and_model(objective):
-    params, X, y = problem(objective, rows=1031)
+@pytest.mark.parametrize("objective,rows,rounds", [
+    ("reg:squarederror", 1031, 23), ("multi:softprob", 1031, 23),
+    # Grow the cached leaf buffer through 16, 32 and 64 trees on a partial row tile.
+    ("reg:squarederror", 8193, 67),
+])
+def test_dropout_traversal_preserves_training_weights_and_model(objective, rows, rounds):
+    params, X, y = problem(objective, rows=rows)
     params.update(rate_drop=0.3, one_drop=True, skip_drop=0.1, sample_type="weighted")
     data = xgb.DMatrix(X, label=y)
-    direct, fast = [xgb.train(dict(**params, metal_predict_tree_cached=enabled), data, 23)
+    direct, fast = [xgb.train(dict(**params, metal_predict_tree_cached=enabled), data, rounds)
                     for enabled in [0, 1]]
     assert fast.save_raw() == direct.save_raw()
     for training in [False, True, True, False]:
         same(fast.predict(data, training=training), direct.predict(data, training=training))
+
+
+def test_dropout_cache_growth_retries_after_unsubmitted_copy():
+    params, X, y = problem("reg:squarederror", rows=2049)
+    params.update(rate_drop=0.2, one_drop=True, seed_per_iteration=True,
+                  metal_coalesce_encoders=1, metal_split_threads=256)
+    data = xgb.DMatrix(X, label=y)
+    control, retry = [xgb.Booster(params, [data]) for _ in range(2)]
+    for i in range(17):
+        control.update(data, i)
+        retry.update(data, i)
+    # The 17th existing tree triggers growth. Fail after encoding the copy
+    # and before its submission, then retry against an uninterrupted run.
+    retry.set_param("metal_split_threads", 17)
+    with pytest.raises(xgb.core.XGBoostError, match="metal_split_threads"):
+        retry.update(data, 17)
+    retry.set_param("metal_split_threads", 256)
+    for i in range(17, 20):
+        control.update(data, i)
+        retry.update(data, i)
+    assert control.save_raw() == retry.save_raw()
+    same(control.predict(data), retry.predict(data))
 
 
 @pytest.mark.parametrize("objective", ["reg:squarederror", "multi:softprob"])

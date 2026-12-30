@@ -69,10 +69,20 @@ u32 Learner::encode_dropout_prediction(Command& command, Matrix const& data, Buf
   auto limit = std::min<std::size_t>(256u << 20, Runtime::get().recommended_working_set() / 64);
   auto stride = checked_product(data.rows, sizeof(float));
   auto count = std::min(forest_size_, limit / stride);
+  auto cached = cache.trees;
   if (!cache.leaves || cache.leaves.size() < count * stride) {
     auto capacity = std::max({16 * stride, count * stride, 2 * cache.leaves.size()});
     auto grown = Buffer::for_overwrite(count ? std::min(capacity, limit) : 0);
-    if (cache.trees) std::memcpy(grown.data(), cache.leaves.data(), cache.trees * stride);
+    auto bytes = cached * stride;
+    if (bytes >= 65536 && bytes % 16 == 0) {
+      // Copy the completed float4 prefix on the same queue as its consumer.
+      // If this command fails, the next round must rebuild the whole cache.
+      std::uint64_t vectors = bytes / 16;
+      command.dispatch("stream_copy", {cache.leaves, grown}, vectors, {div_up(vectors, 256), 1, 1});
+      cache.trees = 0;
+    } else if (bytes) {
+      std::memcpy(grown.data(), cache.leaves.data(), bytes);
+    }
     cache.leaves = std::move(grown);
   }
   auto masked = drop_trees();
@@ -84,7 +94,7 @@ u32 Learner::encode_dropout_prediction(Command& command, Matrix const& data, Buf
   auto const* sparse = data.sparse_.get();
   DropoutPrediction args{{data.rows, data.cols, groups, static_cast<u32>(forest_size_), 0, rounds,
                           objective(), 1, static_cast<u32>(!margins.empty()), groups, 1, 0},
-                         cache.trees, static_cast<u32>(count), u32(sparse != nullptr)};
+                         cached, static_cast<u32>(count), u32(sparse != nullptr)};
   // Metal requires bindings for both CSR arguments even for a dense row.
   command.dispatch("predict_dropout",
                    {input, forest_nodes_, forest_trees_, base_buffer_, data.margins,

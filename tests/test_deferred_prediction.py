@@ -29,8 +29,8 @@ def setup(enabled, case="regression", params=None, *, quantile=False, rows=513):
     return model, matrix, fresh
 
 
-def train(enabled, case="regression", params=None, *, rounds=5, quantile=False, action=None):
-    model, matrix, fresh = setup(enabled, case, params, quantile=quantile)
+def train(enabled, case="regression", params=None, *, rounds=5, quantile=False, action=None, rows=513):
+    model, matrix, fresh = setup(enabled, case, params, quantile=quantile, rows=rows)
     history, checkpoints = [], []
     for iteration in range(rounds):
         model.update(matrix, iteration)
@@ -61,6 +61,29 @@ def test_exact_outputs_and_one_saved_wait_per_unobserved_round(case, depth):
     assert expected[1][-1]["command_buffers"] - actual[1][-1]["command_buffers"] == 5
     # The final public prediction flushes the last deferred cache once.
     assert expected[3]["command_buffers"] - actual[3]["command_buffers"] == 4
+
+
+def test_dense_vector_leaf_weights_are_applied_in_next_gradient_command():
+    expected, actual = compare("vector", rows=8193)
+    tuning = [record["tuning"] for record in actual[1]]
+    assert all(row["prediction_cache_deferred"] and not row["async_rounds"] for row in tuning)
+    assert [row["prediction_cache_consumed"] for row in tuning] == [0, 1, 1, 1, 1]
+    assert expected[3]["command_buffers"] - actual[3]["command_buffers"] == 4
+
+
+def test_dense_vector_evaluation_consumes_deferred_leaf_weights():
+    X, y, _, params = inputs("vector", 8193)
+    results = []
+    for enabled in (0, 1):
+        train_data = xgb.DMatrix(X, label=y)
+        valid = xgb.DMatrix(X[::7], label=y[::7])
+        history = {}
+        model = xgb.train(dict(params, max_depth=3, metal_defer_prediction=enabled),
+                          train_data, 6, evals=[(train_data, "train"), (valid, "valid")],
+                          evals_result=history, verbose_eval=False)
+        results.append((history, snapshot(model, [train_data, valid])))
+    assert results[0][0] == results[1][0]
+    assert_identical(results[0][1], results[1][1])
 
 
 @pytest.mark.parametrize("objective", ["reg:squarederror", "binary:logistic", "binary:logitraw",

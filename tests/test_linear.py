@@ -26,6 +26,22 @@ def compare(model, data, expected, directory, atol=8e-7):
     assert model.num_boosted_rounds() == source["learner"]["gradient_booster"]["model"]["boosted_rounds"]
 
 
+@pytest.mark.parametrize("selector", ["cyclic", "shuffle", "random"])
+def test_dense_coordinate_carries_nonzero_bias(selector):
+    rng = np.random.default_rng(46)
+    X = rng.integers(-4, 5, size=(4097, 7)).astype(np.float32)
+    y = 5 + X[:, 0] - X[:, 1]
+    X[::7, ::2] = np.nan
+    data = xgb.DMatrix(X, label=y, weight=rng.integers(0, 4, len(X)).astype(np.float32))
+    params = dict(booster="gblinear", updater="coord_descent", feature_selector=selector,
+                  seed=41, base_score=0, eta=0.25)
+    separate, carried = [xgb.train(dict(params, metal_linear_fused=enabled), data, 6)
+                         for enabled in (0, 1)]
+    assert weights(carried)[-1] != 0
+    assert carried.save_raw() == separate.save_raw()
+    np.testing.assert_array_equal(carried.predict(data), separate.predict(data))
+
+
 @pytest.mark.parametrize("updater,selector", [("shotgun", "cyclic"), ("shotgun", "shuffle"),
     *[("coord_descent", s) for s in ["cyclic", "shuffle", "random", "greedy", "thrifty"]]])
 def test_linear_coordinate_selectors(reference, updater, selector):
