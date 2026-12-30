@@ -882,9 +882,9 @@ class TreeBuilder {
     bool deep_fusion = data_.rows >= 32768 &&
         (data_.quantized_dense ? max_depth_ >= 10 && data_.rows <= 262144
                                : max_depth_ >= 11 && data_.rows <= 131072);
-    // Wave-6 plumbing for concurrent 4+4-warp unit-Hessian direct-fused hist+eval
-    // (0=off standalone, 1=all dense unit-H, 2=narrow cols<128 only).
-    u32 direct_fused_w4_unit_req = learner_.integer("metal_direct_fused_w4_unit", 0);
+    // Concurrent 4+4-warp 8 KiB unit-Hessian direct-fused hist+eval
+    // (0=off, 1=all dense unit-H, 2=narrow cols<128 only).
+    u32 direct_fused_w4_unit_req = learner_.integer("metal_direct_fused_w4_unit", 1);
     bool direct_fused_w4_unit = direct_fused_w4_unit_req != 0u &&
                                 (direct_fused_w4_unit_req == 1u || !wide_fusion) &&
                                 data_.quantized_dense && unit_hessian && !skip_first_bin &&
@@ -896,22 +896,23 @@ class TreeBuilder {
     bool direct_fused_w4_gen = data_.quantized_dense && !unit_hessian && !skip_first_bin &&
                                data_.histogram_bins <= 256;
     bool direct_fused_data = direct_fused_w4_unit || direct_fused_w8 || direct_fused_w4_mask || direct_fused_w4_gen;
-    // Wide matrices amortize the fused scorer from the first sibling pair.
-    // On narrower inputs wait until nodes are small, where keeping the
-    // histogram in the threadgroup saves more than the extra queue traffic.
-    // Direct single-pass fused hist+eval wins massively on non-unit-Hessian
-    // (16B histograms, concurrent 4+4 warps for built+derived) and on wide
-    // unit-Hessian (cols >= 128) paired with dynamic u64; narrow unit-Hessian
-    // (cols < 128) prefers 512-thr histogram_and_screen or separate SIMD splits
-    // until Wave-6 enables w4_packed_unit.
-    int default_direct_fused = (!unit_hessian || wide_fusion || direct_fused_w4_unit) ? 1 : 0;
+    // Direct single-pass fused hist+eval with Certified FP32-Delta + concurrent
+    // 4+4-warp 8 KiB w4_packed_unit / w4_packed_mask_unit wins on:
+    //  - non-unit-Hessian (16B histograms: binary, multi, subsample)
+    //  - wide (cols>=128) & deep (max_depth>=10) dense unit-H paired with u64
+    //  - missing-value packed-mask unit-H terminal levels
+    //  - large (rows>=131072, max_depth>=8) dense unit-H terminal levels (capped at 16k rows).
+    bool large_term_w4_unit = direct_fused_w4_unit && max_depth_ >= 8 && data_.rows >= 131072u;
+    int default_direct_fused = (!unit_hessian || wide_fusion || deep_fusion ||
+                                direct_fused_w4_mask || large_term_w4_unit) ? 1 : 0;
     bool direct_fused_eligible = learner_.integer("metal_direct_fused", default_direct_fused) != 0 &&
                                  !has_categories_ && control_fusion && parallel_control &&
                                  parallel_select && direct_fused_data && tiled && packed_bins &&
                                  histogram_schedule > 0 && single_owner && fuse_plan_fill &&
                                  split_screening && native_bounds && fast_stats &&
                                  !screening_stats && !has_monotone;
-    int default_fused_terminal = ((!unit_hessian || direct_fused_w4_unit) && data_.rows >= 8192 && max_depth_ >= 4) ? 1 : 0;
+    int default_fused_terminal = ((!unit_hessian || direct_fused_w4_mask || large_term_w4_unit) &&
+                                  data_.rows >= 8192 && max_depth_ >= 4) ? 1 : 0;
     bool terminal_fusion = direct_fused_eligible && data_.rows >= 8192 && max_depth_ >= 4 &&
                            learner_.integer("metal_fused_terminal", default_fused_terminal) != 0;
     bool fused_hist_eval = !has_categories_ && control_fusion && parallel_select &&
@@ -925,8 +926,8 @@ class TreeBuilder {
     bool direct_fused_active = fused_hist_eval && direct_fused_eligible;
     // The fused evaluator requires a partitioned sibling pair.
     u32 default_fused_min = wide_fusion ? (learner_.groups == 1 && unit_hessian ? 6u : 1u) :
-                            deep_fusion ? (data_.quantized_dense ? 8u : 9u) :
-                            (direct_fused_w4_unit && max_depth_ >= 8) ? (max_depth_ - 2u) :
+                            deep_fusion ? ((direct_fused_w4_unit && data_.quantized_dense) ? 6u :
+                                           (data_.quantized_dense ? 8u : 9u)) :
                             (max_depth_ - 1u);
     u32 fused_min_depth = fused_hist_eval ?
         std::max(1u, learner_.integer("metal_fused_min_depth", default_fused_min)) : 0u;
@@ -1138,7 +1139,9 @@ class TreeBuilder {
     // Large frontiers expose enough independent tiles for four rows
     // per thread. Small datasets benefit from more active SIMD groups.
     bool four_rows = data_.rows >= 32768;
-    u32 default_fused_max = (direct_fused_active && (fused_min_depth >= 5u || fused_min_depth + 1u == max_depth_))
+    u32 default_fused_max = (direct_fused_active && unit_hessian && data_.rows > 131072u)
+        ? std::max<u32>(rows_per_tile_, 16384u) :
+        (direct_fused_active && (fused_min_depth >= 5u || fused_min_depth + 1u == max_depth_))
         ? std::max<u32>(rows_per_tile_, 65535u) :
         (skip_first_bin ||
          (fused_hist_eval && fused_min_depth + 1u == max_depth_) ||
@@ -1289,7 +1292,7 @@ class TreeBuilder {
     bool node_major_shape = node_major == 1 ? (data_.quantized_dense && data_.cols <= 32) :
                             node_major == 2 ? (data_.quantized_dense && data_.cols >= 16) :
                             node_major >= 3 ? data_.cols >= 16 : false;
-    bool shallow_node_major = shallow128_mode >= 4u && native_bounds && fast_stats &&
+    bool shallow_node_major = native_bounds && fast_stats &&
                               data_.histogram_bins <= 256 && !has_categories_ &&
                               learner_.integer("metal_split_shallow_node_major", 0) != 0;
     u32 simd_pair_threshold = (control_fusion && fuse_plan_fill && (node_major >= 3 || !sparse_pipeline_) &&
@@ -1331,7 +1334,7 @@ class TreeBuilder {
     u32 dynamic_u64_mode = u64_eligible ? learner_.integer("metal_dynamic_u64", default_dyn_u64) : 0u;
     bool dynamic_u64 = dynamic_u64_mode != 0u;
     bool dynamic_u64_dual_grid = dynamic_u64_mode >= 2u;
-    u32 default_u64_min = wide_fusion ? 5u : 6u;
+    u32 default_u64_min = wide_fusion ? 4u : ((deep_fusion || direct_fused_w4_mask) ? 5u : 6u);
     u32 u64_min_depth = dynamic_u64_dual_grid ?
         std::max(1u, learner_.integer("metal_dynamic_u64_min_depth", default_u64_min)) : 0u;
     if (u64_min_depth >= max_depth_) {
@@ -2262,7 +2265,7 @@ class TreeBuilder {
                                     level_screen, evaluate_args, {32u, 1, 1});
         } else {
           bool shallow128 = !use_mw128 && use_shallow128(depth, simd_level, terminal && pair_slots);
-          if (shallow128 && shallow_node_major && simd_pair_threshold) level_screen.inherit |= 2u;
+          if (!use_mw128 && shallow_node_major && simd_pair_threshold) level_screen.inherit |= 2u;
           auto kernel = screened_kernel(terminal, fast_stats, fused_score, simd_level, native_bounds, shallow128);
           if (use_mw128) {
             kernel = data_.quantized_dense
