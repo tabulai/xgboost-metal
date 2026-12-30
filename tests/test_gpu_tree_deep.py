@@ -134,6 +134,39 @@ def test_deep_speculative_memory_still_respects_the_budget(depth, features):
     assert_identical(*results)
 
 
+@pytest.mark.parametrize("depth,features,gpu_tree,options", [
+    (8, 256, 1, {}),
+    # Histogram banks alone need 257 and 514 MiB, above both scratch limits.
+    (8, 512, 0, {}),
+    (12, 64, 0, {}),
+    # The initial estimate fits, but L1 disables paired terminal slots.
+    (8, 400, 0, {"reg_alpha": 1}),
+    # Reject on cache size with a separate gradient command and sampled columns.
+    (6, 16, 0, {"max_cached_hist_node": 1, "metal_gradient_root_fusion": 0, "colsample_bytree": 0.7}),
+])
+def test_multiclass_concurrent_tree_scratch_fallback(depth, features, gpu_tree, options):
+    # At 16,384 rows the concurrent driver can record separate tree lanes.
+    # A fallback must execute the root split before the host reads it.
+    rng = np.random.default_rng(42)
+    X = rng.standard_normal((16384, features), dtype=np.float32)
+    query = rng.standard_normal((4096, features), dtype=np.float32)
+    data = xgb.DMatrix(X, label=X[:, :3].argmax(axis=1))
+    test = xgb.DMatrix(query)
+    params = dict(tree_method="hist", objective="multi:softprob", num_class=3,
+                  max_depth=depth, max_bin=256, seed=42, **options)
+    expected = xgb.train(dict(params, metal_concurrent_trees=0), data, num_boost_round=2)
+    actual = xgb.train(params, data, num_boost_round=2)
+    tuning = profile(actual)["tuning"]
+    assert tuning["gpu_tree"] == gpu_tree
+    if gpu_tree:
+        # The in-budget control must still execute concurrent GPU trees.
+        assert tuning["batch_trees"] == 1 and tuning["async_rounds"] > 0
+    result = snapshot(actual, [test])
+    if "colsample_bytree" not in options:
+        assert np.mean(result["prediction"][0].argmax(axis=1) == query[:, :3].argmax(axis=1)) > 0.95
+    assert_identical(snapshot(expected, [test]), result)
+
+
 @pytest.mark.parametrize("workspace,persistent", list(itertools.product([0, 1], repeat=2)))
 def test_deep_workspace_growth_reset_and_driver_switches(workspace, persistent):
     traces = []

@@ -558,7 +558,7 @@ class Learner {
   Tree grow(Matrix& data, Buffer const& gradients, Buffer const& scales, u32 group, float eta,
             bool compact = false, u32 targets = 1, u32 outputs = 1, Command* root_command = nullptr,
             GpuTreeRound* async_round = nullptr, Buffer const& precomputed_root = {},
-            int workspace_slot = -1, Buffer const& gradient_codes = {});
+            int workspace_slot = -1, Buffer const& gradient_codes = {}, Command* gpu_lane = nullptr);
   void update_vector_leaves(Tree& tree, Matrix const& data, Buffer const& gradient, Buffer const& scales, float eta);
 };
 }  // namespace metalgb
