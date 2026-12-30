@@ -1849,7 +1849,7 @@ kernel void select_splits_wide_deferred_compact(device const Split* candidates [
   float maximum = simd_max(g);
   uint chosen = simd_min(g == maximum ? f : 0xffffffffu);
   if (lane) return;
-  if (chosen == 0xffffffffu || isnan(grow[0])) chosen = 0u;
+  if (chosen == 0xffffffffu || isnan(grow[0])) chosen = 0;
   best[node] = candidates[ulong(node) * p.cols + chosen];
 }
 
@@ -2107,11 +2107,19 @@ inline uint partition_two_ended_tile(device const float* data, device const uint
                                      device const GradT* grad_in = nullptr, device GradT* grad_out = nullptr) {
   PartitionTask task;
   if (Bins && (p.padding & kPartitionImplicitTiles)) {
-    // Each SIMD group locates the owning range in the at-most-32 sorted
-    // ends. The controller emits no per-tile records for these frontiers.
+    // Locate the owning range in the sorted segment ends without per-tile
+    // task records. Coalesced 32-lane SIMD scan with warp-uniform early exit:
+    // 1 iteration for <=32 parents, ~1.5 iterations avg for 64 parents (d=7).
     uint lane = tid & 31u;
-    uint end = lane < (p.nodes >> 1) ? segments[lane].task_end : 0xffffffffu;
-    uint id = simd_sum(uint(end <= block));
+    uint parents = p.nodes >> 1;
+    uint id = 0u;
+    for (uint base = 0u; base < parents; base += 32u) {
+      uint idx = base + lane;
+      uint end = idx < parents ? segments[idx].task_end : 0xffffffffu;
+      uint step = simd_sum(uint(end <= block));
+      id += step;
+      if (step < 32u) break;
+    }
     PartitionSegment segment = segments[id];
     uint begin = segment.begin + (block - segment.task_begin) * TileRows;
     task = PartitionTask{begin, begin + min(TileRows, segment.end - begin), id, id};

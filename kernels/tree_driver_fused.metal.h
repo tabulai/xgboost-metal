@@ -269,7 +269,8 @@ inline void tree_driver_prepare_block(TreeDriverState state,
       } else if (state.depth == 1 && (pp.padding & kPartitionIdentityRows)) {
         pp.padding |= kPartitionOrderedGradIn;
       }
-      if (inline_plan && !state.error) pp.padding |= kPartitionImplicitTiles;
+      if (inline_plan && !state.error && !(p.control_flags & kTreeDriverPlanPartitionTasks))
+        pp.padding |= kPartitionImplicitTiles;
       ctrl->partition = pp;
       break;
     }

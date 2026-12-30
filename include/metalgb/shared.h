@@ -305,7 +305,8 @@ enum : u32 {
   kTreeDriverFusedEval = 64, kTreeDriverPlanPartitions = 128, kTreeDriverPreselected = 256,
   kTreeDriverHasBinCut = 512, kTreeDriverCompactGains = 1024, kTreeDriverCategorical = 2048,
   kTreeDriverClearNodeCut = 4096, kTreeDriverClearFusedState = 8192, kTreeDriverInitRows = 16384,
-  kTreeDriverDynamicU64 = 32768, kTreeDriverCatSeparate = 65536
+  kTreeDriverDynamicU64 = 32768, kTreeDriverCatSeparate = 65536,
+  kTreeDriverPlanPartitionTasks = 131072
 };
 enum : u32 { kTreeDriverSlots = 2048, kTreeSelectSlots = 32 };
 struct TreeSampleParams {

@@ -21,8 +21,15 @@ kernel void tree_rows_init(device uint* rows [[buffer(0)]],
 // 24-bit significands is rounded explicitly. NaN operands follow the AArch64
 // order: first signaling NaN, else first quiet NaN, returned quieted.
 inline uint tree_emit_multiply(uint a, uint b) {
+  uint power_a = (a >> 23) & 255u, power_b = (b >> 23) & 255u;
+  // Fast exact IEEE-754 RN hardware FMUL when both operands and the rounded
+  // product are strictly in the normal range (no subnormals, zero, Inf, NaN).
+  if (power_a >= 1u && power_a < 255u && power_b >= 1u && power_b < 255u) {
+    int sum_exp = int(power_a) + int(power_b);
+    if (sum_exp >= 129 && sum_exp <= 379)
+      return as_type<uint>(as_type<float>(a) * as_type<float>(b));
+  }
   uint sign = (a ^ b) & 0x80000000u;
-  uint power_a = (a >> 23) & 255, power_b = (b >> 23) & 255;
   uint fraction_a = a & 0x7fffffu, fraction_b = b & 0x7fffffu;
   bool nan_a = power_a == 255 && fraction_a, nan_b = power_b == 255 && fraction_b;
   if (nan_a || nan_b) {
@@ -132,23 +139,28 @@ inline void tree_emit_nodes_body(device const TreeDriverState* state,
       node[5] = tree_emit_multiply(history[15], eta);            // parent weight
     }
     if (status & kTreeDriverEvaluated) {
-      device const uint* split = history + ulong(id) * kTreeEmitSplitWords;
-      node[6] = split[11];                                       // total Hessian
+      device const uint4* split4 = reinterpret_cast<device const uint4*>(history) + ulong(id) * 6ul;
+      node[6] = split4[2].w;                                     // total Hessian
       if ((status & kTreeDriverExpanded) && created + 1u < count) {
+        uint4 s0 = split4[0];
+        uint4 s1 = split4[1];
+        uint stype = split4[3].x;
         uint left = created;
         created += 2;
         node[0] = left;
         node[1] = left + 1;
-        node[2] = split[6];                                      // feature
-        node[4] = split[12] ? 1u : split[1];                     // threshold
-        node[6] = split[4];                                      // applied parent Hessian
-        node[7] = split[0];                                      // gain
-        node[8] = split[7];                                      // default left
-        node[9] = split[12];                                     // split type
+        node[2] = s1.z;                                          // feature
+        node[4] = stype ? 1u : s0.y;                             // threshold
+        node[6] = s1.x;                                          // applied parent Hessian
+        node[7] = s0.x;                                          // gain
+        node[8] = s1.w;                                          // default left
+        node[9] = stype;                                         // split type
       }
     }
-    for (uint word = 0; word < kTreeEmitNodeWords; ++word)
-      nodes[ulong(id) * kTreeEmitNodeWords + word] = node[word];
+    device uint4* dst4 = reinterpret_cast<device uint4*>(nodes) + ulong(id) * 3ul;
+    dst4[0] = uint4(node[0], node[1], node[2], node[3]);
+    dst4[1] = uint4(node[4], node[5], node[6], node[7]);
+    dst4[2] = uint4(node[8], node[9], node[10], node[11]);
   }
   if (!tid) meta[0] = TreeMeta{node_begin, count, p.group, p.round, 0, 1, 0};
 }
@@ -314,29 +326,36 @@ inline void tree_emit_nodes_applied_body(device const TreeDriverState* state,
       uint split_reserved = 0;
       if (status & kTreeDriverEvaluated) {
         device uint* split = history + ulong(id) * kTreeEmitSplitWords;
-        node[6] = split[11];
+        device const uint4* split4 = reinterpret_cast<device const uint4*>(split);
+        uint total_h_bits = split[11];
+        node[6] = total_h_bits;
         if (status & kTreeDriverExpanded) {
-          uint cover_bits = split[4];
+          uint4 s0 = split4[0];
+          uint4 s1 = split4[1];
+          uint stype = split[12];
+          uint cover_bits = s1.x;
           if (do_applied && (id != 0 || !dense_root)) {
             cover_bits = tree_emit_applied_cover_bits(split, reinterpret_cast<device const Split*>(history) + id, scale_h);
             split[4] = cover_bits;
           }
           uint left = left_of[id];
           if (left != 0xffffu) {
-            split_reserved = split[2];
+            split_reserved = s0.z;
             node[0] = left;
             node[1] = left + 1;
-            node[2] = split[6];
-            node[4] = split[12] ? 1u : split[1];
+            node[2] = s1.z;
+            node[4] = stype ? 1u : s0.y;
             node[6] = cover_bits;
-            node[7] = split[0];
-            node[8] = split[7];
-            node[9] = split[12];
+            node[7] = s0.x;
+            node[8] = s1.w;
+            node[9] = stype;
           }
         }
       }
-      for (uint word = 0; word < kTreeEmitNodeWords; ++word)
-        nodes[ulong(id) * kTreeEmitNodeWords + word] = node[word];
+      device uint4* dst4 = reinterpret_cast<device uint4*>(nodes) + ulong(id) * 3ul;
+      dst4[0] = uint4(node[0], node[1], node[2], node[3]);
+      dst4[1] = uint4(node[4], node[5], node[6], node[7]);
+      dst4[2] = uint4(node[8], node[9], node[10], node[11]);
       if (emit_bin) {
         PredictBinNode bn;
         if (int(node[0]) < 0) {
@@ -392,9 +411,13 @@ inline void tree_emit_nodes_applied_body(device const TreeDriverState* state,
       uint split_reserved = 0;
       if (status & kTreeDriverEvaluated) {
         device uint* split = history + ulong(id) * kTreeEmitSplitWords;
+        device const uint4* split4 = reinterpret_cast<device const uint4*>(split);
         node[6] = split[11];
         if (status & kTreeDriverExpanded) {
-          uint cover_bits = split[4];
+          uint4 s0 = split4[0];
+          uint4 s1 = split4[1];
+          uint4 s3 = split4[3];
+          uint cover_bits = s1.x;
           if (do_applied && (id != 0 || !dense_root)) {
             cover_bits = tree_emit_applied_cover_bits(split, reinterpret_cast<device const Split*>(history) + id, scale_h);
             split[4] = cover_bits;
@@ -402,18 +425,18 @@ inline void tree_emit_nodes_applied_body(device const TreeDriverState* state,
           if (created + 1u < count) {
             uint left = created;
             created += 2;
-            split_reserved = split[2];
+            split_reserved = s0.z;
             node[0] = left;
             node[1] = left + 1;
-            node[2] = split[6];
-            node[4] = split[12] ? 1u : split[1];
+            node[2] = s1.z;
+            node[4] = s3.x ? 1u : s0.y;
             node[6] = cover_bits;
-            node[7] = split[0];
-            node[8] = split[7];
-            node[9] = split[12];
-            if (emit_cat && split[12]) {
-              uint cbegin = split[13];
-              uint ccnt = split[14];
+            node[7] = s0.x;
+            node[8] = s1.w;
+            node[9] = s3.x;
+            if (emit_cat && s3.x) {
+              uint cbegin = s3.y;
+              uint ccnt = s3.z;
               node[10] = cat_cursor;
               node[11] = ccnt;
               for (uint c = 0; c < ccnt; ++c)
@@ -423,8 +446,10 @@ inline void tree_emit_nodes_applied_body(device const TreeDriverState* state,
           }
         }
       }
-      for (uint word = 0; word < kTreeEmitNodeWords; ++word)
-        nodes[ulong(id) * kTreeEmitNodeWords + word] = node[word];
+      device uint4* dst4 = reinterpret_cast<device uint4*>(nodes) + ulong(id) * 3ul;
+      dst4[0] = uint4(node[0], node[1], node[2], node[3]);
+      dst4[1] = uint4(node[4], node[5], node[6], node[7]);
+      dst4[2] = uint4(node[8], node[9], node[10], node[11]);
       if (emit_bin) {
         PredictBinNode bn;
         if (int(node[0]) < 0) {
