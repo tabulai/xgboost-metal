@@ -148,15 +148,22 @@ void Learner::update_linear(Matrix const& data, Buffer const& gradient, std::uni
       command->dispatch("linear_residual", {columns, gradient, update}, p, {div_up(data.rows, 256), 1, 1});
     }
   };
-  for (p.group = 0; p.group < groups; ++p.group) { sums(); residual(); }
+  bool use_fused = selector != "greedy" && fused_enabled && data.cols == num_feature &&
+                   (sparse_csc ? (max_col_nnz <= 1024u * groups) : (data.rows <= 1024u * groups));
+  bool carry_residual = !use_fused && fused_enabled && !sparse_csc && selector != "greedy";
+  // The first dense coordinate can consume the bias update too, provided
+  // no other group overwrites it and no feature ranking reads the residual.
+  bool carry_bias = carry_residual && groups == 1 && !ranked && num_feature != 0;
+  for (p.group = 0; p.group < groups; ++p.group) {
+    sums();
+    if (!carry_bias) residual();
+  }
   if (selector == "shuffle") {
     if (linear_order_.empty()) { linear_order_.resize(num_feature); std::iota(linear_order_.begin(), linear_order_.end(), 0); }
     std::shuffle(linear_order_.begin(), linear_order_.end(), rng_);
   }
   // Greedy and thrifty stop before the last counter value in the pinned source.
   u32 steps = ranked ? std::min(num_feature ? num_feature - 1 : 0u, integer("top_k", 0) ? integer("top_k", 0) : UINT32_MAX) : num_feature;
-  bool use_fused = selector != "greedy" && fused_enabled && data.cols == num_feature &&
-                   (sparse_csc ? (max_col_nnz <= 1024u * groups) : (data.rows <= 1024u * groups));
   bool gpu_thrifty_sort = selector == "thrifty" && num_feature <= 2048 && integer("metal_linear_gpu_sort", 1);
   std::vector<std::size_t> ranked_order;
   if (selector == "thrifty") {
@@ -207,7 +214,6 @@ void Learner::update_linear(Matrix const& data, Buffer const& gradient, std::uni
     // preceding residual update into the next read of those same rows.
     // Greedy scores multiple columns against one residual, and sparse
     // coordinates can touch different rows, so both retain separate passes.
-    bool carry_residual = fused_enabled && !sparse_csc && selector != "greedy";
     for (p.group = 0; p.group < groups; ++p.group) for (u32 step = 0; step < steps; ++step) {
       if (selector == "greedy") {
         p.all_features = 1;
@@ -221,7 +227,7 @@ void Learner::update_linear(Matrix const& data, Buffer const& gradient, std::uni
                     selector == "thrifty" ? ranked_order[static_cast<std::size_t>(p.group) * num_feature + step] % num_feature
                                           : step;
       }
-      if (carry_residual && step) p.all_features |= 4u;
+      if (carry_residual && (step || carry_bias)) p.all_features |= 4u;
       sums();
       if (p.all_features & 1u) command->dispatch("linear_pick", {deltas, scores, linear_model_, update}, p, {1, 1, 1});
       // The last residual of each group has no consumer.

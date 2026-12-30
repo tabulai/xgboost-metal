@@ -110,12 +110,17 @@ kernel void survival_scan_offsets(device SurvivalSum* output [[buffer(0)]],
   if (row >= p.rows || row < 256) return;
   output[row] = totals[row / 256 - 1] + output[row];
 }
+struct SurvivalAdd {
+  SurvivalSum operator()(SurvivalSum a, SurvivalSum b) const { return a + b; }
+};
+template <typename Add = SurvivalAdd>
 inline SurvivalSum survival_block_reduce(SurvivalSum value, threadgroup SurvivalSum* values, uint tid) {
+  Add add;
   values[tid] = value;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint delta = 128; delta >= 32; delta >>= 1) {
     if (tid < delta) {
-      value = value + values[tid + delta];
+      value = add(value, values[tid + delta]);
       values[tid] = value;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -127,7 +132,7 @@ inline SurvivalSum survival_block_reduce(SurvivalSum value, threadgroup Survival
       SurvivalSum rhs{
           {simd_shuffle_down(value.value.significand, delta), simd_shuffle_down(value.value.exponent, delta)},
           {simd_shuffle_down(value.weight.significand, delta), simd_shuffle_down(value.weight.exponent, delta)}};
-      if (tid < delta) value = value + rhs;
+      if (tid < delta) value = add(value, rhs);
     }
   }
   return value;

@@ -3406,8 +3406,8 @@ class TreeBuilder {
     auto candidates = workspace_.get(checked_product(feature_nodes, sizeof(VectorSplitChoice)));
     auto tiled_candidates = tiles > 1 ? workspace_.get(checked_product(checked_product(feature_nodes, tiles),
                                                                       sizeof(VectorSplitChoice))) : candidates;
-    auto scans = workspace_.get(checked_product(checked_product(feature_nodes, targets_),
-                                               checked_product(data_.histogram_bins, 4 * sizeof(std::int64_t))));
+    auto scan_bytes = checked_product(data_.histogram_bins, (1 + sp_.has_categorical) * sizeof(IntPair));
+    auto scans = workspace_.get(checked_product(checked_product(feature_nodes, targets_), scan_bytes));
     std::vector<Pair> node_bounds;
     for (auto const& node : nodes) node_bounds.insert(node_bounds.end(), node.vector_bounds.begin(), node.vector_bounds.end());
     auto bounds = workspace_.copy(node_bounds);

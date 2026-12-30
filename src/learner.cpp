@@ -429,9 +429,15 @@ void Learner::upload_model() {
   reserve(forest_trees_, trees.size(), first, sizeof(TreeMeta));
   reserve(forest_categories_, total_categories, categories, sizeof(u32));
   reserve(forest_leaf_weights_, total_leaves, leaves, sizeof(float));
-  // Dropout can change weights on old trees. Keep this upload independent of
-  // the immutable node/metadata prefix, including drop_trees()' same-size path.
-  if (!tree_weights_.empty() || !forest_weights_) forest_weights_ = upload(tree_weights_);
+  // Dropout can renormalize old trees. Reuse the allocation but overwrite
+  // every weight after the previous prediction has finished reading it.
+  if (!tree_weights_.empty()) {
+    auto bytes = checked_product(tree_weights_.size(), sizeof(float));
+    forest_weights_.reserve(bytes, 0);
+    std::memcpy(forest_weights_.data(), tree_weights_.data(), bytes);
+  } else if (!forest_weights_) {
+    forest_weights_ = upload(tree_weights_);
+  }
   if (rebuild || !base_buffer_) base_buffer_ = upload(base_margin);
   auto* uploaded_trees = forest_trees_.as<TreeMeta>();
   auto* uploaded_nodes = forest_nodes_.as<Node>();
@@ -1387,9 +1393,13 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
   bool fuse_update = !is_linear() && is_tree_update() && !custom_gradient && !vector && !weighted &&
                      obj <= 10 && integer("metal_gradient_root_fusion", 1);
   bool fused_prologue = fuse_gradient_root || fuse_update;
+  // A dense vector tree can apply its leaf weights in the next gradient
+  // command. It still builds on the host and must not enter scalar replay.
+  bool defer_vector = vector && obj == 0 && components == groups && data.rows >= 8192 &&
+                      data.quantized_dense && !data.is_sparse();
   // Update-mode prediction uses the unpartitioned DMatrix. QuantileDMatrix
   // is excluded from refresh and prune by validation above.
-  bool defer_prediction = fused_prologue && (!data.is_quantile || data.rows >= 16384) && !vector &&
+  bool defer_prediction = fused_prologue && (!data.is_quantile || data.rows >= 16384) && (!vector || defer_vector) &&
                           integer("num_parallel_tree", 1) == 1 && pipeline_objective &&
                           !weighted && data.get_info("base_margin").empty() &&
                           (fuse_update ? groups == 1 : tree_updaters_.size() == 1) &&
@@ -1402,7 +1412,7 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
   bool async = defer_prediction && !fuse_update && async_depth && groups == 1 &&
                number("colsample_bylevel", 1) == 1 && number("colsample_bynode", 1) == 1;
   u32 multi_depth_cap = data.cols <= 64 ? 12u : data.cols <= 128 ? 10u : 8u;
-  bool async_multi = defer_prediction && async_depth && groups > 1 &&
+  bool async_multi = defer_prediction && !vector && async_depth && groups > 1 &&
                      number("colsample_bylevel", 1) == 1 && number("colsample_bynode", 1) == 1 &&
                      integer("metal_batch_trees", 1) != 0 && ct_param != 0 &&
                      data.rows >= 16384 && integer("metal_gpu_tree", 1) != 0 &&
@@ -2166,8 +2176,9 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
       }
     } else {
       auto input = unpartitioned ? data.data : data.partition_data();
-      if (defer_prediction && (fuse_update || active_tuning["gpu_tree"])) {
-        bool use_bins_pred = !unpartitioned && data.bins && data.cuts && data.cut_counts &&
+      if (defer_prediction && (defer_vector || fuse_update || active_tuning["gpu_tree"])) {
+        // Only the general predictor reads the separate vector leaf weights.
+        bool use_bins_pred = !vector && !unpartitioned && data.bins && data.cuts && data.cut_counts &&
                              data.cuts_sorted && data.histogram_bins <= 65534 && !bounds &&
                              input.native() == data.data.native() &&
                              std::none_of(data.categorical.as<std::uint8_t>(),

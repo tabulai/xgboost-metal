@@ -62,6 +62,20 @@ inline Pair linear_apply_residual(Pair pair, ulong row, device const float* data
   return pair;
 }
 
+// Every term is rounded to float before the reduction. A sum of at most
+// UINT32_MAX such terms cannot reach the binary64 exponent limits. Keep
+// the extended significand, addition order and handling of nonfinite terms.
+struct LinearAdd {
+  SurvivalReal operator()(SurvivalReal a, SurvivalReal b) const {
+    if (!isfinite(a.significand.x) || !isfinite(b.significand.x))
+      return sr(a.significand.x + b.significand.x);
+    return extended_add(a, b);
+  }
+  SurvivalSum operator()(SurvivalSum a, SurvivalSum b) const {
+    return SurvivalSum{(*this)(a.value, b.value), (*this)(a.weight, b.weight)};
+  }
+};
+
 kernel void linear_partial(device const float* data [[buffer(0)]], device Pair* gradient [[buffer(1)]],
                             device SurvivalSum* partial [[buffer(2)]], device const uint* feature_order [[buffer(3)]],
                             device const LinearUpdate* update [[buffer(4)]], constant LinearParams& p [[buffer(5)]],
@@ -80,15 +94,15 @@ kernel void linear_partial(device const float* data [[buffer(0)]], device Pair* 
       gradient[row * p.groups + p.group].g = pair.g;
     }
     if (bias) {
-      if (pair.h >= 0) sum = sum + SurvivalSum{sr(pair.g), sr(pair.h)};
+      if (pair.h >= 0) sum = LinearAdd{}(sum, SurvivalSum{sr(pair.g), sr(pair.h)});
     } else {
       float value = data[ulong(feature) * p.rows + row];
       if (isnan(value) || pair.h < 0) continue;
       float g = pair.g * value, h = (pair.h * value) * value;
-      sum = sum + SurvivalSum{sr(g), sr(h)};
+      sum = LinearAdd{}(sum, SurvivalSum{sr(g), sr(h)});
     }
   }
-  auto total = survival_block_reduce(sum, scratch, tid);
+  auto total = survival_block_reduce<LinearAdd>(sum, scratch, tid);
   if (!tid) partial[ulong(block.y) * p.tiles + block.x] = total;
 }
 kernel void linear_reduce(device const SurvivalSum* partial [[buffer(0)]], device float* weights [[buffer(1)]],
@@ -98,9 +112,10 @@ kernel void linear_reduce(device const SurvivalSum* partial [[buffer(0)]], devic
                            constant LinearParams& p [[buffer(7)]],
                            uint block [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
   threadgroup SurvivalSum scratch[256];
-  auto sum = survival_zero();
-  for (uint i = tid; i < p.tiles; i += 256) sum = sum + partial[ulong(block) * p.tiles + i];
-  auto total = survival_block_reduce(sum, scratch, tid);
+  auto base = ulong(block) * p.tiles;
+  auto sum = tid < p.tiles ? partial[base + tid] : survival_zero();
+  for (uint i = tid + 256; i < p.tiles; i += 256) sum = LinearAdd{}(sum, partial[base + i]);
+  auto total = survival_block_reduce<LinearAdd>(sum, scratch, tid);
   if (tid) return;
   uint feature = (p.all_features & 1u) ? block : ((p.all_features & 2u) ? feature_order[ulong(p.group) * p.cols + p.feature] : p.feature);
   auto delta = sr(0);

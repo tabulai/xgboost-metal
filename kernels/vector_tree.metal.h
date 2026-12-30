@@ -7,7 +7,20 @@ inline ulong vector_histogram_offset(uint node, uint target, uint feature,
 }
 inline ulong vector_scan_offset(uint node, uint feature, uint reverse, uint bin,
                                 constant VectorSplitParams& p) {
-  return (((ulong(node) * p.split.cols + feature) * 2 + reverse) * p.split.bins + bin) * p.targets;
+  uint directions = 1 + p.split.has_categorical;
+  return (((ulong(node) * p.split.cols + feature) * directions + reverse) * p.split.bins + bin) * p.targets;
+}
+
+inline long2 vector_scan_value(device const long2* scans, uint node, uint feature, uint target,
+                               uint count, uint reverse, uint step, constant VectorSplitParams& p) {
+  if (!reverse || p.split.has_categorical)
+    return scans[vector_scan_offset(node, feature, reverse, step, p) + target];
+  // The reverse numeric scan is an exact integer suffix of the present
+  // bins. Parent sums would incorrectly include rows with missing values.
+  auto base = vector_scan_offset(node, feature, 0, 0, p) + target;
+  auto last = ulong(count - 1);
+  auto present = scans[base + last * p.targets];
+  return step == last ? present : present - scans[base + (last - step - 1) * p.targets];
 }
 
 kernel void vector_node_sums(device const uint* histogram [[buffer(0)]],
@@ -177,7 +190,7 @@ kernel void vector_histogram_scan(device const uint* histogram [[buffer(0)]],
     auto present = histogram_broadcast(histogram_prefix(local, lane), 31);
     missing = totals[ulong(node) * p.targets + target] - present;
   }
-  for (uint reverse = 0; reverse < 2; ++reverse) {
+  for (uint reverse = 0; reverse <= p.split.has_categorical; ++reverse) {
     long2 preceding = 0;
     for (uint begin = 0; begin < count; begin += 32) {
       uint step = begin + lane;
@@ -268,11 +281,11 @@ kernel void score_vector_splits(device const uint* histogram [[buffer(0)]],
     if (reverse && !cat && !missing) continue;
     for (uint step = begin + tid; step < end; step += threads) {
       auto gain = sr(0), left_h = sr(0), right_h = sr(0);
-      auto scan = vector_scan_offset(node, feature, reverse, step, p);
       for (uint target = 0; target < p.targets; ++target) {
         auto index = ulong(node) * p.targets + target;
         long2 li, ri;
-        vector_children(totals[index], scans[scan + target], cat, onehot, reverse, li, ri);
+        auto scanned = vector_scan_value(scans, node, feature, target, count, reverse, step, p);
+        vector_children(totals[index], scanned, cat, onehot, reverse, li, ri);
         auto left = histogram_sum(li, scales[target]), right = histogram_sum(ri, scales[target]);
         if (L2) {
           left_h = extended_add(left_h, left.weight);
@@ -418,8 +431,8 @@ kernel void select_vector_splits(device const VectorSplitChoice* candidates [[bu
     long2 li = 0, ri = 0;
     total_h = total_h + parent.weight;
     if (best.valid) {
-      vector_children(totals[index], scans[vector_scan_offset(node, feature, best.reverse, best.bin, p) + target],
-                      cat, onehot, best.reverse, li, ri);
+      auto scanned = vector_scan_value(scans, node, feature, target, count, best.reverse, best.bin, p);
+      vector_children(totals[index], scanned, cat, onehot, best.reverse, li, ri);
       auto left = histogram_sum(li, scales[target]), right = histogram_sum(ri, scales[target]);
       child = vector_split_weights(left, right, bounds[index], monotone[feature], p.split);
       left_h = left_h + left.weight; right_h = right_h + right.weight;

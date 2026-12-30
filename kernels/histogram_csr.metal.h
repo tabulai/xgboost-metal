@@ -51,6 +51,8 @@ kernel void predict_dropout(device const float* data [[buffer(0)]],
   ulong idx = ulong(id.x) * p.groups + id.y;
   float sum = p.has_margin ? margin[idx] : base[id.y];
   uint t = id.y;
+  // Overlap independent leaf loads without reordering the weighted additions.
+  #pragma clang loop unroll_count(4)
   for (; t < args.cached; t += p.groups)
     sum += leaves[ulong(t) * p.rows + id.x] * weights[t];
   for (; t < p.trees; t += p.groups) {

@@ -7,6 +7,23 @@ import xgboost as xgb
 from test_gpu_tree import assert_identical, profile, snapshot
 
 
+@pytest.mark.parametrize("threshold", [0, 173])
+def test_numeric_vector_reverse_scan_excludes_missing_rows(threshold):
+    # Only the second target has a nonzero gradient. With all present bins
+    # on one side, the forward split ties the full suffix and wins by order.
+    X = np.arange(385, dtype=np.float32).reshape(-1, 1)
+    X[-1] = np.nan
+    y = np.zeros((len(X), 2), dtype=np.float32)
+    y[:, 1] = np.where(X[:, 0] >= threshold, 2, -2)
+    data = xgb.DMatrix(X, label=y)
+    params = dict(multi_strategy="multi_output_tree", max_depth=1, max_bin=512,
+                  eta=1, reg_lambda=0, base_score=0, min_child_weight=0)
+    model = xgb.train(params, data, 1)
+    tree = json.loads(model.save_raw(raw_format="json"))["learner"]["gradient_booster"]["model"]["trees"][0]
+    assert bool(tree["default_left"][0]) == (threshold > 0)
+    np.testing.assert_array_equal(model.predict(data), y)
+
+
 @pytest.mark.parametrize("bins,missing", [(32, False), (64, True), (256, False), (256, True)])
 @pytest.mark.parametrize("sampled", [False, True])
 def test_packed_vector_histograms(bins, missing, sampled):
