@@ -7,7 +7,10 @@ imply compatibility with every upstream feature.
 
 ## Changes for 3.6
 
-xgboost-metal 0.1.3 through 0.1.6 target the same XGBoost 3.6.0-dev snapshot.
+xgboost-metal 0.1.3 through 0.1.7 target the same XGBoost 3.6.0-dev snapshot.
+Version 0.1.7 speeds up training with tree dropout (DART), multi-output
+trees and the `gblinear` booster. The Python API and model formats are unchanged.
+
 Version 0.1.6 speeds up tree training, especially for categorical and wide
 inputs. It also reduces the time needed to construct a `QuantileDMatrix`.
 
