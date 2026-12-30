@@ -56,13 +56,14 @@ python tools/generate_survival_constants.py --check
 
 ## Package checks
 
-Build the wheel and source distribution, then install the wheel into a separate
-environment:
+Build the wheel and source distribution into a fresh directory, then install
+the wheel and NumPy into a separate environment for the smoke test.
 
 ```sh
-python -m build
+release_dir=$(mktemp -d)
+python -m build --outdir "$release_dir"
 python3 -m venv .wheel-venv
-.wheel-venv/bin/python -m pip install dist/*.whl
+.wheel-venv/bin/python -m pip install numpy "$release_dir"/*.whl
 .wheel-venv/bin/python tools/smoke_wheel.py
 ```
 
@@ -77,11 +78,23 @@ installed-library, and optional source-distribution paths.
    `CMakeLists.txt`. Update the release information in `README.md` and
    `docs/compatibility.md` before building because the wheel embeds the README.
 2. Commit, build, and run the package checks above.
-3. Create a GitHub release tagged `vVERSION` at that commit, and attach the
-   wheel and source distribution from `dist/`.
-4. Upload the same tested wheel to [PyPI](https://pypi.org/project/xgboost-metal/).
-   In a fresh environment, run `python -m pip install xgboost-metal` and
+3. Draft a GitHub release at that commit with a tag like `v0.1.8`. Attach
+   the tested wheel and source distribution from `$release_dir` before
+   publishing the release.
+4. Check the [Publish wheel to PyPI](https://github.com/tabulai/xgboost-metal/actions/workflows/publish.yml)
+   run. For a stable release, it verifies the wheel's SHA-256, version and
+   platform, then publishes that exact wheel to [PyPI](https://pypi.org/project/xgboost-metal/).
+   The source archive stays on GitHub. Drafts and prereleases do not publish to PyPI.
+5. In a fresh environment, run `python -m pip install xgboost-metal` and
    confirm the release version with `python -m pip show xgboost-metal`.
+
+The PyPI project's [Trusted Publisher](https://pypi.org/manage/project/xgboost-metal/settings/publishing/)
+uses repository `tabulai/xgboost-metal`, workflow `publish.yml` and GitHub
+environment `pypi`. Only `v*` tags can deploy to that environment.
+
+Use **Run workflow** with an existing release tag to check its wheel without
+publishing. If the asset was missing when the release went live, attach it
+and rerun the failed release workflow to publish.
 
 ## Pull requests
 
