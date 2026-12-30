@@ -1536,7 +1536,7 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
     auto b = ((std::size_t(cols) * 2u + 3u) & ~std::size_t{3u});
     return (acc_u32 + 2u * w + b + 4u) * sizeof(u32);
   };
-  bool main_plane = gradient_groups == 1 && !vector && !p.has_weight && p.objective == 0 &&
+  bool main_plane = gradient_groups == 1 && !vector && !custom_gradient && !p.has_weight && p.objective == 0 &&
                     !data.is_sparse() && !sampling && !is_tree_update() &&
                     data.rows >= 32768 && data.rows <= (1u << 24) && data.cols >= 16 &&
                     data.histogram_bins == 256 && req_depth >= 2 && req_depth <= 12 &&

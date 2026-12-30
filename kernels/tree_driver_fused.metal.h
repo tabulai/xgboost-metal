@@ -154,9 +154,19 @@ inline TreeDriverU64State tree_driver_eval_u64(bool enable_u64, uint depth, uint
                                                uint prev_level_u64, uint max_child_count,
                                                device const float2* scales,
                                                constant TreeDriverParams& p) {
-  uint par_u64 = depth ? prev_level_u64 : 0u;
-  if (!enable_u64 || !depth || !nodes || !scales || !p.split.padding0)
+  uint u64_min_depth = (p.padding2 >> 24) & 0xffu;
+  uint par_u64 = (depth && (!u64_min_depth || depth > u64_min_depth)) ? prev_level_u64 : 0u;
+  if (!enable_u64 || !depth || !nodes || !scales || !p.split.padding0 ||
+      (u64_min_depth && depth < u64_min_depth))
     return TreeDriverU64State{0u, par_u64, 0u};
+  // Monotonic latch: only transition 16B -> u64 at depth == u64_min_depth so
+  // depths > u64_min_depth never need to encode split_u64_from_u16_grid.
+  if (u64_min_depth && depth > u64_min_depth && !par_u64)
+    return TreeDriverU64State{0u, 0u, 0u};
+  uint fused_min_depth = p.padding2 & 0xffu;
+  bool depth_fused = (p.control_flags & kTreeDriverFusedEval) && fused_min_depth && depth >= fused_min_depth;
+  if (depth_fused && depth + 1u < p.max_depth && !par_u64)
+    return TreeDriverU64State{0u, 0u, 0u};
   GradCert cert = reinterpret_cast<device const GradCert*>(scales + p.split.padding0)[p.split.group];
   if (cert.unit_mismatch != 0u || cert.or_h_lo != 0u || cert.or_h_hi == 0u)
     return TreeDriverU64State{0u, par_u64, 0u};
@@ -190,6 +200,11 @@ inline uint tree_driver_child_max_count(Split s, uint parent_count,
 inline TreeDriverDispatch tree_driver_calc_eval_args(TreeDriverState state, uint nodes,
                                                      bool depth_fused, constant TreeDriverParams& p) {
   uint features = p.parallel_splits ? p.split.cols : (p.split.cols + 63) / 64;
+  uint mw128_min_depth = (p.padding2 >> 16) & 0xffu;
+  if (!depth_fused && mw128_min_depth && state.depth >= mw128_min_depth) {
+    uint total = nodes * features;
+    return TreeDriverDispatch{total ? ((total + 3u) >> 2) : 0u, 1u, 1u};
+  }
   uint level_cap = state.depth < p.max_depth ? (1u << state.depth) : 0u;
   bool simd_swap = p.padding1 && state.depth > 0 &&
       (ulong(level_cap) * p.split.cols >= ulong(p.padding1));

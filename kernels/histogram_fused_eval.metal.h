@@ -3076,6 +3076,9 @@ static void histogram_and_eval_unit_cold_fallback(
   ulong plane = Masked ? packed_missing_plane(hp.rows, hp.cols, chunk) : 0ul;
   device const long2* group_grads = (OrderedGrad || runtime_ord) ? gradients : (gradients + ulong(hp.group) * hp.rows);
   auto ord_g = reinterpret_cast<device const float*>(gradients);
+  auto rounded1 = (!OrderedGrad && !runtime_ord && cert.has_rounded_plane == 1u) ?
+      reinterpret_cast<device const float*>(gradients + ulong(hp.rows) * hp.groups) + ulong(hp.group) * hp.rows :
+      nullptr;
   bool unit_active = !cert.unit_mismatch;
   long unit = (unit_active && hp.rows) ? as_type<long>((ulong(cert.or_h_hi) << 32) | ulong(cert.or_h_lo)) : 0;
   float2 scale = scales[sp.group];
@@ -3103,7 +3106,8 @@ static void histogram_and_eval_unit_cold_fallback(
       uint row = row_ids[i];
       uint code = (packed_words[wbase + ulong(row) * chunk] >> bshift) & 255u;
       bool is_miss = Masked && (((uint(mask_shorts[mbase + row]) >> mshift) & 1u) != 0u);
-      long2 val = (OrderedGrad || (runtime_ord && unit_active)) ? long2(long(ord_g[i]), unit) : group_grads[row];
+      long2 val = (OrderedGrad || (runtime_ord && unit_active)) ? long2(long(ord_g[i]), unit) :
+                  (rounded1 && unit_active) ? long2(long(rounded1[row]), unit) : group_grads[row];
       if (is_miss) {
         miss += as_type<ulong2>(val);
       } else {

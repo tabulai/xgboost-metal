@@ -190,7 +190,8 @@ enum : u32 {
 enum : u32 {
   kFusedPlanW8 = 0x80000000u,
   kFusedPlanDirectEval = 0x40000000u,
-  kFusedPlanMaxRowsMask = 0x3fffffffu
+  kFusedPlanDynU64 = 0x20000000u,
+  kFusedPlanMaxRowsMask = 0x1fffffffu
 };
 struct ScreenParams { u32 cut_offset{0}, node_cut{0}, statistics{0}, inherit{0}; };
 struct ScreenInterval { float lo, hi; };

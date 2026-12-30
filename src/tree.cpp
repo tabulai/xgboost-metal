@@ -871,22 +871,43 @@ class TreeBuilder {
                           data_.rows >= fusion_min_rows;
     bool fused_eligible_data = data_.quantized_dense ||
                                (packed_mask && unit_hessian && !histogram_present && !first_bin);
+    bool direct_fused_w8 = data_.quantized_dense && unit_hessian && !skip_first_bin &&
+                           (packed_chunk & 1u) == 0u && data_.histogram_bins <= 256;
+    bool direct_fused_w4_mask = !data_.quantized_dense && packed_mask && unit_hessian &&
+                                !histogram_present && !first_bin && data_.histogram_bins <= 256;
+    bool direct_fused_w4_gen = data_.quantized_dense && !unit_hessian && !skip_first_bin &&
+                               data_.histogram_bins <= 256;
+    bool direct_fused_data = direct_fused_w8 || direct_fused_w4_mask || direct_fused_w4_gen;
     // Wide matrices amortize the fused scorer from the first sibling pair.
     // On narrower inputs wait until nodes are small, where keeping the
     // histogram in the threadgroup saves more than the extra queue traffic.
-    // At terminal depth, lean w8/w4_mask kernels avoid built DRAM writes.
+    // Direct single-pass fused hist+eval wins massively on non-unit-Hessian
+    // (16B histograms, concurrent 4+4 warps for built+derived) and on wide
+    // unit-Hessian (cols >= 128) paired with dynamic u64; narrow unit-Hessian
+    // (cols < 128) prefers 512-thr histogram_and_screen or separate SIMD splits.
     bool wide_fusion = data_.cols >= 128 && data_.rows >= 16384 && data_.quantized_dense;
     bool deep_fusion = data_.rows >= 32768 &&
         (data_.quantized_dense ? max_depth_ >= 10 && data_.rows <= 262144
                                : max_depth_ >= 11 && data_.rows <= 131072);
-    bool terminal_fusion = !data_.quantized_dense && data_.rows >= 32768 && data_.rows <= 131072 &&
-                           max_depth_ >= 8 && fused_eligible_data &&
-                           learner_.integer("metal_fused_terminal", 0) != 0;
-    bool fused_hist_eval = !has_categories_ && control_fusion && parallel_select && fused_eligible_data && tiled && packed_bins &&
-                           (features_per_group_ == 4 || features_per_group_ == 8) && histogram_schedule > 0 &&
-                           single_owner && fuse_plan_fill && split_screening && native_bounds && fast_stats &&
-                           !screening_stats && !has_monotone &&
+    int default_direct_fused = (!unit_hessian || wide_fusion) ? 1 : 0;
+    bool direct_fused_eligible = learner_.integer("metal_direct_fused", default_direct_fused) != 0 &&
+                                 !has_categories_ && control_fusion && parallel_control &&
+                                 parallel_select && direct_fused_data && tiled && packed_bins &&
+                                 histogram_schedule > 0 && single_owner && fuse_plan_fill &&
+                                 split_screening && native_bounds && fast_stats &&
+                                 !screening_stats && !has_monotone;
+    int default_fused_terminal = (!unit_hessian && data_.rows >= 8192 && max_depth_ >= 4) ? 1 : 0;
+    bool terminal_fusion = direct_fused_eligible && data_.rows >= 8192 && max_depth_ >= 4 &&
+                           learner_.integer("metal_fused_terminal", default_fused_terminal) != 0;
+    bool fused_hist_eval = !has_categories_ && control_fusion && parallel_select &&
+                           (direct_fused_eligible ||
+                            (fused_eligible_data && tiled && packed_bins &&
+                             (features_per_group_ == 4 || features_per_group_ == 8) &&
+                             histogram_schedule > 0 && single_owner && fuse_plan_fill &&
+                             split_screening && native_bounds && fast_stats &&
+                             !screening_stats && !has_monotone)) &&
                            learner_.integer("metal_fused_hist_eval", wide_fusion || deep_fusion || terminal_fusion) != 0;
+    bool direct_fused_active = fused_hist_eval && direct_fused_eligible;
     // The fused evaluator requires a partitioned sibling pair.
     u32 default_fused_min = wide_fusion ? (learner_.groups == 1 && unit_hessian ? 6u : 1u) :
                             deep_fusion ? (data_.quantized_dense ? 8u : 9u) :
@@ -1101,9 +1122,11 @@ class TreeBuilder {
     // Large frontiers expose enough independent tiles for four rows
     // per thread. Small datasets benefit from more active SIMD groups.
     bool four_rows = data_.rows >= 32768;
-    u32 default_fused_max = (skip_first_bin ||
-                             (fused_hist_eval && fused_min_depth + 1u == max_depth_) ||
-                             (data_.rows <= 65536u && (fused_min_depth >= 4u || data_.cols >= 128u)))
+    u32 default_fused_max = (direct_fused_active && fused_min_depth + 1u == max_depth_)
+        ? std::max<u32>(rows_per_tile_, 65535u) :
+        (skip_first_bin ||
+         (fused_hist_eval && fused_min_depth + 1u == max_depth_) ||
+         (data_.rows <= 65536u && (fused_min_depth >= 4u || data_.cols >= 128u)))
         ? std::max<u32>(rows_per_tile_, 32768u) : rows_per_tile_;
     u32 fused_max_rows = learner_.integer("metal_fused_max_rows", default_fused_max);
     bool fused_need_fallback = (data_.rows / 2) > fused_max_rows;
@@ -1124,6 +1147,7 @@ class TreeBuilder {
                            (8u + checked_product(capacity, 2u)) * sizeof(u32);
       if (scratch_bytes + zbytes > gpu_tree_budget()) zero_b64_eligible = false;
     }
+    bool need_legacy_fused = (fused_hist_eval && !direct_fused_active) || zero_b64_eligible;
     bool need_fused_sync = fused_hist_eval || zero_b64_eligible;
     auto fill_nodes = fuse_plan_fill ? get(capacity, sizeof(u32)) : unused;
     // A single-pass partition has no rank array to maintain. Use that
@@ -1138,7 +1162,7 @@ class TreeBuilder {
     auto eval_nodes = fused_hist_eval ? get(capacity, sizeof(u32)) : unused;
     // Each node-feature pair stages at most 32 survivors and can append
     // at most one exact fallback. Tied gains can keep every score live.
-    auto pairs = need_fused_sync ? capacity * data_.cols : 0u;
+    auto pairs = need_legacy_fused ? capacity * data_.cols : 0u;
     u32 surv_cap = std::min(pairs * 32u, std::max(65536u, capacity * 64u));
     u32 scored_cap = surv_cap + pairs;
     // Contiguous fused_sync (fused_state + node_sync) and scored_buf (scored_splits + scored_meta)
@@ -1156,13 +1180,13 @@ class TreeBuilder {
     std::array<Buffer, 2> nz_valid = {
         fused_hist_eval ? get(capacity, sizeof(std::uint8_t)) : unused,
         fused_hist_eval ? get(capacity, sizeof(std::uint8_t)) : unused};
-    auto survivors = need_fused_sync ? get(surv_cap, sizeof(ScreenSurvivor)) : unused;
+    auto survivors = need_legacy_fused ? get(surv_cap, sizeof(ScreenSurvivor)) : unused;
     auto scored_splits_bytes = checked_product(scored_cap, sizeof(Split));
     auto scored_meta_bytes = checked_product(scored_cap, 2 * sizeof(u32));
-    auto scored_buf = need_fused_sync ? get(scored_splits_bytes + scored_meta_bytes, 1) : unused;
-    auto scored_splits = need_fused_sync ? scored_buf.subrange(0, scored_splits_bytes) : unused;
-    auto scored_meta = need_fused_sync ? scored_buf.subrange(scored_splits_bytes, scored_meta_bytes) : unused;
-    auto exact_pairs = need_fused_sync ? get(checked_product(capacity, data_.cols), sizeof(ScreenExactPair)) : unused;
+    auto scored_buf = need_legacy_fused ? get(scored_splits_bytes + scored_meta_bytes, 1) : unused;
+    auto scored_splits = need_legacy_fused ? scored_buf.subrange(0, scored_splits_bytes) : unused;
+    auto scored_meta = need_legacy_fused ? scored_buf.subrange(scored_splits_bytes, scored_meta_bytes) : unused;
+    auto exact_pairs = need_legacy_fused ? get(checked_product(capacity, data_.cols), sizeof(ScreenExactPair)) : unused;
     // The screened kernels know each exact node total (the quantization
     // certificate at the root and the parent's winning split below it).
     auto node_totals = sparse_pipeline_ && !implicit_totals ? get(capacity, sizeof(IntPair)) : unused;
@@ -1207,17 +1231,27 @@ class TreeBuilder {
                          partition_plan && parallel_plan &&
                          learner_.integer("metal_partition_tile_512", 0) != 0;
     if (part_tile_512) partition_flags |= kPartitionTile512;
-    u32 ord_grad_mode = learner_.integer("metal_ordered_grad", 0);
+    u32 default_ord_grad = (data_.rows >= 16384 &&
+                            (!unit_hessian || data_.rows <= 262144 || data_.cols >= 128)) ? 2u : 0u;
+    u32 ord_grad_mode = learner_.integer("metal_ordered_grad", default_ord_grad);
     auto base_l2_bytes = checked_product(checked_product(data_.rows, hp_.groups), sizeof(IntPair));
     bool has_r1_plane = unit_hessian && learner_.objective() == 0 && data_.get_info("weight").empty() &&
                         hp_.groups == 1u &&
-                        gradient_.size() >= base_l2_bytes + checked_product(data_.rows, sizeof(float));
+                        gradient_.size() == base_l2_bytes + checked_product(data_.rows, sizeof(float));
     bool has_r2_plane = !has_r1_plane &&
                         gradient_.size() >= base_l2_bytes + checked_product(checked_product(data_.rows, hp_.groups), sizeof(Pair));
-    bool use_ordered_grad = ord_grad_mode != 0u && !sparse_pipeline_ && !compact_ &&
+    bool ord_hist_ok = selected_histogram_kernel == "histogram_tiled_dense_w8_packed_unit" ||
+                       selected_histogram_kernel == "histogram_tiled_dense_w4_packed_unit" ||
+                       selected_histogram_kernel == "histogram_tiled_missing_w4_packed_mask_unit" ||
+                       selected_histogram_kernel == "histogram_tiled_dense_w1_packed_unit" ||
+                       selected_histogram_kernel == "histogram_tiled_dense_w4_packed" ||
+                       selected_histogram_kernel == "histogram_tiled_dense_w4_packed_i32hi" ||
+                       selected_histogram_kernel == "histogram_tiled_missing_w4_packed_mask";
+    bool use_ordered_grad = ord_grad_mode != 0u && ord_hist_ok && !sparse_pipeline_ && !compact_ &&
                             use_control_block && single_pass && bin_predicate && partition_plan &&
                             tiled && packed_bins && !source_codes && !vector_ && targets_ == 1u &&
-                            (has_r1_plane || has_r2_plane);
+                            !skip_first_bin && !first_bin && !histogram_present &&
+                            (unit_hessian ? has_r1_plane : has_r2_plane);
     bool ord_grad_is_f32 = use_ordered_grad && has_r1_plane;
     Buffer src_ordered_grad, ordered_grad, scratch_ordered_grad;
     if (use_ordered_grad) {
@@ -1259,12 +1293,42 @@ class TreeBuilder {
         }
       }
     }
-    u32 dynamic_u64_mode = (use_control_block && unit_hessian && tiled && packed_bins &&
-                            !sparse_pipeline_ && !compact_ && !has_categories_ && !fused_hist_eval &&
-                            partition_plan && fuse_plan_fill && split_screening)
-        ? learner_.integer("metal_dynamic_u64", 0) : 0u;
+    bool u64_hist_ok = (selected_histogram_kernel == "histogram_tiled_dense_w8_packed_unit" ||
+                        selected_histogram_kernel == "histogram_tiled_dense_w4_packed_unit" ||
+                        selected_histogram_kernel == "histogram_tiled_dense_w1_packed_unit" ||
+                        selected_histogram_kernel == "histogram_tiled_missing_w4_packed_mask_unit") &&
+                       (features_per_group_ != 8u || (packed_chunk & 1u) == 0u);
+    bool u64_eligible = use_control_block && unit_hessian && tiled && packed_bins && u64_hist_ok &&
+                        !sparse_pipeline_ && !compact_ && !has_categories_ && !skip_first_bin &&
+                        !first_bin && !histogram_present && data_.histogram_bins <= 256 &&
+                        partition_plan && fuse_plan_fill && split_screening && native_bounds &&
+                        fast_stats && !screening_stats && !has_monotone &&
+                        (!fused_hist_eval || (direct_fused_active && !fused_need_fallback));
+    u32 default_dyn_u64 = (max_depth_ >= 8 && data_.rows <= 65536) ? 2u : 0u;
+    u32 dynamic_u64_mode = u64_eligible ? learner_.integer("metal_dynamic_u64", default_dyn_u64) : 0u;
     bool dynamic_u64 = dynamic_u64_mode != 0u;
     bool dynamic_u64_dual_grid = dynamic_u64_mode >= 2u;
+    u32 default_u64_min = wide_fusion ? 5u : 4u;
+    u32 u64_min_depth = dynamic_u64_dual_grid ?
+        std::max(1u, learner_.integer("metal_dynamic_u64_min_depth", default_u64_min)) : 0u;
+    if (u64_min_depth >= max_depth_) {
+      dynamic_u64 = false;
+      dynamic_u64_dual_grid = false;
+      u64_min_depth = 0u;
+    }
+    u32 mw128_min_pairs = learner_.integer("metal_split_mw128_pairs", 0);
+    u32 mw128_min_depth = 0u;
+    if (mw128_min_pairs && use_control_block && split_screening && fused_subtraction &&
+        fast_stats && fused_score && native_bounds && !screening_stats &&
+        !csr_masked && !implicit_totals && !has_categories_) {
+      for (u32 d = 1u; d < max_depth_; ++d) {
+        auto lp = checked_product(std::min<std::size_t>(std::size_t{1} << d, capacity_nodes()), data_.cols);
+        if (level_simd(d) && lp >= mw128_min_pairs) {
+          mw128_min_depth = d;
+          break;
+        }
+      }
+    }
     TreeDriverParams p{driver_sp, {1, data_.cols, sparse_pipeline_ ? data_.cols : features_per_group_, rows_per_tile_, 1, plan_flags},
                        {data_.rows, data_.cols, 0, partition_flags},
                        max_depth_, node_capacity, static_cast<u32>(parallel_splits_),
@@ -1278,7 +1342,9 @@ class TreeBuilder {
                            (fused_hist_eval ? kTreeDriverFusedEval : 0u) |
                            (has_categories_ ? kTreeDriverCategorical : 0u) |
                            (dynamic_u64 ? kTreeDriverDynamicU64 : 0u),
-                       simd_pair_threshold, fused_min_depth | (elide_fill_min_depth << 8)};
+                       simd_pair_threshold,
+                       fused_min_depth | (elide_fill_min_depth << 8) |
+                           (mw128_min_depth << 16) | (u64_min_depth << 24)};
     // One threadgroup scans a frontier of at most `capacity` slots.
     auto control_threads = std::clamp<std::size_t>(capacity, 32, 512);
     char const* plan_kernel = parallel_plan ?
@@ -1326,7 +1392,7 @@ class TreeBuilder {
       auto init_p = p;
       auto qgp = pq.params;
       if (pq.allow_skip_long2 && tiled && packed_bins && !histogram_present &&
-          !first_bin && !skip_first_bin && !fused_hist_eval && !compact_ && !sparse_pipeline_ &&
+          !first_bin && !skip_first_bin && (!fused_hist_eval || direct_fused_active) && !compact_ && !sparse_pipeline_ &&
           cert_i32 && data_.histogram_bins == 256 && rows_per_tile_ <= 65535u &&
           (data_.cols % features_per_group_ == 0u)) {
         bool unit_ok = (qgp.flags & kGradientRoundedPlane) && unit_hessian &&
@@ -1420,18 +1486,75 @@ class TreeBuilder {
                                  parallel_select && deferred_statistics && !has_monotone &&
                                  split_screening && fused_subtraction &&
                                  learner_.integer("metal_concurrent_cat_splits", 1) != 0;
+    auto tiled_hist_variant = [](std::string const& base, bool is_u64, bool is_ord) -> std::string {
+      if (is_u64) {
+        std::string s = base + "_u64";
+        return is_ord ? (s + "_ord") : s;
+      }
+      if (!is_ord) return base;
+      if (base == "histogram_tiled_dense_w8_packed_unit" ||
+          base == "histogram_tiled_dense_w4_packed_unit" ||
+          base == "histogram_tiled_missing_w4_packed_mask_unit" ||
+          base == "histogram_tiled_dense_w1_packed_unit" ||
+          base == "histogram_tiled_dense_w4_packed" ||
+          base == "histogram_tiled_dense_w4_packed_i32hi" ||
+          base == "histogram_tiled_missing_w4_packed_mask")
+        return base + "_ord";
+      return base;
+    };
+    auto split_u64_kernel = [](bool terminal, bool score, bool dense, bool from_u16, bool mw128) -> char const* {
+      if (mw128 && score) {
+        constexpr char const* k[2][2][2] = {
+          {{"evaluate_splits_screened_subtracted_gain_stats_score_simd_u64_missing_native_mw128",
+            "evaluate_splits_screened_subtracted_gain_stats_score_simd_u64_from_u16_missing_native_mw128"},
+           {"evaluate_splits_screened_subtracted_gain_stats_score_simd_u64_native_mw128",
+            "evaluate_splits_screened_subtracted_gain_stats_score_simd_u64_from_u16_native_mw128"}},
+          {{"evaluate_splits_screened_terminal_gain_stats_score_simd_u64_missing_native_mw128",
+            "evaluate_splits_screened_terminal_gain_stats_score_simd_u64_from_u16_missing_native_mw128"},
+           {"evaluate_splits_screened_terminal_gain_stats_score_simd_u64_native_mw128",
+            "evaluate_splits_screened_terminal_gain_stats_score_simd_u64_from_u16_native_mw128"}}};
+        return k[terminal][dense][from_u16];
+      }
+      constexpr char const* k[2][2][2][2] = {
+        {{{"evaluate_splits_screened_subtracted_gain_stats_simd_u64_missing_native",
+           "evaluate_splits_screened_subtracted_gain_stats_simd_u64_from_u16_missing_native"},
+          {"evaluate_splits_screened_subtracted_gain_stats_simd_u64_native",
+           "evaluate_splits_screened_subtracted_gain_stats_simd_u64_from_u16_native"}},
+         {{"evaluate_splits_screened_subtracted_gain_stats_score_simd_u64_missing_native",
+           "evaluate_splits_screened_subtracted_gain_stats_score_simd_u64_from_u16_missing_native"},
+          {"evaluate_splits_screened_subtracted_gain_stats_score_simd_u64_native",
+           "evaluate_splits_screened_subtracted_gain_stats_score_simd_u64_from_u16_native"}}},
+        {{{"evaluate_splits_screened_terminal_gain_stats_simd_u64_missing_native",
+           "evaluate_splits_screened_terminal_gain_stats_simd_u64_from_u16_missing_native"},
+          {"evaluate_splits_screened_terminal_gain_stats_simd_u64_native",
+           "evaluate_splits_screened_terminal_gain_stats_simd_u64_from_u16_native"}},
+         {{"evaluate_splits_screened_terminal_gain_stats_score_simd_u64_missing_native",
+           "evaluate_splits_screened_terminal_gain_stats_score_simd_u64_from_u16_missing_native"},
+          {"evaluate_splits_screened_terminal_gain_stats_score_simd_u64_native",
+           "evaluate_splits_screened_terminal_gain_stats_score_simd_u64_from_u16_native"}}}};
+      return k[terminal][score][dense][from_u16];
+    };
     for (u32 depth = 0; depth < max_depth_; ++depth) {
       bool depth_fused = fused_hist_eval && depth >= fused_min_depth;
+      bool depth_direct_fused = depth_fused && direct_fused_active;
+      bool depth_legacy_fused = depth_fused && !depth_direct_fused;
       bool terminal_level = pair_slots && depth + 1 == max_depth_;
-      bool use_w8_term = depth_fused && terminal_level && data_.quantized_dense && unit_hessian &&
+      bool use_w8_term = depth_legacy_fused && terminal_level && data_.quantized_dense && unit_hessian &&
                          !skip_first_bin && (packed_chunk & 1u) == 0u &&
                          data_.histogram_bins <= 256 &&
                          learner_.integer("metal_fused_w8_term", 1) != 0;
-      bool use_w4_mask_clean = depth_fused && terminal_level && !data_.quantized_dense && packed_mask &&
+      bool use_w4_mask_clean = depth_legacy_fused && terminal_level && !data_.quantized_dense && packed_mask &&
                                unit_hessian && !histogram_present && !first_bin &&
                                data_.histogram_bins <= 256 &&
                                learner_.integer("metal_fused_w4_mask_clean", 1) != 0;
-      u32 fused_plan_arg = fused_max_rows | (use_w8_term ? kFusedPlanW8 : 0u);
+      bool use_w8_direct = depth_direct_fused && direct_fused_w8;
+      bool level_dyn_u64 = !depth_fused && dynamic_u64_dual_grid && depth >= u64_min_depth;
+      bool use_fused_dyn_u64 = depth_direct_fused && dynamic_u64_dual_grid && !fused_need_fallback &&
+                               (direct_fused_w8 || direct_fused_w4_mask) && depth > u64_min_depth;
+      u32 fused_plan_arg = fused_max_rows |
+                           ((use_w8_term || use_w8_direct) ? kFusedPlanW8 : 0u) |
+                           (depth_direct_fused ? kFusedPlanDirectEval : 0u) |
+                           (use_fused_dyn_u64 ? kFusedPlanDynU64 : 0u);
       bool level_need_fallback = fused_need_fallback;
       bool plan_during_partition = partition_plan && !depth_fused;
       bool plan_fused_during_partition = partition_plan && depth_fused && use_control_block && !source_codes;
@@ -1551,10 +1674,11 @@ class TreeBuilder {
             bool use_pk = part_packed_req >= 2u || (part_packed_req == 1u && depth >= 2u);
             auto const& part_bins = use_pk ? packed_bins : data_.bins;
             u32 part_thr = part_tile_512 ? 128u : (four_rows ? 64u : 256u);
-            if (dynamic_u64_dual_grid && !use_pk) {
+            if (level_dyn_u64 && !use_pk) {
               if (use_ordered_grad && ord_grad_is_f32) {
                 char const* pk = part_tile_512 ? "partition_and_plan_bins_4_512_ord_f32_ctrl"
-                                               : "partition_and_plan_bins_4_ord_f32_ctrl";
+                                               : four_rows ? "partition_and_plan_bins_4_ord_f32_ctrl"
+                                                           : "partition_and_plan_bins_ord_f32_ctrl";
                 auto const& gin = (depth == 1u) ? src_ordered_grad : ordered_grad;
                 command.dispatch_indirect(pk,
                                           {partition_input_, rows_, selected_splits,
@@ -1690,24 +1814,110 @@ class TreeBuilder {
         // selected segments are needed by the next frontier after this swap.
         std::swap(rows_, scratch_rows_);
       }
-      bool fuse_dense_root = !depth && !depth_fused && data_.quantized_dense && fuse_dense_root_ctrl;
-      bool multi_tg_select = !depth_fused && use_compact_gains && parallel_select &&
+      bool fuse_dense_root = !depth && !depth_legacy_fused && data_.quantized_dense && fuse_dense_root_ctrl;
+      bool multi_tg_select = !depth_legacy_fused && use_compact_gains && parallel_select &&
                              deferred_statistics && select_multi_tg_pairs != 0u &&
                              !has_categories_ && data_.cols >= 256u &&
                              ((std::size_t{1} << depth) * data_.cols >= select_multi_tg_pairs) &&
                              (depth ? (fused_subtraction && split_screening)
                                     : (root_screening && !data_.quantized_dense));
-      bool fuse_select_apply = !depth_fused && !multi_tg_select && !(!depth && data_.quantized_dense) &&
+      bool fuse_select_apply = !depth_legacy_fused && !multi_tg_select && !(!depth && data_.quantized_dense) &&
                                data_.rows >= fusion_min_rows && parallel_control && parallel_select &&
                                deferred_statistics && !has_monotone && (1u << depth) <= kTreeSelectSlots;
       bool level_concurrent_cat = concurrent_cat_splits && (fuse_dense_root || fuse_select_apply) &&
                                   (depth ? (fused_subtraction && split_screening) : root_screening);
-      bool level_compact_gains = !depth_fused && use_compact_gains &&
+      bool level_compact_gains = !depth_legacy_fused && use_compact_gains &&
                                  (!has_categories_ || level_concurrent_cat) &&
                                  ((depth && fused_subtraction && split_screening) ||
                                   (!depth && root_screening && (!data_.quantized_dense || fuse_dense_root))) &&
                                  (!fuse_select_apply || use_control_block);
-      if (depth_fused) {
+      if (depth_direct_fused) {
+        ScreenParams screen{(1u << depth) - 1, static_cast<u32>(node_cutoff), 0u,
+                            static_cast<u32>(inherit_parent)};
+        if (terminal_level) screen.inherit |= kScreenPairSlots;
+        if (emit_bin_cut) screen.inherit |= kScreenBinCut;
+        if (level_compact_gains) screen.inherit |= kScreenCompactGains;
+        any_simd_level = any_simd_level || level_simd(depth);
+        auto& cur_nz_valid = nz_valid[depth & 1u];
+        if (!plan_fused_during_partition)
+          command.dispatch_indirect("plan_histograms_fused_eval",
+                                    {segments, current.counts, current.offsets, parent_indices,
+                                     histogram_tasks, subtraction, hist_args, fill_nodes, subtract_args,
+                                     fused_tasks, plan_hist_args, eval_nodes, evaluate_args,
+                                     fused_state, node_sync, node_fused, cur_nz_valid,
+                                     partition_params, histogram_params, current.sums, scales_, split_params},
+                                    fused_plan_arg, scan_args, {64, 1, 1});
+        bool hist_use_ord = use_ordered_grad && ord_grad_mode >= 2u && depth >= 1u;
+        auto direct_fused_name = [&](bool u64) -> char const* {
+          if (direct_fused_w8) {
+            constexpr char const* k[2][2][2] = {
+              {{"histogram_and_eval_w8_packed_unit_sub", "histogram_and_eval_w8_packed_unit_sub_ord"},
+               {"histogram_and_eval_w8_packed_unit_sub_u64", "histogram_and_eval_w8_packed_unit_sub_u64_ord"}},
+              {{"histogram_and_eval_w8_packed_unit_term", "histogram_and_eval_w8_packed_unit_term_ord"},
+               {"histogram_and_eval_w8_packed_unit_term_u64", "histogram_and_eval_w8_packed_unit_term_u64_ord"}}};
+            return k[terminal_level][u64][hist_use_ord];
+          }
+          if (direct_fused_w4_mask) {
+            constexpr char const* k[2][2][2] = {
+              {{"histogram_and_eval_w4_packed_mask_unit_sub", "histogram_and_eval_w4_packed_mask_unit_sub_ord"},
+               {"histogram_and_eval_w4_packed_mask_unit_sub_u64", "histogram_and_eval_w4_packed_mask_unit_sub_u64_ord"}},
+              {{"histogram_and_eval_w4_packed_mask_unit_term", "histogram_and_eval_w4_packed_mask_unit_term_ord"},
+               {"histogram_and_eval_w4_packed_mask_unit_term_u64", "histogram_and_eval_w4_packed_mask_unit_term_u64_ord"}}};
+            return k[terminal_level][u64][hist_use_ord];
+          }
+          constexpr char const* k[2][2] = {
+            {"histogram_and_eval_w4_packed_sub", "histogram_and_eval_w4_packed_sub_ord"},
+            {"histogram_and_eval_w4_packed_term", "histogram_and_eval_w4_packed_term_ord"}};
+          return k[terminal_level][hist_use_ord];
+        };
+        FusedHistEvalParams fp{histogram_params_value, screen, 0u, 0u,
+                               fused_max_rows, depth == fused_min_depth ? 1u : 0u};
+        if (terminal_level) fp.hp.tasks |= kHistogramPairSlots;
+        if (hist_use_ord) fp.hp.tasks |= kHistogramOrderedGrad;
+        std::initializer_list<Buffer> direct_bufs{
+            histogram_bins, rows_, hist_use_ord ? ordered_grad : gradient_, scales_, fused_tasks,
+            current_hist, other_hist, data_.cuts, data_.cut_counts, data_.cut_minima,
+            monotone_buffer_, active_bounds, allowed, current.sums, node_cut,
+            selected_splits, candidates, level_compact_gains ? cand_gains : unused,
+            current.counts, split_params};
+        if (use_fused_dyn_u64) {
+          command.dispatch_indirect(direct_fused_name(false), direct_bufs, fp, hist_16b_grid, {256u, 1, 1});
+          command.dispatch_indirect(direct_fused_name(true), direct_bufs, fp, hist_u64_grid, {256u, 1, 1});
+        } else {
+          command.dispatch_indirect(direct_fused_name(false), direct_bufs, fp, plan_hist_args, {256u, 1, 1});
+        }
+        if (level_need_fallback) {
+          // Multi-tile fallback pairs (0 threadgroups when all pairs fit fused_max_rows).
+          auto fallback = histogram_params_value;
+          if (terminal_level) fallback.tasks |= kHistogramPairSlots;
+          if (hist_use_ord) fallback.tasks |= kHistogramOrderedGrad;
+          auto fb_hist_k = tiled_hist_variant(selected_histogram_kernel, false, hist_use_ord);
+          command.dispatch_indirect("fill_histogram_built_list",
+                                    {current.histogram, fill_nodes}, fallback, subtract_args);
+          command.dispatch_indirect(fb_hist_k,
+                                    {histogram_bins, rows_, hist_use_ord ? ordered_grad : gradient_, scales_, histogram_tasks,
+                                     current.histogram, skip_first_bin ? current.sums : unused},
+                                    fallback, hist_args, {histogram_threads, 1, 1});
+          char const* list_k = data_.quantized_dense ?
+              (terminal_level ?
+                  (fused_score ? "evaluate_splits_screened_terminal_gain_stats_score_list_simd_native"
+                               : "evaluate_splits_screened_terminal_gain_stats_list_simd_native") :
+                  (fused_score ? "evaluate_splits_screened_subtracted_gain_stats_score_list_simd_native"
+                               : "evaluate_splits_screened_subtracted_gain_stats_list_simd_native")) :
+              (terminal_level ?
+                  (fused_score ? "evaluate_splits_screened_terminal_gain_stats_score_list_simd_missing_native"
+                               : "evaluate_splits_screened_terminal_gain_stats_list_simd_missing_native") :
+                  (fused_score ? "evaluate_splits_screened_subtracted_gain_stats_score_list_simd_missing_native"
+                               : "evaluate_splits_screened_subtracted_gain_stats_list_simd_missing_native"));
+          command.dispatch_indirect(list_k,
+                                    {current_hist, scales_, data_.cuts, data_.cut_counts, data_.cut_minima,
+                                     monotone_buffer_, active_bounds, allowed, candidates, data_.categorical,
+                                     level_compact_gains ? cand_gains : unused, unused, unused, current.sums, split_params,
+                                     other_hist, subtraction, node_cut, screen_counters, selected_splits,
+                                     eval_nodes},
+                                    screen, evaluate_args, {32, 1, 1});
+        }
+      } else if (depth_legacy_fused) {
         bool level_unified_post = use_control_block && fused_post_mode != 0;
         bool direct_single_tg = level_unified_post && (fused_post_mode >= 2);
         ScreenParams screen{(1u << depth) - 1, static_cast<u32>(node_cutoff), 0u,
@@ -1774,7 +1984,8 @@ class TreeBuilder {
           if (hist_use_ord) fallback.tasks |= kHistogramOrderedGrad;
           command.dispatch_indirect("fill_histogram_built_list",
                                     {current.histogram, fill_nodes}, fallback, subtract_args);
-          command.dispatch_indirect(selected_histogram_kernel,
+          auto fb_legacy_k = tiled_hist_variant(selected_histogram_kernel, false, hist_use_ord);
+          command.dispatch_indirect(fb_legacy_k,
                                     {histogram_bins, rows_, hist_use_ord ? ordered_grad : gradient_, scales_, histogram_tasks,
                                      current.histogram, skip_first_bin ? current.sums : unused},
                                     fallback, hist_args, {histogram_threads, 1, 1});
@@ -1852,9 +2063,17 @@ class TreeBuilder {
             command.dispatch_indirect("histogram_csr_clear_masked",
                                       {current.histogram, fill_nodes, current.bin_mask},
                                       hp_csr, subtract_args, {32, 1, 1});
-          else if (!(elide_fill_min_depth && depth >= elide_fill_min_depth))
-            command.dispatch_indirect("fill_histogram_built_list",
-                                      {current.histogram, fill_nodes}, hp_level, subtract_args);
+          else if (!(elide_fill_min_depth && depth >= elide_fill_min_depth)) {
+            if (level_dyn_u64) {
+              command.dispatch_indirect("fill_histogram_built_list",
+                                        {current.histogram, fill_nodes}, hp_level, fill_16b_grid);
+              command.dispatch_indirect("fill_histogram_built_list_u64",
+                                        {current.histogram, fill_nodes}, hp_level, fill_u64_grid);
+            } else {
+              command.dispatch_indirect("fill_histogram_built_list",
+                                        {current.histogram, fill_nodes}, hp_level, subtract_args);
+            }
+          }
           if (sparse_pipeline_ && !implicit_totals)
             command.dispatch("fill_zero", {node_totals}, static_cast<u64>(node_totals.size()), {1, 1, 1});
         } else {
@@ -1906,8 +2125,14 @@ class TreeBuilder {
             hp_cur.padding1 = rows_per_tile_;
             auto grid = div_up(data_.rows, rows_per_tile_) * div_up(data_.cols, features_per_group_);
             command.dispatch(histogram_kernel_name, inputs, hp_cur, {grid, 1, 1}, {histogram_threads, 1, 1});
+          } else if (level_dyn_u64) {
+            auto k16 = tiled_hist_variant(histogram_kernel_name, false, hist_use_ord);
+            auto k8 = tiled_hist_variant(histogram_kernel_name, true, hist_use_ord);
+            command.dispatch_indirect(k16, inputs, hp_cur, hist_16b_grid, {histogram_threads, 1, 1});
+            command.dispatch_indirect(k8, inputs, hp_cur, hist_u64_grid, {histogram_threads, 1, 1});
           } else {
-            command.dispatch_indirect(histogram_kernel_name, inputs, hp_cur, hist_args, {histogram_threads, 1, 1});
+            auto k16 = tiled_hist_variant(histogram_kernel_name, false, hist_use_ord);
+            command.dispatch_indirect(k16, inputs, hp_cur, hist_args, {histogram_threads, 1, 1});
           }
         } else
           command.dispatch_indirect(histogram_kernel_name, {data_.bins, rows_, gradient_, scales_, histogram_tasks,
@@ -1985,7 +2210,8 @@ class TreeBuilder {
       if (has_numeric_cols) {
       if (depth && fused_subtraction && split_screening) {
         ScreenParams level_screen = screen;
-        if (simd_level && simd_pair_threshold) level_screen.inherit |= 2u;
+        bool use_mw128 = !csr_masked && mw128_min_depth != 0u && depth >= mw128_min_depth;
+        if ((simd_level && simd_pair_threshold) || use_mw128) level_screen.inherit |= 2u;
         bool terminal = terminal_histogram_elision && depth + 1 == max_depth_;
         if (csr_masked) {
           char const* kernel = terminal ? "evaluate_splits_screened_terminal_csr_masked"
@@ -1998,16 +2224,35 @@ class TreeBuilder {
                                      current.bin_mask, other.bin_mask},
                                     level_screen, evaluate_args, {32u, 1, 1});
         } else {
-          bool shallow128 = use_shallow128(depth, simd_level, terminal && pair_slots);
+          bool shallow128 = !use_mw128 && use_shallow128(depth, simd_level, terminal && pair_slots);
           auto kernel = screened_kernel(terminal, fast_stats, fused_score, simd_level, native_bounds, shallow128);
-          if (implicit_totals && simd_level && fused_score && native_bounds && hp_.bins > 64)
+          if (use_mw128) {
+            kernel = data_.quantized_dense
+                ? (terminal ? "evaluate_splits_screened_terminal_gain_stats_score_simd_native_mw128"
+                            : "evaluate_splits_screened_subtracted_gain_stats_score_simd_native_mw128")
+                : (terminal ? "evaluate_splits_screened_terminal_gain_stats_score_simd_missing_native_mw128"
+                            : "evaluate_splits_screened_subtracted_gain_stats_score_simd_missing_native_mw128");
+          } else if (implicit_totals && simd_level && fused_score && native_bounds && hp_.bins > 64) {
             kernel = terminal ? "evaluate_splits_screened_terminal_csr" : "evaluate_splits_screened_subtracted_csr";
-          command.dispatch_indirect(kernel,
-                                    {current_hist, scales_, data_.cuts, data_.cut_counts, data_.cut_minima,
-                                     monotone_buffer_, active_bounds, num_allowed, candidates, data_.categorical,
-                                     level_compact_gains ? cand_gains : unused, unused, unused, current.sums, split_params,
-                                     other_hist, subtraction, node_cut, screen_counters, selected_splits},
-                                    level_screen, evaluate_args, {simd_level ? 32u : shallow128 ? 128u : 256u, 1, 1});
+          }
+          std::initializer_list<Buffer> split_bufs{
+              current_hist, scales_, data_.cuts, data_.cut_counts, data_.cut_minima,
+              monotone_buffer_, active_bounds, num_allowed, candidates, data_.categorical,
+              level_compact_gains ? cand_gains : unused, unused, unused, current.sums, split_params,
+              other_hist, subtraction, node_cut, screen_counters, selected_splits};
+          u32 thr16 = use_mw128 ? 128u : (simd_level ? 32u : shallow128 ? 128u : 256u);
+          if (level_dyn_u64) {
+            u32 thr8 = use_mw128 ? 128u : 32u;
+            command.dispatch_indirect(kernel, split_bufs, level_screen, split_16b_grid, {thr16, 1, 1});
+            if (depth == u64_min_depth)
+              command.dispatch_indirect(split_u64_kernel(terminal, fused_score, data_.quantized_dense, true, use_mw128),
+                                        split_bufs, level_screen, split_u64_from_u16_grid, {thr8, 1, 1});
+            else
+              command.dispatch_indirect(split_u64_kernel(terminal, fused_score, data_.quantized_dense, false, use_mw128),
+                                        split_bufs, level_screen, split_u64_grid, {thr8, 1, 1});
+          } else {
+            command.dispatch_indirect(kernel, split_bufs, level_screen, evaluate_args, {thr16, 1, 1});
+          }
         }
       }
       else if (depth && fused_subtraction)
@@ -2074,7 +2319,7 @@ class TreeBuilder {
       }
       if (level_concurrent_cat) command.end_concurrent();
       }
-      if (!depth_fused && !fuse_select_apply && !fuse_dense_root) {
+      if (!depth_legacy_fused && !fuse_select_apply && !fuse_dense_root) {
       if (!depth && data_.quantized_dense)
         command.dispatch_indirect("select_dense_root_split", {candidates, best, scales_, active_bounds,
                                   current_hist, data_.cut_counts, data_.cuts, data_.cut_minima,
@@ -2180,7 +2425,8 @@ class TreeBuilder {
         if (fuse_select_apply && level_compact_gains) driver.control_flags |= kTreeDriverCompactGains;
         if (use_cat) driver.control_flags |= kTreeDriverCatSeparate;
         if (use_control_block) {
-          if (!use_wide && !use_cat && !dynamic_u64) {
+          bool next_dyn_u64 = dynamic_u64 && (depth + 1u >= u64_min_depth);
+          if (!use_wide && !use_cat && !next_dyn_u64) {
             command.dispatch("tree_driver_select_apply_prepare_block",
                              {state, current.ids, fuse_select_apply ? candidates : best, current.counts, current.offsets,
                              history, flags, other.ids, other.sums, selected_splits,
@@ -2191,7 +2437,7 @@ class TreeBuilder {
                              has_categories_ ? history_categories : unused},
                              driver, {1, 1, 1}, {sel_threads, 1, 1});
           } else {
-            char const* sk = dynamic_u64
+            char const* sk = next_dyn_u64
                 ? (use_wide ? "tree_driver_select_apply_prepare_block_wide_u64"
                             : "tree_driver_select_apply_prepare_block_u64")
                 : (use_wide && use_cat) ? "tree_driver_select_apply_prepare_block_wide_cat"
@@ -2221,7 +2467,8 @@ class TreeBuilder {
                            driver, {1, 1, 1}, {sel_threads, 1, 1});
         }
       } else if (use_control_block) {
-        if (dynamic_u64) {
+        bool next_dyn_u64 = dynamic_u64 && (depth + 1u >= u64_min_depth);
+        if (next_dyn_u64) {
           command.dispatch("tree_driver_apply_prepare_block_u64",
                            {state, current.ids, best, current.counts, current.offsets,
                            history, flags, other.ids, other.sums, selected_splits, selected_counts,
@@ -2299,6 +2546,10 @@ class TreeBuilder {
     learner_.active_tuning["root_screening"] = root_screening;
     learner_.active_tuning["partition_plan_fusion"] = partition_plan;
     learner_.active_tuning["fused_hist_eval"] = fused_hist_eval && fused_min_depth < max_depth_;
+    learner_.active_tuning["direct_fused_hist_eval"] = direct_fused_active && fused_min_depth < max_depth_;
+    learner_.active_tuning["ordered_grad"] = use_ordered_grad ? ord_grad_mode : 0u;
+    learner_.active_tuning["dynamic_u64"] = dynamic_u64 ? dynamic_u64_mode : 0u;
+    learner_.active_tuning["split_mw128"] = mw128_min_depth != 0u;
     learner_.active_tuning["csr_implicit_total"] = implicit_totals;
     learner_.active_tuning["csr_root_lanes"] = root_width;
     learner_.active_tuning["csr_root_chunks"] = root_bins.chunk_count;

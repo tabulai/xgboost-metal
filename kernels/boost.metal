@@ -2302,6 +2302,7 @@ kernel void name(device const float* data [[buffer(0)]], \
 PARTITION_PLAN_BINS_CTRL(partition_and_plan_bins_ctrl, 1, uint, false, 256u, false)
 PARTITION_PLAN_BINS_CTRL(partition_and_plan_bins_4_ctrl, 4, uint, false, 256u, false)
 PARTITION_PLAN_BINS_CTRL(partition_and_plan_bins_4_512_ctrl, 4, uint, false, 512u, false)
+PARTITION_PLAN_BINS_CTRL(partition_and_plan_bins_ord_f32_ctrl, 1, float, true, 256u, false)
 PARTITION_PLAN_BINS_CTRL(partition_and_plan_bins_4_ord_f32_ctrl, 4, float, true, 256u, false)
 PARTITION_PLAN_BINS_CTRL(partition_and_plan_bins_4_512_ord_f32_ctrl, 4, float, true, 512u, false)
 #undef PARTITION_PLAN_BINS_CTRL
@@ -2382,12 +2383,15 @@ kernel void name(device const float* data [[buffer(0)]], \
                                                     categories, pp, block, tid, sums_tg, bases, cat_mask, cat_fast, \
                                                     id, bins, bin_splits); \
   if (left != 0xffffffffu) { \
+    auto fused_grid = reinterpret_cast<device atomic_uint*>( \
+        (fused_max_rows & kFusedPlanDynU64) \
+            ? (ctrl->parent_u64 ? &ctrl->hist_u64_grid.x : &ctrl->hist_16b_grid.x) \
+            : &ctrl->plan_histogram_args.x); \
     plan_child_histograms_fused(segments[id], id, left, offsets, parents, histogram_tasks, subtraction, \
                                 reinterpret_cast<device atomic_uint*>(&ctrl->histogram_args.x), \
                                 fill_nodes, \
                                 reinterpret_cast<device atomic_uint*>(&ctrl->subtract_args.x), \
-                                fused_tasks, \
-                                reinterpret_cast<device atomic_uint*>(&ctrl->plan_histogram_args.x), \
+                                fused_tasks, fused_grid, \
                                 eval_nodes, \
                                 reinterpret_cast<device atomic_uint*>(&ctrl->evaluate_args.x), \
                                 node_sync, node_fused, node_nz_valid, \
@@ -2445,12 +2449,15 @@ kernel void name(device const float* data [[buffer(0)]], \
       categories, pp, block, tid, sums_tg, bases, cat_mask, cat_fast, \
       id, bins, bin_splits, nullptr, nullptr, grad_in, grad_out); \
   if (left != 0xffffffffu) { \
+    auto fused_grid = reinterpret_cast<device atomic_uint*>( \
+        (fused_max_rows & kFusedPlanDynU64) \
+            ? (ctrl->parent_u64 ? &ctrl->hist_u64_grid.x : &ctrl->hist_16b_grid.x) \
+            : &ctrl->plan_histogram_args.x); \
     plan_child_histograms_fused(segments[id], id, left, offsets, parents, histogram_tasks, subtraction, \
                                 reinterpret_cast<device atomic_uint*>(&ctrl->histogram_args.x), \
                                 fill_nodes, \
                                 reinterpret_cast<device atomic_uint*>(&ctrl->subtract_args.x), \
-                                fused_tasks, \
-                                reinterpret_cast<device atomic_uint*>(&ctrl->plan_histogram_args.x), \
+                                fused_tasks, fused_grid, \
                                 eval_nodes, \
                                 reinterpret_cast<device atomic_uint*>(&ctrl->evaluate_args.x), \
                                 node_sync, node_fused, node_nz_valid, \
