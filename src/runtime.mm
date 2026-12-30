@@ -681,6 +681,7 @@ void Command::replay_concurrent(std::span<Command const* const> lanes) {
   }
 }
 void Command::submit_current() {
+  if (record_only_) throw std::logic_error("Cannot submit a record-only Metal command.");
   end_compute();
   if (profile_ && !started_)
     [(id<MTLDevice>)Runtime::get().device() sampleTimestamps:&profile_->cpu0 gpuTimestamp:&profile_->gpu0];

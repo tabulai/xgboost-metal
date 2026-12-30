@@ -6,7 +6,7 @@ import pytest
 import xgboost as xgb
 
 from test_gpu_tree import assert_identical, profile, snapshot
-from test_gpu_tree_deep import full_frontier_data
+from test_gpu_tree_deep import document_tree, full_frontier_data
 from test_histogram_missing import inputs, layout
 from test_sampling import compare as compare_reference
 from test_sampling import dataset as reference_dataset
@@ -115,6 +115,40 @@ def test_full_frontiers_terminal_levels_and_pruning(depth, quantile, pruned):
 def test_regularization_and_child_weight_boundaries(params):
     X, y = inputs(rows=769, density=0.6)
     compare(X, y, rounds=3, params=params)
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_zero_lambda_screening_preserves_split_after_parent_gain_cancellation(custom):
+    # The dominant row makes the child and parent scores nearly equal.
+    # After rounding, the exact scorer prefers f0 < 2 over f0 < 1.
+    X = np.zeros((1024, 512), dtype=np.float32)
+    X[:, 0] = np.arange(len(X)) % 64
+    y = np.zeros(len(X), dtype=np.float32)
+    weights = np.zeros_like(y)
+    y[[0, 1, 63]] = [-1.0044339895248413, -0.998652458190918, -1]
+    weights[[0, 1, 63]] = [0.0003728603187482804, 0.00011967374302912503, 2**24]
+    y *= 8192
+    weights /= 4096
+    if custom:
+        data = xgb.DMatrix(X, label=np.zeros_like(y))
+
+        def objective(prediction, matrix):
+            return -y * weights, weights
+    else:
+        objective = None
+        # Fix the cuts before assigning weights so both candidate cuts exist.
+        data = xgb.QuantileDMatrix(X, label=y, max_bin=256)
+        data.set_weight(weights)
+    params = dict(objective="reg:squarederror", max_depth=2, max_bin=256, base_score=0,
+                  reg_lambda=0, min_child_weight=2**-24)
+    expected = xgb.train(dict(params, metal_split_screening=0), data, 1, obj=objective)
+    actual = xgb.train(params, data, 1, obj=objective)
+    assert profile(expected)["tuning"]["root_screening"] == 0
+    assert profile(actual)["tuning"]["root_screening"] == 1
+    tree = document_tree(actual)
+    assert tree["left_children"][0] > 0
+    assert tree["split_indices"][0] == 0 and tree["split_conditions"][0] == 2
+    assert_identical(snapshot(expected, [data]), snapshot(actual, [data]))
 
 
 @pytest.mark.parametrize("params", [

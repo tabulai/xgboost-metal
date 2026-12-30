@@ -1918,7 +1918,7 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
       auto rec = std::make_unique<Command>("GPU tree lane", false, true, /*record_only=*/true);
       batch_rounds[k].emit_nodes = async_multi;
       batch_rounds[k].batch_index = wave_index;
-      batch_rounds[k].root_is_batch_only = false;
+      batch_rounds[k].root_is_batch_only = !fuse_gradient_root;
       if (async_multi) {
         auto node_bytes = std::size_t(async_multi_node_cap) * sizeof(Node);
         batch_rounds[k].nodes = batch_nodes.subrange(std::size_t(group) * node_bytes, node_bytes);
@@ -1932,7 +1932,7 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
           precomputed_roots.subrange(std::size_t(group) * root_hist_bytes, root_hist_bytes) : Buffer{};
       auto tree = grow(data, quantized, scales, group, eta, false,
                        vector ? gradient_groups : 1, vector ? groups : 1,
-                       rec.get(), &batch_rounds[k], root_slice, static_cast<int>(lane), gradient_codes);
+                       batch_cmd, &batch_rounds[k], root_slice, static_cast<int>(lane), gradient_codes, rec.get());
       if (batch_rounds[k]) {
         wave_ptrs.push_back(rec.get());
         wave_cmds.push_back(std::move(rec));
@@ -1945,6 +1945,8 @@ void Learner::update(Matrix& data, int iteration, Array const* custom_gradient, 
         }
         continue;
       }
+      // Eligibility is shared by the whole batch. Never discard earlier lanes.
+      require(k == 0, "GPU tree eligibility changed within a concurrent batch.");
       concurrent_trees = false;
       batch_trees = false;
       async_multi = false;

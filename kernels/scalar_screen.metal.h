@@ -307,33 +307,19 @@ inline ScreenDeltaNode make_screen_delta_node(long2 total_int, ScreenFastScale f
   return dn;
 }
 
-// Fused parent-gain + Delta node setup. For NativeOnly kernels this eliminates
-// duplicate int64->fp32 conversions, IEEE divisions, and parent_lo/parent_hi state.
-template <bool NativeOnly>
-inline bool screen_prepare_delta_node(long2 total_int, float2 scale, ScreenFastScale fs,
-                                      constant SplitParams& p, thread float& parent_lo,
-                                      thread float& parent_hi, thread ScreenDeltaNode& dn) {
-  dn = ScreenDeltaNode{0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-  if (!NativeOnly) {
-    if (!screen_parent_gain<false>(total_int, scale, p, parent_lo, parent_hi)) return false;
-    dn = make_screen_delta_node(total_int, fs, parent_lo, parent_hi, p);
-    return true;
-  }
-  if (!fs.valid || !(p.reg_lambda >= 0.0f)) return false;
-  if (total_int.y <= 0) return true;
-  if (p.reg_lambda > 0.0f && !(p.reg_lambda >= 0x1p-120f)) return false;
-  float h_p = screen_native_pos(total_int.y, fs.inv_h);
-  float abs_gp = screen_native_mag(total_int.x, fs.inv_g);
-  float d_p = h_p + p.reg_lambda;
-  float q_p = d_p + p.reg_lambda;
-  if (!(h_p >= 0x1p-60f && h_p <= 0x1p30f && q_p >= 0x1p-20f && q_p <= 0x1p22f &&
-        (abs_gp == 0.0f || abs_gp >= 0x1p-38f) && abs_gp <= 0x1p21f)) return false;
+// Both integer and FP32 scans must enclose the same binary64 scorer.
+// Even at lambda = 0 the rounded child scores can nearly cancel a large
+// parent score. Keep the parent rounding allowance in both bounds so that
+// hist_rounded_loss_change can resolve gains close to its noise threshold.
+inline bool screen_native_delta_bounds(float abs_gp, float d_p, float q_p,
+                                        constant SplitParams& p, thread ScreenDeltaNode& dn) {
   float inv_qp;
   if (!screen_native_quotient(1.0f, q_p, inv_qp)) return false;
   if (abs_gp == 0.0f) {
     dn = ScreenDeltaNode{q_p, inv_qp, 0.0f, 0.0f, 0.0f};
     return true;
   }
+  if (abs_gp < 0x1p-38f) return false;
   float sp_gain;
   if (!screen_native_quotient(abs_gp * abs_gp, d_p, sp_gain)) return false;
   if (!(sp_gain >= 0x1p-99f && sp_gain <= 0x1p64f)) return false;
@@ -355,6 +341,30 @@ inline bool screen_prepare_delta_node(long2 total_int, float2 scale, ScreenFastS
   if (!(isfinite(c_lo) && isfinite(c_hi))) return false;
   dn = ScreenDeltaNode{q_p, inv_qp, abs_gp, c_lo, c_hi};
   return true;
+}
+
+// Fused parent-gain + Delta node setup. For NativeOnly kernels this eliminates
+// duplicate int64->fp32 conversions, IEEE divisions, and parent_lo/parent_hi state.
+template <bool NativeOnly>
+inline bool screen_prepare_delta_node(long2 total_int, float2 scale, ScreenFastScale fs,
+                                      constant SplitParams& p, thread float& parent_lo,
+                                      thread float& parent_hi, thread ScreenDeltaNode& dn) {
+  dn = ScreenDeltaNode{0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  if (!NativeOnly) {
+    if (!screen_parent_gain<false>(total_int, scale, p, parent_lo, parent_hi)) return false;
+    dn = make_screen_delta_node(total_int, fs, parent_lo, parent_hi, p);
+    return true;
+  }
+  if (!fs.valid || !(p.reg_lambda >= 0.0f)) return false;
+  if (total_int.y <= 0) return true;
+  if (p.reg_lambda > 0.0f && !(p.reg_lambda >= 0x1p-120f)) return false;
+  float h_p = screen_native_pos(total_int.y, fs.inv_h);
+  float abs_gp = screen_native_mag(total_int.x, fs.inv_g);
+  float d_p = h_p + p.reg_lambda;
+  float q_p = d_p + p.reg_lambda;
+  if (!(h_p >= 0x1p-60f && h_p <= 0x1p30f && q_p >= 0x1p-20f && q_p <= 0x1p22f &&
+        abs_gp <= 0x1p21f)) return false;
+  return screen_native_delta_bounds(abs_gp, d_p, q_p, p, dn);
 }
 
 // Certified division-free multiply-only reject constant K_rej for Stage-1 Delta:
@@ -388,33 +398,7 @@ inline bool screen_prepare_fp32_delta(long2 total_int, ScreenFastScale fs, const
   float max_g = screen_fp32_nowrap_limit(fs.inv_g);
   if (!(tot_h >= 0x1p-60f && tot_h <= max_h && q_p >= 0x1p-20f && q_p <= 0x1p26f &&
         abs_gp <= max_g)) return false;
-  float inv_qp;
-  if (!screen_native_quotient(1.0f, q_p, inv_qp)) return false;
-  if (abs_gp == 0.0f || p.reg_lambda == 0.0f) {
-    dn = ScreenDeltaNode{q_p, inv_qp, abs_gp, 0.0f, 0.0f};
-    return true;
-  }
-  float sp_gain = 0.0f;
-  if (abs_gp >= 0x1p-38f) {
-    if (!screen_native_quotient(abs_gp * abs_gp, d_p, sp_gain) || !(sp_gain <= 0x1p64f))
-      return false;
-  }
-  float base_lo = 0.0f, base_hi = 0.0f;
-  float r_num = p.reg_lambda * sp_gain;
-  if (r_num < 0x1p-100f) {
-    base_hi = 0x1p-78f;
-  } else {
-    float r = r_num * inv_qp;
-    if (!(r <= 0x1p100f)) return false;
-    base_hi = fmax(r * (1.0f + 0x1p-15f), 0x1p-98f);
-    base_lo = r >= 0x1p-99f ? r * (1.0f - 0x1p-15f) : 0.0f;
-  }
-  float eps_p = fmax((sp_gain * (1.0f + 0x1p-16f)) * 0x1p-44f, kScreenFloor);
-  float c_hi = screen_up_fast(base_hi + eps_p);
-  float c_lo = screen_down_fast(base_lo - eps_p);
-  if (!(isfinite(c_lo) && isfinite(c_hi))) return false;
-  dn = ScreenDeltaNode{q_p, inv_qp, abs_gp, c_lo, c_hi};
-  return true;
+  return screen_native_delta_bounds(abs_gp, d_p, q_p, p, dn);
 }
 
 inline float screen_fp32_delta_k(ScreenDeltaNode dn, float cutoff) {

@@ -330,8 +330,8 @@ class TreeBuilder {
                             {"tree_buffer_requests", 0}, {"tree_buffer_allocations", 0}};
   }
 
-  Tree grow() {
-    return gpu_tree_eligible() ? grow_on_gpu() : grow_on_host();
+  Tree grow(Command* gpu_lane) {
+    return gpu_tree_eligible() ? grow_on_gpu(gpu_lane) : grow_on_host();
   }
 
   Tree grow_on_host() {
@@ -638,7 +638,7 @@ class TreeBuilder {
     stats.groups += values[4]; stats.exact_groups += values[5];
   }
 
-  Tree grow_on_gpu() {
+  Tree grow_on_gpu(Command* gpu_lane) {
     auto requested_split_threads = learner_.integer("metal_split_threads", 256);
     require(requested_split_threads == 32 || requested_split_threads == 256,
             "metal_split_threads must be 32 or 256.");
@@ -949,6 +949,10 @@ class TreeBuilder {
                           ((tiled || implicit_totals) && level_simd(max_depth_ - 1)));
     auto scratch_bytes = gpu_tree_scratch_bytes(pair_slots);
     if (scratch_bytes > gpu_tree_budget()) return grow_on_host();
+    // Only GPU-driven trees can defer dispatches for concurrent replay.
+    // Keep the real gradient command for both host fallbacks above because
+    // the host reads the root split as soon as that command completes.
+    if (gpu_lane) root_command_ = gpu_lane;
     if (!gpu_row_init_ && !compact_) initialize_rows();
     // Select this only after the real GPU-tree eligibility check. Borrowed
     // commands retain their already encoded prediction/gradient boundaries.
@@ -3502,7 +3506,8 @@ class TreeBuilder {
 
 Tree Learner::grow(Matrix& data, Buffer const& gradient, Buffer const& scales, u32 group, float eta,
                    bool compact, u32 targets, u32 outputs, Command* root_command, GpuTreeRound* async_round,
-                   Buffer const& precomputed_root, int workspace_slot, Buffer const& gradient_codes) {
+                   Buffer const& precomputed_root, int workspace_slot, Buffer const& gradient_codes,
+                   Command* gpu_lane) {
   bool persistent = integer("metal_tree_workspace", 1) && integer("metal_tree_persistent_workspace", 1);
   std::vector<Buffer> temporary;
   std::vector<std::vector<std::uint8_t>> temporary_inputs;
@@ -3534,7 +3539,7 @@ Tree Learner::grow(Matrix& data, Buffer const& gradient, Buffer const& scales, u
     }
   }
   return TreeBuilder(*this, data, gradient, scales, rng_, group, eta, compact, targets, outputs, *ws_ptr,
-                     *in_ptr, root_command, async_round, precomputed_root, gradient_codes, csr_masked_ptr).grow();
+                     *in_ptr, root_command, async_round, precomputed_root, gradient_codes, csr_masked_ptr).grow(gpu_lane);
 }
 
 Tree replay_gpu_tree(GpuTreeRound const& round, u32& evaluated_levels) {
