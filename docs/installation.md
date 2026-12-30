@@ -1,43 +1,67 @@
 # Installation
 
 xgboost-metal requires an Apple silicon Mac, macOS 14 or later, and
-Python 3.10 or later. Release wheels include the compiled Metal kernels. Source
-builds require Xcode with the Metal compiler and a C++20 compiler, and the
-build backend uses CMake 3.24 or later.
+Python 3.10 or later. The [PyPI wheel](https://pypi.org/project/xgboost-metal/)
+includes the compiled Metal kernels, so you can install it without Xcode.
 
-Releases are published as wheels on
-[GitHub](https://github.com/tabulai/xgboost-metal/releases). Installing from
-PyPI with `pip install xgboost-metal` is deprecated.
+## Install from PyPI
 
-## Install a release wheel
-
-Create a dedicated environment. Upstream XGBoost and this distribution use the
-same Python import name and should be installed in separate environments.
+Create a dedicated virtual environment because xgboost-metal and upstream
+XGBoost both provide the `xgboost` module.
 
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install "xgboost-metal @ https://github.com/tabulai/xgboost-metal/releases/download/v0.1.7/xgboost_metal-0.1.7-py3-none-macosx_14_0_arm64.whl"
+python -m pip install xgboost-metal
 ```
 
-The core package has no required Python dependencies. For scikit-learn
-estimators and pandas dataframes, install the optional extra:
+If you already have xgboost-metal installed, activate its environment and
+upgrade to the latest compatible release.
 
 ```sh
-python -m pip install "xgboost-metal[sklearn] @ https://github.com/tabulai/xgboost-metal/releases/download/v0.1.7/xgboost_metal-0.1.7-py3-none-macosx_14_0_arm64.whl"
+python -m pip install --upgrade xgboost-metal
 ```
 
-For Arrow input, also install `pyarrow`. To install another release, replace
-both occurrences of `0.1.7` in the URL with its version.
+## Optional dependencies
 
-The distribution is named `xgboost-metal`; its Python module is named
-`xgboost`, so use `import xgboost as xgb`. The package does not provide an
-`xgboost_metal` import.
+The core package has no required Python dependencies. For scikit-learn
+estimators and pandas DataFrames, install the `sklearn` extra.
+
+```sh
+python -m pip install "xgboost-metal[sklearn]"
+```
+
+For Arrow support as well, run `python -m pip install "xgboost-metal[all]"`.
+
+## Check the installation
+
+```sh
+python -m pip show xgboost-metal | grep '^Version:'
+python -c 'import xgboost as xgb; print(xgb.__version__); print(xgb.build_info())'
+```
+
+`pip show` reports the installed `xgboost-metal` release. Import it in Python
+as `xgboost`. The module's `__version__` reports the upstream XGBoost API
+version. Check that `USE_METAL` is `True` and that the build information
+lists your Metal device and the path to the loaded native library.
+
+## Install a GitHub release wheel
+
+To install a specific wheel, download the `.whl` file from
+[GitHub Releases](https://github.com/tabulai/xgboost-metal/releases).
+In your activated environment, replace the example path with the path to
+the downloaded file.
+
+```sh
+python -m pip install /path/to/xgboost_metal-VERSION-py3-none-macosx_14_0_arm64.whl
+```
 
 ## Install from source
 
-With the environment activated:
+Source builds require Xcode with the Metal compiler, a C++20 compiler and
+CMake 3.24 or later. With your virtual environment activated, run the following
+commands.
 
 ```sh
 git clone https://github.com/tabulai/xgboost-metal.git
@@ -45,37 +69,22 @@ cd xgboost-metal
 python -m pip install .
 ```
 
-For the optional extra, run `python -m pip install ".[sklearn]"` instead.
-
-## Check the installation
-
-```sh
-python -c 'import xgboost as xgb; print(xgb.__version__); print(xgb.build_info())'
-```
-
-The build information includes `USE_METAL`, the Metal device name, and the path
-to the loaded native library. `USE_METAL` should be `True`.
+For the optional scikit-learn dependencies, use `python -m pip install ".[sklearn]"`.
 
 ## Build a wheel
 
-From the repository root, with the environment activated:
+Run these commands from the repository root with the environment activated.
 
 ```sh
 python -m pip install build
 python -m build
 ```
 
-This produces a source distribution and a wheel under `dist/`. Install the
-wheel into a separate deployment environment using its full path:
-
-```sh
-python -m pip install /path/to/xgboost_metal-VERSION-py3-none-macosx_14_0_arm64.whl
-```
-
-Replace the example filename with the wheel produced by the build. The wheel
-contains the native library and compiled Metal kernels, so deployment does not
-require the Metal compiler. The deployment machine still needs Apple silicon
-and macOS 14 or later.
+This produces a source distribution and a wheel under `dist/`. In a separate
+deployment environment, run `python -m pip install /path/to/your.whl` with
+the full path to the built wheel. The wheel includes the native library and
+compiled Metal kernels. The deployment Mac needs Apple silicon and macOS 14
+or later and can run the wheel without Xcode.
 
 ## Troubleshooting
 

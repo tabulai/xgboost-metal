@@ -73,14 +73,15 @@ installed-library, and optional source-distribution paths.
 
 ## Releases
 
-Releases are published as GitHub release assets, not on PyPI.
-
 1. Set the version in `pyproject.toml` and in the `project()` call in
-   `CMakeLists.txt`, and update the wheel URLs in `README.md` and
-   `docs/installation.md`. The wheel embeds the README, so do this first.
+   `CMakeLists.txt`. Update the release information in `README.md` and
+   `docs/compatibility.md` before building because the wheel embeds the README.
 2. Commit, build, and run the package checks above.
 3. Create a GitHub release tagged `vVERSION` at that commit, and attach the
    wheel and source distribution from `dist/`.
+4. Upload the same tested wheel to [PyPI](https://pypi.org/project/xgboost-metal/).
+   In a fresh environment, run `python -m pip install xgboost-metal` and
+   confirm the release version with `python -m pip show xgboost-metal`.
 
 ## Pull requests
 

@@ -39,27 +39,29 @@ Metal is the execution backend. CPU and CUDA execution are not supported.
 
 ## Installation
 
-Releases are published as wheels on
-[GitHub](https://github.com/tabulai/xgboost-metal/releases). The wheel includes
-the compiled Metal kernels, so it does not need Xcode. Install it into a
-separate virtual environment, because this distribution and upstream XGBoost
-provide the same `xgboost` package:
+Install from [PyPI](https://pypi.org/project/xgboost-metal/) on an Apple
+silicon Mac. The wheel includes the compiled Metal kernels, so you can
+install it without Xcode. Use a dedicated environment because xgboost-metal
+and upstream XGBoost both provide the `xgboost` module.
 
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install "xgboost-metal[sklearn] @ https://github.com/tabulai/xgboost-metal/releases/download/v0.1.7/xgboost_metal-0.1.7-py3-none-macosx_14_0_arm64.whl"
+python -m pip install xgboost-metal
 ```
 
-The `sklearn` extra installs the dependencies for the example below; remove
-`[sklearn]` to install only the core Python API. Installing from PyPI with
-`pip install xgboost-metal` is deprecated. See the
-[installation guide](docs/installation.md) for source builds and wheel builds.
+To upgrade an existing installation, run `python -m pip install --upgrade xgboost-metal`.
+See the [installation guide](docs/installation.md) for optional dependencies,
+GitHub release wheels and source builds.
 
 ## Quick start
 
-Import `xgboost`, the same module name used by upstream XGBoost:
+The example uses scikit-learn. Install the `sklearn` extra in the same environment.
+
+```sh
+python -m pip install "xgboost-metal[sklearn]"
+```
 
 ```python
 import xgboost as xgb
