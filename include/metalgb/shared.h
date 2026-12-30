@@ -97,7 +97,13 @@ struct SketchFeature {
 };
 struct SketchParams { u32 tasks, width, features, reserved; };
 struct SketchCutParams { MatrixParams matrix; u32 tiles, capacity, padding; };
-enum : u32 { kGradientRoundedPlane = 2 };
+enum : u32 {
+  kGradientRoundedPlane = 2,
+  kGradientRoundedPairPlane = 4,
+  kGradientFusedScales = 8,
+  kGradientSkipLong2 = 16,
+  kGradientFp32Scales = 32
+};
 struct GradientParams {
   u32 rows, groups, label_cols, objective;
   u32 has_weight, seed, iteration, flags;
@@ -149,8 +155,9 @@ enum : u32 {
   kHistogramTileRecords = 1, kHistogramTileMajor = 2, kHistogramCertI32 = 4,
   kHistogramRootDepth = 8, kHistogramDirectRoot = 16, kHistogramImplicitTotal = 32,
   kHistogramGradientCodes = 64, kHistogramOrderedCodes = 128,
-  kHistogramPairSlots = 256, kHistogramPackedShift = 16,
-  kHistogramPlanTiles = 1, kHistogramPlanSingleOwner = 2,
+  kHistogramPairSlots = 256, kHistogramI32Hi = 512, kHistogramOrderedGrad = 1024,
+  kHistogramPackedShift = 16,
+  kHistogramPlanTiles = 1, kHistogramPlanSingleOwner = 2, kHistogramPlanNoFill = 4,
   kHistogramSingleOwnerTag = 0x80000000u,
   kHistogramFirstTileTag = 0x40000000u,
   kHistogramNodeMask = 0x3fffffffu
@@ -172,8 +179,20 @@ struct SplitParams {
 // Certified split screening: cut_offset selects this level's node-cutoff
 // cells, node_cut enables them, statistics enables candidate counters and
 // inherit bit 0 takes statistics from the parent's selected split, bit 1
-// transposes the dispatch, bit 2 derives CSR missing sums during screening.
-enum : u32 { kScreenCsrMissing = 4, kScreenPairSlots = 8 };
+// transposes the dispatch, bit 2 derives CSR missing sums during screening,
+// bit 3 uses pair slots, bit 4 tags Split::reserved with sorted bin_cut,
+// bit 5 writes 4-byte gains into cand_gains (buffer 10).
+enum : u32 {
+  kScreenCsrMissing = 4, kScreenPairSlots = 8,
+  kScreenBinCut = 16, kScreenCompactGains = 32,
+  kScreenTerminalSub = 64, kScreenCatConcurrent = 128
+};
+enum : u32 {
+  kFusedPlanW8 = 0x80000000u,
+  kFusedPlanDirectEval = 0x40000000u,
+  kFusedPlanDynU64 = 0x20000000u,
+  kFusedPlanMaxRowsMask = 0x1fffffffu
+};
 struct ScreenParams { u32 cut_offset{0}, node_cut{0}, statistics{0}, inherit{0}; };
 struct ScreenInterval { float lo, hi; };
 struct FusedHistTask {
@@ -183,6 +202,16 @@ struct FusedHistTask {
 struct FusedHistEvalParams { HistParams hp; ScreenParams scr; u32 surv_cap, scored_cap, fused_max_rows, pad1; };
 struct ScreenSurvivor { u32 node, feature, bin; float hi; IntPair left; };
 struct ScreenExactPair { u32 node, feature; };
+// Split::reserved (word 2) optionally carries a normal-float-tagged bin cut
+// index to avoid cuts searches in control/partition/predict_bins:
+//   0x00000000u                 -> unpopulated (search cuts)
+//   kSplitBinCutTag | bin_cut   -> sorted cut index bin_cut in [0, 65534]
+//   kSplitBinCutNone            -> certified non-bin-cut (e.g. minima / last bin)
+enum : u32 {
+  kSplitBinCutTag = 0x3f800000u,
+  kSplitBinCutMask = 0xffff0000u,
+  kSplitBinCutNone = 0x3f810000u
+};
 struct Split {
   // Applied cover is filled only for the winning feature. Keep the word
   // offsets used by tree_emit_nodes, including the reserved third word.
@@ -202,7 +231,16 @@ struct VectorSplitChoice { float gain; u32 bin, reverse, valid; };
 struct VectorWeight { float parent, left, right, hessian; IntPair left_sum{}, right_sum{}; };
 struct VectorLeafParams { SplitParams split; u32 rows, targets; float eta; u32 padding; };
 struct PartitionParams { u32 rows, cols, nodes, padding; };
-enum : u32 { kPartitionIdentityRows = 2, kPartitionImplicitTiles = 4, kPartitionCsrIndex = 8 };
+enum : u32 {
+  kPartitionIdentityRows = 2,
+  kPartitionImplicitTiles = 4,
+  kPartitionCsrIndex = 8,
+  kPartitionOrderedGradIn = 16,
+  kPartitionPackedBins = 32,
+  kPartitionPackedMask = 64,
+  kPartitionTile512 = 128,
+  kPartitionPackedDepth2Plus = 256
+};
 struct PartitionTask { u32 begin, end, node, segment; };
 struct PartitionSegment { u32 begin, end, task_begin, task_end, left, right; };
 // In the fused partition planner the left cursor also counts reservations.
@@ -220,7 +258,40 @@ struct TreeDriverParams {
   float min_gain;
   u32 control_flags, padding1, padding2;
 };
+struct QuantizeTreeInitParams {
+  GradientParams grad;
+  TreeDriverParams tree;
+};
 struct TreeDriverDispatch { u32 x, y, z; };
+// Contiguous 16-byte-aligned control/indirect argument block so tree driver
+// kernels bind one buffer and write all parameters/dispatch args in parallel.
+struct TreeDriverControlBlock {
+  SplitParams split;
+  HistogramPlanParams histogram;
+  u32 pad_hist0, pad_hist1;
+  PartitionParams partition;
+  u32 parent_count, pad_pc0, pad_pc1, pad_pc2;
+  u64 zero_bytes, pad_zb;
+  TreeDriverDispatch plan_histogram_args; u32 pad_d0;
+  TreeDriverDispatch histogram_args;      u32 pad_d1;
+  TreeDriverDispatch plan_partition_args; u32 pad_d2;
+  TreeDriverDispatch partition_args;      u32 pad_d3;
+  TreeDriverDispatch partition_scan_args; u32 pad_d4;
+  TreeDriverDispatch evaluate_args;       u32 pad_d5;
+  TreeDriverDispatch select_args;         u32 pad_d6;
+  TreeDriverDispatch subtract_args;       u32 pad_d7;
+  TreeDriverDispatch zero_args;           u32 pad_d8;
+  TreeDriverDispatch cat_evaluate_args;   u32 pad_d9;
+  // Phase-4 GPU-dynamic 8B packed ulong dispatch state (appended cleanly).
+  u32 level_u64, parent_u64, u64_count_bits, pad_u64;
+  TreeDriverDispatch hist_16b_grid;           u32 pad_u0;
+  TreeDriverDispatch hist_u64_grid;           u32 pad_u1;
+  TreeDriverDispatch fill_16b_grid;           u32 pad_u2;
+  TreeDriverDispatch fill_u64_grid;           u32 pad_u3;
+  TreeDriverDispatch split_16b_grid;          u32 pad_u4;
+  TreeDriverDispatch split_u64_grid;          u32 pad_u5;
+  TreeDriverDispatch split_u64_from_u16_grid; u32 pad_u6;
+};
 enum : u32 { kTreeDriverEvaluated = 1, kTreeDriverExpanded = 2 };
 enum : u32 { kTreeDriverCapacityError = 1, kTreeDriverNodeError = 2 };
 // control_flags select the grid shape that prepare writes for parallel
@@ -231,7 +302,11 @@ enum : u32 { kTreeDriverCapacityError = 1, kTreeDriverNodeError = 2 };
 enum : u32 {
   kTreeDriverParallelSelect = 1, kTreeDriverParallelPlan = 2, kTreeDriverDenseRoot = 4,
   kTreeDriverSampledRows = 8, kTreeDriverMonotone = 16, kTreeDriverFillBuiltList = 32,
-  kTreeDriverFusedEval = 64, kTreeDriverPlanPartitions = 128, kTreeDriverPreselected = 256
+  kTreeDriverFusedEval = 64, kTreeDriverPlanPartitions = 128, kTreeDriverPreselected = 256,
+  kTreeDriverHasBinCut = 512, kTreeDriverCompactGains = 1024, kTreeDriverCategorical = 2048,
+  kTreeDriverClearNodeCut = 4096, kTreeDriverClearFusedState = 8192, kTreeDriverInitRows = 16384,
+  kTreeDriverDynamicU64 = 32768, kTreeDriverCatSeparate = 65536,
+  kTreeDriverPlanPartitionTasks = 131072
 };
 enum : u32 { kTreeDriverSlots = 2048, kTreeSelectSlots = 32 };
 struct TreeSampleParams {
@@ -240,6 +315,48 @@ struct TreeSampleParams {
 };
 // Node-table emission for asynchronous GPU-driven rounds.
 struct TreeEmitParams { float eta; u32 group, round, node_capacity; };
+enum : u32 {
+  kTreeEmitAppliedStats = 1,
+  kTreeEmitDenseRoot = 2,
+  kTreeEmitBinNodes = 4,
+  kTreeEmitCategorical = 8,
+  kTreeEmitBatchOffset = 16
+};
+struct TreeEmitAppliedParams {
+  TreeEmitParams emit;
+  u32 scale_group, flags, hist_bins, pad;
+};
+struct TreeDriverEmitParams {
+  TreeDriverParams driver;
+  TreeEmitAppliedParams emit;
+};
+enum : u32 {
+  kScoreSelectPreScored  = 1,
+  kScoreSelectHist8B     = 2,
+  kScoreSelectDenseRoot  = 4,
+  kScoreSelectFusedScore = 8,
+  kScoreSelectDeferred   = 16,
+  kScoreSelectEmitNodes  = 32,
+  kScoreSelectNoFallback = 64
+};
+struct ScoreSelectApplyParams {
+  TreeDriverParams driver;
+  FusedHistEvalParams fused;
+  TreeEmitAppliedParams emit;
+  u32 score_flags, hist8_count_mask, hist8_count_shift, hist8_unit_hi;
+};
+// Compact 8-byte prediction node for coalesced bin-based margin updates
+// (2048 nodes = 16 KiB TG SRAM, eliminating the 512-node cliff at depth 10).
+// Encoding of `meta`:
+//   bit 31 == 0: internal bin-cut node; bit 30 = default_left,
+//                bits 29..16 = left (right = left + 1), bits 15..0 = bin_cut,
+//                `data` = feature index.
+//   bits 31..30 == 2 (0x80000000): internal float-fallback node;
+//                bit 29 = default_left, bits 28..15 = left, bits 14..0 = feature,
+//                `data` = as_type<u32>(threshold).
+//   meta == 0xc0000000: leaf node; `data` = as_type<u32>(leaf).
+//   meta == 0xe0000000: fallback sentinel (use full Node traversal).
+struct PredictBinNode { u32 meta, data; };
 struct TreeEmitSweepParams { u32 begin, count; float eta; u32 padding; };
 struct RefreshParams {
   u32 rows, cols, groups, group;
@@ -259,6 +376,15 @@ struct PredictParams {
 struct DropoutPrediction {
   PredictParams p;
   u32 cached, capacity, sparse;
+};
+struct PredictBinsParams {
+  PredictParams p;
+  u32 hist_bins, use_bin_nodes, tree_node_cap;
+};
+struct PredictGradParams {
+  PredictParams pred;
+  GradientParams grad;
+  u32 hist_bins, use_bin_nodes, tree_node_cap, pad;
 };
 struct MetricParams {
   u32 rows, groups, label_cols, type;
@@ -350,8 +476,16 @@ static_assert(sizeof(RefreshParams) == 68);
 static_assert(sizeof(SamplingParams) == 48);
 static_assert(sizeof(TreeDriverState) == 16);
 static_assert(sizeof(TreeDriverParams) == 136);
+static_assert(sizeof(QuantizeTreeInitParams) == 184);
 static_assert(sizeof(TreeDriverDispatch) == 12);
+static_assert(sizeof(TreeDriverControlBlock) == 432);
 static_assert(sizeof(TreeEmitParams) == 16);
+static_assert(sizeof(TreeEmitAppliedParams) == 32);
+static_assert(sizeof(TreeDriverEmitParams) == 168);
+static_assert(sizeof(ScoreSelectApplyParams) == 248);
+static_assert(sizeof(PredictBinNode) == 8);
+static_assert(sizeof(PredictBinsParams) == 64);
+static_assert(sizeof(PredictGradParams) == 116);
 static_assert(sizeof(TreeEmitSweepParams) == 16);
 static_assert(sizeof(GradCert) == 64);
 static_assert(sizeof(TreeSampleParams) == 32);

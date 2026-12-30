@@ -453,6 +453,37 @@ void Command::end_compute() {
     [(id<MTLComputeCommandEncoder>)encoder_ release];
     encoder_ = nullptr;
   }
+  concurrent_ = false;
+}
+void Command::begin_concurrent(std::string_view profile_label) {
+  if (submitted_) throw std::logic_error("Cannot encode a committed Metal command buffer.");
+  if (record_only_ || concurrent_) return;
+  end_compute();
+  @autoreleasepool {
+    id<MTLComputeCommandEncoder> encoder;
+    if (profile_) {
+      auto [sample, index] = profile_->next(profile_label);
+      auto descriptor = [MTLComputePassDescriptor computePassDescriptor];
+      descriptor.dispatchType = MTLDispatchTypeConcurrent;
+      if (sample) {
+        descriptor.sampleBufferAttachments[0].sampleBuffer = sample;
+        descriptor.sampleBufferAttachments[0].startOfEncoderSampleIndex = index;
+        descriptor.sampleBufferAttachments[0].endOfEncoderSampleIndex = index + 1;
+      }
+      encoder = [(id<MTLCommandBuffer>)object_ computeCommandEncoderWithDescriptor:descriptor];
+    } else {
+      encoder = [(id<MTLCommandBuffer>)object_ computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    }
+    if (!encoder) throw std::runtime_error("Cannot allocate Metal concurrent compute encoder.");
+    [encoder retain];
+    encoder_ = (void*)encoder;
+    concurrent_ = true;
+    ++encoder_count_;
+  }
+}
+void Command::end_concurrent() {
+  if (!concurrent_) return;
+  end_compute();
 }
 void Command::dispatch(std::string_view kernel, std::initializer_list<Buffer> buffers,
                        void const* params, std::size_t size, Extent groups, Extent threads,
@@ -491,7 +522,7 @@ void Command::dispatch(std::string_view kernel, std::initializer_list<Buffer> bu
   if (threadgroup_bytes) [encoder setThreadgroupMemoryLength:threadgroup_bytes atIndex:0];
   [encoder dispatchThreadgroups:MTLSizeMake(groups.x, groups.y, groups.z)
          threadsPerThreadgroup:MTLSizeMake(threads.x, threads.y, threads.z)];
-  if (!coalesce_) end_compute();
+  if (!coalesce_ && !concurrent_) end_compute();
 }
 void Command::dispatch_indirect(std::string_view kernel, std::initializer_list<Buffer> buffers,
                                 void const* params, std::size_t size, Buffer const& arguments, Extent threads) {
@@ -527,7 +558,7 @@ void Command::dispatch_indirect(std::string_view kernel, std::initializer_list<B
   if (size) [encoder setBytes:params length:size atIndex:index];
   [encoder dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)arguments.native() indirectBufferOffset:arguments.offset()
                             threadsPerThreadgroup:MTLSizeMake(threads.x, threads.y, threads.z)];
-  if (!coalesce_) end_compute();
+  if (!coalesce_ && !concurrent_) end_compute();
 }
 void Command::zero(Buffer const& buffer) {
   if (submitted_) throw std::logic_error("Cannot encode a committed Metal command buffer.");
@@ -560,7 +591,7 @@ void Command::zero(Buffer const& buffer) {
 }
 void Command::set_coalescing(bool enabled) {
   if (submitted_) throw std::logic_error("Cannot change a committed Metal command buffer.");
-  if (profile_ || record_only_) return;
+  if (profile_ || record_only_ || concurrent_) return;
   if (coalesce_ != enabled) { end_compute(); coalesce_ = enabled; }
 }
 void Command::replay_concurrent(std::span<Command const* const> lanes) {

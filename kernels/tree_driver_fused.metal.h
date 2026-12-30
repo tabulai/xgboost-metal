@@ -94,18 +94,30 @@ inline void tree_driver_fused_prepare(TreeDriverState state,
   split[0] = p.split;
   split[0].nodes = nodes;
   split[0].use_parent_sums = uint(state.depth != 0);
+  uint fused_min_depth = p.padding2 & 0xffu;
+  uint elide_fill_min_depth = (p.padding2 >> 8) & 0xffu;
   histogram[0] = p.histogram;
   histogram[0].nodes = nodes;
   histogram[0].subtract = uint(p.histogram.subtract && parents);
+  if (elide_fill_min_depth && state.depth >= elide_fill_min_depth) {
+    histogram[0].rows_per_tile = max(histogram[0].rows_per_tile, max(1u, p.partition.rows >> 1));
+    histogram[0].padding |= kHistogramPlanNoFill;
+  }
   partition[0] = p.partition;
   partition[0].nodes = 2 * parents;
   if (state.depth != 1) partition[0].padding &= ~kPartitionIdentityRows;
+  if (state.depth >= 2) {
+    partition[0].padding |= kPartitionOrderedGradIn;
+    if (partition[0].padding & kPartitionPackedDepth2Plus) partition[0].padding |= kPartitionPackedBins;
+  } else if (state.depth == 1 && (partition[0].padding & kPartitionIdentityRows)) {
+    partition[0].padding |= kPartitionOrderedGradIn;
+  }
   parent_count[0] = parents;
 
   // These are tightly packed 12-byte argument records, not Metal uint3
   // vectors (which have 16-byte alignment/storage). Reset both atomic task
   // counters every level, including an empty/error frontier in a reused bank.
-  bool depth_fused = (p.control_flags & kTreeDriverFusedEval) && p.padding2 && state.depth >= p.padding2;
+  bool depth_fused = (p.control_flags & kTreeDriverFusedEval) && fused_min_depth && state.depth >= fused_min_depth;
   plan_histogram_args[0] = depth_fused ?
       TreeDriverDispatch{0, 1, 1} : TreeDriverDispatch{(nodes + 63) / 64, 1, 1};
   histogram_args[0] = TreeDriverDispatch{0, 1, 1};
@@ -132,6 +144,219 @@ inline void tree_driver_fused_prepare(TreeDriverState state,
   ulong bytes = ulong(nodes) * p.histogram_entries * 16;
   zero_bytes[0] = bytes;
   zero_args[0] = TreeDriverDispatch{uint(min((bytes + 4095) / 4096, 65535ul)), 1, 1};
+}
+
+struct TreeDriverU64State {
+  uint level_u64, parent_u64, count_bits;
+};
+
+inline TreeDriverU64State tree_driver_eval_u64(bool enable_u64, uint depth, uint nodes,
+                                               uint prev_level_u64, uint max_child_count,
+                                               device const float2* scales,
+                                               constant TreeDriverParams& p) {
+  uint u64_min_depth = (p.padding2 >> 24) & 0xffu;
+  uint par_u64 = (depth && (!u64_min_depth || depth > u64_min_depth)) ? prev_level_u64 : 0u;
+  if (!enable_u64 || !depth || !nodes || !scales || !p.split.padding0 ||
+      (u64_min_depth && depth < u64_min_depth))
+    return TreeDriverU64State{0u, par_u64, 0u};
+  // Monotonic latch: only transition 16B -> u64 at depth == u64_min_depth so
+  // depths > u64_min_depth never need to encode split_u64_from_u16_grid.
+  if (u64_min_depth && depth > u64_min_depth && !par_u64)
+    return TreeDriverU64State{0u, 0u, 0u};
+  uint fused_min_depth = p.padding2 & 0xffu;
+  bool depth_fused = (p.control_flags & kTreeDriverFusedEval) && fused_min_depth && depth >= fused_min_depth;
+  if (depth_fused && depth + 1u < p.max_depth && !par_u64)
+    return TreeDriverU64State{0u, 0u, 0u};
+  GradCert cert = reinterpret_cast<device const GradCert*>(scales + p.split.padding0)[p.split.group];
+  if (cert.unit_mismatch != 0u || cert.or_h_lo != 0u || cert.or_h_hi == 0u)
+    return TreeDriverU64State{0u, par_u64, 0u};
+  ulong or_g = (ulong(cert.or_g_hi) << 32) | ulong(cert.or_g_lo);
+  uint tz = or_g ? uint(63 - clz(or_g & (0ul - or_g))) : 31u;
+  uint cap_bits = min(tz, 31u);
+  uint req_bits = max_child_count ? (32u - clz(max_child_count)) : 1u;
+  bool ok = (req_bits <= cap_bits) && (max_child_count < (1u << cap_bits));
+  if (par_u64 && !ok) return TreeDriverU64State{0u, par_u64, 0u};
+  return TreeDriverU64State{uint(ok), par_u64, ok ? cap_bits : 0u};
+}
+
+// Compute exact max child row count for a split under power-of-two unit Hessian,
+// falling back conservatively to parent_count otherwise.
+inline uint tree_driver_child_max_count(Split s, uint parent_count,
+                                        device const float2* scales,
+                                        constant TreeDriverParams& p) {
+  if (scales && p.split.padding0) {
+    GradCert cert = reinterpret_cast<device const GradCert*>(scales + p.split.padding0)[p.split.group];
+    uint uhi = cert.or_h_hi;
+    if (cert.unit_mismatch == 0u && cert.or_h_lo == 0u && uhi != 0u && (uhi & (uhi - 1u)) == 0u) {
+      uint ushift = 32u + (31u - clz(uhi));
+      uint lc = s.left_sum.h > 0 ? uint(ulong(s.left_sum.h) >> ushift) : 0u;
+      uint rc = s.right_sum.h > 0 ? uint(ulong(s.right_sum.h) >> ushift) : 0u;
+      return min(parent_count, max(lc, rc));
+    }
+  }
+  return parent_count;
+}
+
+inline TreeDriverDispatch tree_driver_calc_eval_args(TreeDriverState state, uint nodes,
+                                                     bool depth_fused, constant TreeDriverParams& p) {
+  uint features = p.parallel_splits ? p.split.cols : (p.split.cols + 63) / 64;
+  uint mw128_min_depth = (p.padding2 >> 16) & 0xffu;
+  if (!depth_fused && mw128_min_depth && state.depth >= mw128_min_depth) {
+    uint total = nodes * features;
+    return TreeDriverDispatch{total ? ((total + 3u) >> 2) : 0u, 1u, 1u};
+  }
+  uint level_cap = state.depth < p.max_depth ? (1u << state.depth) : 0u;
+  bool simd_swap = p.padding1 && state.depth > 0 &&
+      (ulong(level_cap) * p.split.cols >= ulong(p.padding1));
+  return depth_fused ?
+      TreeDriverDispatch{nodes ? features : 0, 0, 1} :
+      simd_swap ? TreeDriverDispatch{nodes, nodes ? features : 0, 1} :
+                  TreeDriverDispatch{nodes ? features : 0, nodes, 1};
+}
+
+inline TreeDriverDispatch tree_driver_calc_sub_args(uint nodes, uint parents,
+                                                    constant TreeDriverParams& p) {
+  bool sub_active = p.histogram.subtract && parents;
+  return (p.control_flags & kTreeDriverFillBuiltList) ?
+      TreeDriverDispatch{p.split.cols, 0, 1} :
+      TreeDriverDispatch{nodes ? (p.histogram_entries + 255) / 256 : 0,
+                         sub_active ? parents : 0, 1};
+}
+
+// Parallel write of control/indirect fields into one contiguous
+// TreeDriverControlBlock (lanes 0..14 when !DynU64; lanes 0..22 when DynU64).
+template <bool DynU64 = false>
+inline void tree_driver_prepare_block(TreeDriverState state,
+                                      device TreeDriverControlBlock* ctrl,
+                                      constant TreeDriverParams& p,
+                                      uint lane,
+                                      bool inline_plan = false,
+                                      uint inline_tiles = 0,
+                                      TreeDriverU64State u64s = {0u, 0u, 0u}) {
+  if (lane >= (DynU64 ? 23u : 15u)) return;
+  uint nodes = state.error ? 0 : state.frontier_count;
+  uint parents = state.depth ? nodes / 2 : 0;
+  uint fused_min_depth = p.padding2 & 0xffu;
+  uint elide_fill_min_depth = (p.padding2 >> 8) & 0xffu;
+  bool depth_fused = (p.control_flags & kTreeDriverFusedEval) && fused_min_depth && state.depth >= fused_min_depth;
+  switch (lane) {
+    case 0: {
+      SplitParams sp = p.split;
+      sp.nodes = nodes;
+      sp.use_parent_sums = uint(state.depth != 0);
+      if (DynU64) sp.padding2 = u64s.count_bits;
+      ctrl->split = sp;
+      break;
+    }
+    case 1: {
+      HistogramPlanParams hp = p.histogram;
+      hp.nodes = nodes;
+      hp.subtract = uint(p.histogram.subtract && parents);
+      if (elide_fill_min_depth && state.depth >= elide_fill_min_depth) {
+        hp.rows_per_tile = max(hp.rows_per_tile, max(1u, p.partition.rows >> 1));
+        hp.padding |= kHistogramPlanNoFill;
+      }
+      ctrl->histogram = hp;
+      break;
+    }
+    case 2: {
+      PartitionParams pp = p.partition;
+      pp.nodes = 2 * parents;
+      if (state.depth != 1) pp.padding &= ~kPartitionIdentityRows;
+      if (state.depth >= 2) {
+        pp.padding |= kPartitionOrderedGradIn;
+        if (pp.padding & kPartitionPackedDepth2Plus) pp.padding |= kPartitionPackedBins;
+      } else if (state.depth == 1 && (pp.padding & kPartitionIdentityRows)) {
+        pp.padding |= kPartitionOrderedGradIn;
+      }
+      if (inline_plan && !state.error && !(p.control_flags & kTreeDriverPlanPartitionTasks))
+        pp.padding |= kPartitionImplicitTiles;
+      ctrl->partition = pp;
+      break;
+    }
+    case 3:
+      ctrl->parent_count = parents;
+      break;
+    case 4:
+      ctrl->zero_bytes = ulong(nodes) * p.histogram_entries * ((DynU64 && u64s.level_u64) ? 8ul : 16ul);
+      break;
+    case 5:
+      ctrl->plan_histogram_args = depth_fused ?
+          TreeDriverDispatch{0, 1, 1} : TreeDriverDispatch{(nodes + 63) / 64, 1, 1};
+      break;
+    case 6:
+      ctrl->histogram_args = TreeDriverDispatch{0, 1, 1};
+      break;
+    case 7:
+      ctrl->plan_partition_args = TreeDriverDispatch{
+          p.control_flags & kTreeDriverParallelPlan ? parents : (parents + 63) / 64, 1, 1};
+      break;
+    case 8:
+      ctrl->partition_args = TreeDriverDispatch{(inline_plan && !state.error) ? inline_tiles : 0u, 1, 1};
+      break;
+    case 9:
+      ctrl->partition_scan_args = TreeDriverDispatch{(parents + 63) / 64, 1, 1};
+      break;
+    case 10:
+      ctrl->evaluate_args = tree_driver_calc_eval_args(state, nodes, depth_fused, p);
+      break;
+    case 11:
+      ctrl->select_args = TreeDriverDispatch{
+          p.control_flags & kTreeDriverParallelSelect ? nodes : (nodes + 63) / 64, 1, 1};
+      break;
+    case 12:
+      ctrl->subtract_args = tree_driver_calc_sub_args(nodes, parents, p);
+      break;
+    case 13: {
+      ulong bytes = ulong(nodes) * p.histogram_entries * ((DynU64 && u64s.level_u64) ? 8ul : 16ul);
+      ctrl->zero_args = TreeDriverDispatch{uint(min((bytes + 4095) / 4096, 65535ul)), 1, 1};
+      break;
+    }
+    case 14:
+      ctrl->cat_evaluate_args = TreeDriverDispatch{nodes ? p.split.padding1 : 0u, nodes, 1};
+      break;
+    case 15:
+      if (DynU64) {
+        ctrl->level_u64 = u64s.level_u64;
+        ctrl->parent_u64 = u64s.parent_u64;
+        ctrl->u64_count_bits = u64s.count_bits;
+        ctrl->pad_u64 = 0u;
+      }
+      break;
+    case 16:
+      if (DynU64) ctrl->hist_16b_grid = TreeDriverDispatch{0, 1, 1};
+      break;
+    case 17:
+      if (DynU64) ctrl->hist_u64_grid = TreeDriverDispatch{0, 1, 1};
+      break;
+    case 18:
+      if (DynU64)
+        ctrl->fill_16b_grid = u64s.level_u64 ? TreeDriverDispatch{0, 1, 1}
+                                             : tree_driver_calc_sub_args(nodes, parents, p);
+      break;
+    case 19:
+      if (DynU64)
+        ctrl->fill_u64_grid = u64s.level_u64 ? tree_driver_calc_sub_args(nodes, parents, p)
+                                             : TreeDriverDispatch{0, 1, 1};
+      break;
+    case 20:
+      if (DynU64)
+        ctrl->split_16b_grid = (!u64s.level_u64) ? tree_driver_calc_eval_args(state, nodes, depth_fused, p)
+                                                 : TreeDriverDispatch{0, 1, 1};
+      break;
+    case 21:
+      if (DynU64)
+        ctrl->split_u64_grid = (u64s.level_u64 && u64s.parent_u64)
+            ? tree_driver_calc_eval_args(state, nodes, depth_fused, p)
+            : TreeDriverDispatch{0, 1, 1};
+      break;
+    case 22:
+      if (DynU64)
+        ctrl->split_u64_from_u16_grid = (u64s.level_u64 && !u64s.parent_u64)
+            ? tree_driver_calc_eval_args(state, nodes, depth_fused, p)
+            : TreeDriverDispatch{0, 1, 1};
+      break;
+  }
 }
 
 kernel void tree_driver_init_prepare(device TreeDriverState* state [[buffer(0)]],

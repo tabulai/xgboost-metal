@@ -663,13 +663,12 @@ kernel void quantile_category_bounds(device const float* cuts [[buffer(0)]],
   output[feature] = lo < counts[feature] && fp32_equal(column[lo], condition) ? condition : -INFINITY;
 }
 
-inline Pair compute_gradient_pair(device const float* predictions,
-                                  device const float* labels,
-                                  device const float* weights,
-                                  constant GradientParams& p,
-                                  uint row, uint group) {
-  ulong idx = ulong(row) * p.groups + group;
-  float pred = predictions[idx];
+inline Pair compute_gradient_pair_value(float pred,
+                                        device const float* predictions,
+                                        device const float* labels,
+                                        device const float* weights,
+                                        constant GradientParams& p,
+                                        uint row, uint group) {
   float label = labels[ulong(row) * p.label_cols + min(group, p.label_cols - 1)];
   float weight = p.has_weight ? weights[row] : 1.0f;
   float g = pred - label, h = 1.0f;
@@ -708,6 +707,107 @@ inline Pair compute_gradient_pair(device const float* predictions,
     case 10: g = pred * (2 * label - 1) < 1 ? -(2 * label - 1) : 0; h = g == 0 ? 1.0e-16f : 1; break;
   }
   return Pair{g * weight, h * weight};
+}
+
+inline Pair compute_gradient_pair(device const float* predictions,
+                                  device const float* labels,
+                                  device const float* weights,
+                                  constant GradientParams& p,
+                                  uint row, uint group) {
+  float pred = predictions[ulong(row) * p.groups + group];
+  return compute_gradient_pair_value(pred, predictions, labels, weights, p, row, group);
+}
+
+inline float leaf_value_numeric(device const float* data, uint row, uint cols,
+                                device const Node* nodes, uint begin) {
+  uint cur = 0;
+  while (true) {
+    Node n = nodes[begin + cur];
+    if (n.left < 0) return n.leaf;
+    float value = data[ulong(row) * cols + uint(n.feature)];
+    bool left = isnan(value) ? bool(n.default_left) : fp32_less(value, n.threshold);
+    cur = uint(left ? n.left : n.right);
+  }
+}
+
+inline float leaf_value_general(device const float* data, uint row, uint cols,
+                                device const Node* nodes, uint begin,
+                                device const uint* categories) {
+  uint cur = 0;
+  while (true) {
+    Node n = nodes[begin + cur];
+    if (n.left < 0) return n.leaf;
+    float value = data[ulong(row) * cols + uint(n.feature)];
+    bool left;
+    if (isnan(value)) {
+      left = bool(n.default_left);
+    } else if (n.split_type) {
+      bool member = false;
+      if (!fp32_less(value, 0.0f) && value < 16777216.0f) {
+        uint cat = uint(value), lo = 0, hi = n.category_count;
+        while (lo < hi) {
+          uint mid = lo + (hi - lo) / 2;
+          if (categories[n.category_begin + mid] < cat) lo = mid + 1;
+          else hi = mid;
+        }
+        member = lo < n.category_count && categories[n.category_begin + lo] == cat;
+      }
+      left = !member;
+    } else {
+      left = fp32_less(value, n.threshold);
+    }
+    cur = uint(left ? n.left : n.right);
+  }
+}
+
+inline PredictBinNode pack_node_to_bin_node(Node n, device const float* cuts,
+                                            device const uint* cut_counts, uint hist_bins) {
+  if (n.left < 0) return PredictBinNode{0xc0000000u, as_type<uint>(n.leaf)};
+  if (n.split_type || n.feature < 0 || n.right != n.left + 1 || n.left >= 16384)
+    return PredictBinNode{0xe0000000u, 0u};
+  uint feat = uint(n.feature);
+  uint nbins = cut_counts[feat];
+  device const float* col = cuts + ulong(feat) * hist_bins;
+  uint lo = 0, hi = nbins;
+  while (lo < hi) {
+    uint mid = lo + ((hi - lo) >> 1);
+    if (fp32_less(col[mid], n.threshold)) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo + 1 < nbins && fp32_equal(col[lo], n.threshold))
+    return PredictBinNode{(n.default_left ? 0x40000000u : 0u) | (uint(n.left) << 16) | lo, feat};
+  if (feat < 32768u)
+    return PredictBinNode{0x80000000u | (n.default_left ? 0x20000000u : 0u) | (uint(n.left) << 15) | feat,
+                          as_type<uint>(n.threshold)};
+  return PredictBinNode{0xe0000000u, 0u};
+}
+
+template <class NodePtr>
+inline float traverse_predict_bin_nodes(NodePtr nodes, device const ushort* bins,
+                                        device const float* data, uint row, uint rows, uint cols) {
+  uint cur = 0;
+  while (true) {
+    PredictBinNode bn = nodes[cur];
+    uint meta = bn.meta;
+    if (meta == 0xc0000000u) return as_type<float>(bn.data);
+    bool go_left;
+    uint left;
+    if ((meta & 0x80000000u) == 0u) {
+      uint bin = load_bin(bins, ulong(bn.data) * rows + row, 0);
+      go_left = bin == 0xffffffffu ? bool((meta >> 30) & 1u) : bin <= (meta & 0xffffu);
+      left = (meta >> 16) & 0x3fffu;
+    } else if ((meta & 0x40000000u) == 0u) {
+      float value = data[ulong(row) * cols + (meta & 0x7fffu)];
+      go_left = isnan(value) ? bool((meta >> 29) & 1u) : fp32_less(value, as_type<float>(bn.data));
+      left = (meta >> 15) & 0x3fffu;
+    } else {
+      float value = data[ulong(row) * cols + (meta & 0x7fffu)];
+      bool member = !fp32_less(value, 0.0f) && value < 16777216.0f && uint(value) == bn.data;
+      go_left = isnan(value) ? bool((meta >> 29) & 1u) : !member;
+      left = (meta >> 15) & 0x3fffu;
+    }
+    cur = go_left ? left : (left + 1u);
+  }
 }
 
 kernel void gradients(device const float* predictions [[buffer(0)]],
@@ -779,38 +879,51 @@ kernel void quantize_gradients(device const Pair* gradient [[buffer(0)]],
                                device long2* output [[buffer(2)]],
                                constant GradientParams& p [[buffer(3)]],
                                uint2 block [[threadgroup_position_in_grid]],
+                               uint2 grid [[threadgroups_per_grid]],
                                uint tid [[thread_index_in_threadgroup]]) {
   if (block.y >= p.groups) return;
   threadgroup uint4 warp_stats[8 * 2];
   threadgroup uint warp_flags[8];
   threadgroup ulong2 warp_sums[8];
-  uint row = block.x * 256 + tid;
+  uint rpt = ((p.rows + grid.x - 1u) / grid.x + 255u) & ~255u;
+  uint begin = block.x * rpt;
+  uint end = min(begin + rpt, p.rows);
   float2 scale = scales[block.y];
   long qh0 = p.rows ? long(rint(gradient[block.y].h * scale.y)) : 0;
   ulong mag_g = 0, or_g = 0, mag_h = 0, or_h = 0;
   ulong2 row_sum(0);
   bool abs_diff = false, unit_diff = false, non_floor = false;
-  if (row < p.rows) {
+  bool skip_l2 = (p.flags & kGradientSkipLong2) != 0u;
+  bool pair_plane = (p.flags & kGradientRoundedPairPlane) != 0u;
+  bool scalar_plane = (p.flags & kGradientRoundedPlane) != 0u;
+  auto rounded_f2 = reinterpret_cast<device float2*>(output + ulong(p.rows) * p.groups);
+  auto rounded_f1 = reinterpret_cast<device float*>(output + ulong(p.rows) * p.groups);
+  for (uint row = begin + tid; row < end; row += 256u) {
     ulong index = ulong(row) * p.groups + block.y;
     Pair value = gradient[index];
     float rounded = rint(value.g * scale.x);
     long qg = long(rounded);
-    if (p.flags & kGradientRoundedPlane)
-      reinterpret_cast<device float*>(output + ulong(p.rows) * p.groups)[index] = rounded;
-    long qh = long(rint(value.h * scale.y));
+    float rounded_h = rint(value.h * scale.y);
+    long qh = long(rounded_h);
+    ulong dst = ulong(block.y) * p.rows + row;
+    if (pair_plane) rounded_f2[dst] = float2(rounded, rounded_h);
+    else if (scalar_plane) rounded_f1[index] = rounded;
     // Group-major layout makes every single-group histogram read contiguous.
-    output[ulong(block.y) * p.rows + row] = long2(qg, qh);
+    if (!skip_l2 || row == 0u) output[dst] = long2(qg, qh);
     ulong ug = as_type<ulong>(qg), uh = as_type<ulong>(qh);
-    row_sum = ulong2(ug, uh);
-    mag_g = qg < 0 ? (0ul - ug) : ug;
-    mag_h = qh < 0 ? (0ul - uh) : uh;
-    or_g = ug;
-    or_h = uh;
-    abs_diff = (qh < 0) || (uh != mag_g);
+    row_sum += ulong2(ug, uh);
+    ulong mg = qg < 0 ? (0ul - ug) : ug;
+    ulong mh = qh < 0 ? (0ul - uh) : uh;
+    mag_g = max(mag_g, mg);
+    mag_h = max(mag_h, mh);
+    or_g |= ug;
+    or_h |= uh;
+    bool ad = (qh < 0) || (uh != mg);
+    abs_diff = abs_diff || ad;
     // Softmax clamps the Hessian to 1e-16 once probabilities saturate.
     // Certify the actual quantized pairs, including any custom gradients.
-    non_floor = abs_diff && (uh < mag_g || uh > 511u);
-    unit_diff = (qh != qh0);
+    non_floor = non_floor || (ad && (uh < mg || uh > 511u));
+    unit_diff = unit_diff || (qh != qh0);
   }
   uint4 max_lh = simd_max(uint4(uint(mag_g), uint(mag_g >> 32), uint(mag_h), uint(mag_h >> 32)));
   uint4 or_lh = simd_or(uint4(uint(or_g), uint(or_g >> 32), uint(or_h), uint(or_h >> 32)));
@@ -901,7 +1014,7 @@ kernel void plan_histograms(device const uint* counts [[buffer(0)]],
 inline void plan_child_histograms(PartitionSegment segment, uint id, uint left_count,
     device uint* offsets, device const uint* parents, device HistTask* tasks,
     device HistSubtract* subtraction, device atomic_uint* arguments,
-    device uint* fill_nodes, device atomic_uint* fill_args, constant HistogramPlanParams& p) {
+    device uint* fill_nodes, device atomic_uint* fill_args, HistogramPlanParams p) {
   uint right_count = segment.end - segment.begin - left_count;
   offsets[segment.left] = segment.begin;
   offsets[segment.right] = segment.begin + left_count;
@@ -910,11 +1023,13 @@ inline void plan_child_histograms(PartitionSegment segment, uint id, uint left_c
   uint small_offset = left_count <= right_count ? segment.begin : segment.begin + left_count;
   subtraction[id] = HistSubtract{parents[id], small, small ^ 1u, 0};
   bool single_owner = (p.padding & kHistogramPlanSingleOwner) != 0;
-  if (!single_owner || small_count == 0 || small_count > p.rows_per_tile) {
+  bool no_fill = (p.padding & kHistogramPlanNoFill) != 0;
+  if (!single_owner || (small_count == 0 && !no_fill) || small_count > p.rows_per_tile) {
     uint slot = atomic_fetch_add_explicit(fill_args + 1, 1u, memory_order_relaxed);
     fill_nodes[slot] = small;
   }
-  uint tiles = small_count / p.rows_per_tile + uint(small_count % p.rows_per_tile != 0);
+  uint tiles = small_count ? (small_count / p.rows_per_tile + uint(small_count % p.rows_per_tile != 0))
+                           : uint(no_fill);
   if (!tiles) return;
   uint groups = (p.cols - 1) / p.features + 1;
   uint cursor = atomic_fetch_add_explicit(arguments, tiles * groups, memory_order_relaxed);
@@ -988,6 +1103,74 @@ inline bool insufficient_cover(long h, float scale, float minimum) {
 
 inline ScreenInterval fused_parent_interval(long2 total, float2 scale, constant SplitParams& sp);
 
+inline void plan_child_histograms_fused(
+    PartitionSegment segment, uint id, uint left_count,
+    device uint* offsets, device const uint* parents,
+    device HistTask* tasks, device HistSubtract* subtraction,
+    device atomic_uint* arguments, device uint* fill_nodes,
+    device atomic_uint* fill_args, device FusedHistTask* fused_tasks,
+    device atomic_uint* fused_args, device uint* eval_nodes,
+    device atomic_uint* eval_args, device uint2* node_sync,
+    device uchar* node_fused, device uchar* node_nz_valid,
+    HistogramPlanParams p, device const long2* sums,
+    device const float2* scales, constant SplitParams& sp, uint fused_max_rows) {
+  uint right_count = segment.end - segment.begin - left_count;
+  offsets[segment.left] = segment.begin;
+  offsets[segment.right] = segment.begin + left_count;
+  uint small = left_count <= right_count ? segment.left : segment.right;
+  uint small_count = left_count <= right_count ? left_count : right_count;
+  uint small_offset = left_count <= right_count ? segment.begin : segment.begin + left_count;
+  subtraction[id] = HistSubtract{parents[id], small, small ^ 1u, 0};
+  node_sync[small] = uint2(0u, 0u);
+  node_sync[small ^ 1u] = uint2(0u, 0u);
+  uint groups = (p.cols - 1) / p.features + 1;
+  uint max_rows = fused_max_rows & kFusedPlanMaxRowsMask;
+  if (small_count <= max_rows) {
+    uint fgroups = (fused_max_rows & kFusedPlanW8) ? ((p.cols + 7u) >> 3) : ((p.cols + 3u) >> 2);
+    node_fused[small] = 1u;
+    node_fused[small ^ 1u] = 1u;
+    node_nz_valid[small] = 1u;
+    node_nz_valid[small ^ 1u] = 1u;
+    float2 scale = scales[sp.group];
+    ScreenInterval built = fused_parent_interval(sums[small], scale, sp);
+    ScreenInterval derived = fused_parent_interval(sums[small ^ 1u], scale, sp);
+    bool dead = (built.lo == INFINITY && derived.lo == INFINITY);
+    if (dead && !(fused_max_rows & kFusedPlanDirectEval)) return;
+    uint fslot = atomic_fetch_add_explicit(fused_args, fgroups, memory_order_relaxed) / fgroups;
+    fused_tasks[fslot] = FusedHistTask{small_offset, dead ? small_offset : (small_offset + small_count),
+                                       parents[id], small, {built, derived}};
+    return;
+  }
+  node_fused[small] = 0u;
+  node_fused[small ^ 1u] = 0u;
+  node_nz_valid[small] = 0u;
+  node_nz_valid[small ^ 1u] = 0u;
+  uint fill_slot = atomic_fetch_add_explicit(fill_args + 1, 1u, memory_order_relaxed);
+  fill_nodes[fill_slot] = small;
+  uint eval_slot = atomic_fetch_add_explicit(eval_args + 1, 2u, memory_order_relaxed);
+  eval_nodes[eval_slot] = small;
+  eval_nodes[eval_slot + 1] = small ^ 1u;
+  uint tiles = small_count / p.rows_per_tile + uint(small_count % p.rows_per_tile != 0);
+  if (!tiles) return;
+  uint cursor = atomic_fetch_add_explicit(arguments, tiles * groups, memory_order_relaxed);
+  if (p.padding & kHistogramPlanTiles) {
+    cursor /= groups;
+    for (uint tile = 0; tile < tiles; ++tile) {
+      uint row = tile * p.rows_per_tile;
+      uint begin = small_offset + row, end = begin + min(p.rows_per_tile, small_count - row);
+      uint tile_tag = (tile == 0 ? kHistogramFirstTileTag : 0u);
+      tasks[cursor++] = HistTask{begin, end, small | tile_tag, 0};
+    }
+    return;
+  }
+  for (uint f = 0; f < groups; ++f) for (uint tile = 0; tile < tiles; ++tile) {
+    uint row = tile * p.rows_per_tile;
+    uint begin = small_offset + row, end = begin + min(p.rows_per_tile, small_count - row);
+    uint tile_tag = (tile == 0 ? kHistogramFirstTileTag : 0u);
+    tasks[cursor++] = HistTask{begin, end, small | tile_tag, f * p.features};
+  }
+}
+
 // Split child pairs into single-owner fused hist+eval tasks and multi-tile/zero
 // fallback tasks in one pass after single-pass partitioning.
 kernel void plan_histograms_fused_eval(
@@ -1029,62 +1212,11 @@ kernel void plan_histograms_fused_eval(
   if (id >= pp.nodes / 2) return;
   PartitionSegment segment = segments[id];
   uint left_count = counts[segment.left];
-  uint right_count = segment.end - segment.begin - left_count;
-  counts[segment.right] = right_count;
-  offsets[segment.left] = segment.begin;
-  offsets[segment.right] = segment.begin + left_count;
-  uint small = left_count <= right_count ? segment.left : segment.right;
-  uint small_count = left_count <= right_count ? left_count : right_count;
-  uint small_offset = left_count <= right_count ? segment.begin : segment.begin + left_count;
-  subtraction[id] = HistSubtract{parents[id], small, small ^ 1u, 0};
-  node_sync[small] = uint2(0u, 0u);
-  node_sync[small ^ 1u] = uint2(0u, 0u);
-  uint groups = (p.cols - 1) / p.features + 1;
-  if (small_count <= fused_max_rows) {
-    uint fgroups = (p.cols + 3u) >> 2;
-    node_fused[small] = 1u;
-    node_fused[small ^ 1u] = 1u;
-    node_nz_valid[small] = 1u;
-    node_nz_valid[small ^ 1u] = 1u;
-    // The selector already synthesizes a leaf when its list is empty.
-    // No histogram of these children can be consumed by a later level.
-    float2 scale = scales[sp.group];
-    ScreenInterval built = fused_parent_interval(sums[small], scale, sp);
-    ScreenInterval derived = fused_parent_interval(sums[small ^ 1u], scale, sp);
-    if (built.lo == INFINITY && derived.lo == INFINITY) return;
-    uint fslot = atomic_fetch_add_explicit(fused_args, fgroups, memory_order_relaxed) / fgroups;
-    fused_tasks[fslot] = FusedHistTask{small_offset, small_offset + small_count, parents[id], small,
-                                       {built, derived}};
-    return;
-  }
-  node_fused[small] = 0u;
-  node_fused[small ^ 1u] = 0u;
-  node_nz_valid[small] = 0u;
-  node_nz_valid[small ^ 1u] = 0u;
-  uint fill_slot = atomic_fetch_add_explicit(fill_args + 1, 1u, memory_order_relaxed);
-  fill_nodes[fill_slot] = small;
-  uint eval_slot = atomic_fetch_add_explicit(eval_args + 1, 2u, memory_order_relaxed);
-  eval_nodes[eval_slot] = small;
-  eval_nodes[eval_slot + 1] = small ^ 1u;
-  uint tiles = small_count / p.rows_per_tile + uint(small_count % p.rows_per_tile != 0);
-  if (!tiles) return;
-  uint cursor = atomic_fetch_add_explicit(arguments, tiles * groups, memory_order_relaxed);
-  if (p.padding & kHistogramPlanTiles) {
-    cursor /= groups;
-    for (uint tile = 0; tile < tiles; ++tile) {
-      uint row = tile * p.rows_per_tile;
-      uint begin = small_offset + row, end = begin + min(p.rows_per_tile, small_count - row);
-      uint tile_tag = (tile == 0 ? kHistogramFirstTileTag : 0u);
-      tasks[cursor++] = HistTask{begin, end, small | tile_tag, 0};
-    }
-    return;
-  }
-  for (uint f = 0; f < groups; ++f) for (uint tile = 0; tile < tiles; ++tile) {
-    uint row = tile * p.rows_per_tile;
-    uint begin = small_offset + row, end = begin + min(p.rows_per_tile, small_count - row);
-    uint tile_tag = (tile == 0 ? kHistogramFirstTileTag : 0u);
-    tasks[cursor++] = HistTask{begin, end, small | tile_tag, f * p.features};
-  }
+  counts[segment.right] = segment.end - segment.begin - left_count;
+  plan_child_histograms_fused(segment, id, left_count, offsets, parents, tasks, subtraction,
+                              arguments, fill_nodes, fill_args, fused_tasks, fused_args,
+                              eval_nodes, eval_args, node_sync, node_fused, node_nz_valid,
+                              p, sums, scales, sp, fused_max_rows);
 }
 
 kernel void histogram(device const ushort* bins [[buffer(0)]],
@@ -1258,8 +1390,9 @@ kernel void category_sort_blocks(device const uint* histogram [[buffer(0)]],
                                  uint tid [[thread_index_in_threadgroup]]) {
   threadgroup float2 values[256];
   uint bin = block.x * 256 + tid, feature = block.y % p.cols;
+  if (!categorical[feature]) return;
   float weight = INFINITY;
-  if (categorical[feature] && bin < counts[feature]) {
+  if (bin < counts[feature]) {
     auto sum = scalar_histogram_sum(load_hist_int(histogram, (ulong(block.y) * (p.bins + 1) + bin) * 4), scales[p.group]);
     // Regularization applies to whole children. Sort individual bins by -G/H.
     weight = scalar_valid_hessian(sum.y, 0) ? cox_float_result(cox_divide_bits(sum.x ^ kCoxSign, sum.y)) : 0;
@@ -1629,6 +1762,97 @@ kernel void select_splits_simd_deferred(SELECT_SPLIT_ARGUMENTS) {
 }
 #undef SELECT_SPLIT_ARGUMENTS
 
+kernel void select_splits_simd_deferred_compact(device const Split* candidates [[buffer(0)]],
+                                                device Split* best [[buffer(1)]],
+                                                device const float2* scales [[buffer(2)]],
+                                                device const float2* bounds [[buffer(3)]],
+                                                device const float* cand_gains [[buffer(4)]],
+                                                constant SplitParams& p [[buffer(5)]],
+                                                uint node [[threadgroup_position_in_grid]],
+                                                uint lane [[thread_index_in_threadgroup]]) {
+  if (node >= p.nodes) return;
+  device const float* grow = cand_gains + ulong(node) * p.cols;
+  float gain = -INFINITY;
+  uint feature = 0xffffffffu;
+  if ((p.cols & 3u) == 0u) {
+    device const float4* grow4 = reinterpret_cast<device const float4*>(grow);
+    uint cols4 = p.cols >> 2;
+    for (uint f4 = lane; f4 < cols4; f4 += 32u) {
+      float4 v = grow4[f4];
+      uint bf = f4 << 2;
+      if (v.x > gain || (v.x == gain && bf < feature)) { gain = v.x; feature = bf; }
+      if (v.y > gain || (v.y == gain && bf + 1u < feature)) { gain = v.y; feature = bf + 1u; }
+      if (v.z > gain || (v.z == gain && bf + 2u < feature)) { gain = v.z; feature = bf + 2u; }
+      if (v.w > gain || (v.w == gain && bf + 3u < feature)) { gain = v.w; feature = bf + 3u; }
+    }
+  } else {
+    for (uint f = lane; f < p.cols; f += 32u) {
+      float other = grow[f];
+      if (other > gain || (other == gain && f < feature)) { gain = other; feature = f; }
+    }
+  }
+  float maximum = simd_max(gain);
+  uint chosen = simd_min(gain == maximum ? feature : 0xffffffffu);
+  if (lane) return;
+  if (chosen == 0xffffffffu || isnan(grow[0])) chosen = 0;
+  best[node] = candidates[ulong(node) * p.cols + chosen];
+}
+
+// Multi-warp per-node compact selector (128 or 256 threads/TG across all
+// frontier nodes concurrently — eliminates the single-TG bottleneck when
+// frontier * cols is large, e.g. sparse_200k_d6 / sparse_wide_d6 / wide_65k_d8).
+kernel void select_splits_wide_deferred_compact(device const Split* candidates [[buffer(0)]],
+                                                device Split* best [[buffer(1)]],
+                                                device const float2* scales [[buffer(2)]],
+                                                device const float2* bounds [[buffer(3)]],
+                                                device const float* cand_gains [[buffer(4)]],
+                                                constant SplitParams& p [[buffer(5)]],
+                                                uint node [[threadgroup_position_in_grid]],
+                                                uint tid [[thread_index_in_threadgroup]],
+                                                uint threads [[threads_per_threadgroup]],
+                                                uint lane [[thread_index_in_simdgroup]],
+                                                uint warp [[simdgroup_index_in_threadgroup]],
+                                                uint warps [[simdgroups_per_threadgroup]]) {
+  if (node >= p.nodes) return;
+  threadgroup float warp_gain[32];
+  threadgroup uint warp_feat[32];
+  device const float* grow = cand_gains + ulong(node) * p.cols;
+  float gain = -INFINITY;
+  uint feature = 0xffffffffu;
+  if ((p.cols & 3u) == 0u) {
+    device const float4* grow4 = reinterpret_cast<device const float4*>(grow);
+    uint cols4 = p.cols >> 2;
+    for (uint f4 = tid; f4 < cols4; f4 += threads) {
+      float4 v = grow4[f4];
+      uint bf = f4 << 2;
+      if (v.x > gain || (v.x == gain && bf < feature)) { gain = v.x; feature = bf; }
+      if (v.y > gain || (v.y == gain && bf + 1u < feature)) { gain = v.y; feature = bf + 1u; }
+      if (v.z > gain || (v.z == gain && bf + 2u < feature)) { gain = v.z; feature = bf + 2u; }
+      if (v.w > gain || (v.w == gain && bf + 3u < feature)) { gain = v.w; feature = bf + 3u; }
+    }
+  } else {
+    for (uint f = tid; f < p.cols; f += threads) {
+      float other = grow[f];
+      if (other > gain || (other == gain && f < feature)) { gain = other; feature = f; }
+    }
+  }
+  float wmax = simd_max(gain);
+  uint wfeat = simd_min(gain == wmax ? feature : 0xffffffffu);
+  if (lane == 0u) {
+    warp_gain[warp] = wmax;
+    warp_feat[warp] = wfeat;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (warp != 0u) return;
+  float g = lane < warps ? warp_gain[lane] : -INFINITY;
+  uint f = lane < warps ? warp_feat[lane] : 0xffffffffu;
+  float maximum = simd_max(g);
+  uint chosen = simd_min(g == maximum ? f : 0xffffffffu);
+  if (lane) return;
+  if (chosen == 0xffffffffu || isnan(grow[0])) chosen = 0;
+  best[node] = candidates[ulong(node) * p.cols + chosen];
+}
+
 inline bool category_member(device const uint* categories, uint begin, uint count, float value) {
   if (fp32_less(value, 0) || value >= 16777216.0f) return false;
   uint category = uint(value), lo = 0, hi = count;
@@ -1702,7 +1926,7 @@ kernel void plan_partitions_cursors(PLAN_PARTITION_ARGUMENTS, uint node [[thread
 // non-NaN values, with the same signed-zero and subnormal order). The last
 // cut (clamped bin), a minimum threshold, unsorted cuts or a categorical
 // split store all ones and keep the float comparison.
-template <bool Cursors, bool Bins>
+template <bool Cursors, bool Bins, uint TileRows = 256u>
 inline void plan_partitions_group(device const uint* counts, device const uint* offsets,
                                   device const int2* children, device PartitionTask* tasks,
                                   device PartitionSegment* segments, device atomic_uint* arguments,
@@ -1714,7 +1938,7 @@ inline void plan_partitions_group(device const uint* counts, device const uint* 
                                   threadgroup atomic_uint* search = nullptr) {
   if (node >= parents || children[node].x < 0) return;
   int2 child = children[node];
-  uint count = counts[node], begin = offsets[node], tiles = count / 256 + uint(count % 256 != 0);
+  uint count = counts[node], begin = offsets[node], tiles = count / TileRows + uint(count % TileRows != 0);
   uint segment = uint(child.x) / 2;
   if (!tid) {
     uint first = atomic_fetch_add_explicit(arguments, tiles, memory_order_relaxed);
@@ -1730,8 +1954,8 @@ inline void plan_partitions_group(device const uint* counts, device const uint* 
   threadgroup_barrier(mem_flags::mem_threadgroup);
   uint first = reserved[0];
   for (uint tile = tid; tile < tiles; tile += threads) {
-    uint row = tile * 256;
-    tasks[first + tile] = PartitionTask{begin + row, begin + row + min(256u, count - row), node, segment};
+    uint row = tile * TileRows;
+    tasks[first + tile] = PartitionTask{begin + row, begin + row + min(TileRows, count - row), node, segment};
   }
   if (!Bins) return;
   Split split = splits[node];
@@ -1777,9 +2001,24 @@ kernel void plan_partitions_parallel_bins(PLAN_PARTITION_ARGUMENTS,
                                           uint threads [[threads_per_threadgroup]]) {
   threadgroup uint reserved[1];
   threadgroup atomic_uint search[2];
-  plan_partitions_group<true, true>(counts, offsets, children, tasks, segments, arguments, child_counts,
-                                    parents, node, tid, threads, reserved, splits, cuts, cut_counts,
-                                    p.bins, bin_splits, search);
+  plan_partitions_group<true, true, 256u>(counts, offsets, children, tasks, segments, arguments, child_counts,
+                                          parents, node, tid, threads, reserved, splits, cuts, cut_counts,
+                                          p.bins, bin_splits, search);
+}
+kernel void plan_partitions_parallel_bins_512(PLAN_PARTITION_ARGUMENTS,
+                                              device const Split* splits [[buffer(8)]],
+                                              device const float* cuts [[buffer(9)]],
+                                              device const uint* cut_counts [[buffer(10)]],
+                                              device uint* bin_splits [[buffer(11)]],
+                                              constant SplitParams& p [[buffer(12)]],
+                                              uint node [[threadgroup_position_in_grid]],
+                                              uint tid [[thread_index_in_threadgroup]],
+                                              uint threads [[threads_per_threadgroup]]) {
+  threadgroup uint reserved[1];
+  threadgroup atomic_uint search[2];
+  plan_partitions_group<true, true, 512u>(counts, offsets, children, tasks, segments, arguments, child_counts,
+                                          parents, node, tid, threads, reserved, splits, cuts, cut_counts,
+                                          p.bins, bin_splits, search);
 }
 #undef PLAN_PARTITION_ARGUMENTS
 
@@ -1791,12 +2030,14 @@ kernel void plan_partitions_parallel_bins(PLAN_PARTITION_ARGUMENTS,
 // a child depends on tile arrival; its row set is the stable partition's.
 // Every consumer is order independent: histograms add exact modulo-2^64
 // integers, planners use counts, and the next partition is set based.
-template <bool Plan, uint Rows>
+template <bool Plan, uint Rows, typename GradT = uint, bool HasGrad = false, uint TileRows = 256u>
 inline uint partition_scatter(PartitionTask task, PartitionSegment segment,
                               thread const uint* row, thread const uint* votes,
                               device atomic_uint* cursors, device uint* output,
                               uint tid, threadgroup uint* sums, threadgroup uint* bases,
-                              device const uint* codes = nullptr, device uint* ordered = nullptr) {
+                              device const uint* codes = nullptr, device uint* ordered = nullptr,
+                              thread const GradT* grad_vals = nullptr, device GradT* grad_out = nullptr) {
+  constexpr uint kWarps = (TileRows / 32u) / Rows;
   uint lane = tid & 31u, warp = tid >> 5;
   uint first = warp * (Rows * 32) + lane, count = task.end - task.begin;
   uint total = 0, prefix = 0;
@@ -1806,7 +2047,7 @@ inline uint partition_scatter(PartitionTask task, PartitionSegment segment,
   threadgroup_barrier(mem_flags::mem_threadgroup);
   total = 0;
   #pragma unroll
-  for (uint i = 0; i < 8 / Rows; ++i) {
+  for (uint i = 0; i < kWarps; ++i) {
     if (i < warp) prefix += sums[i];
     total += sums[i];
   }
@@ -1839,6 +2080,7 @@ inline uint partition_scatter(PartitionTask task, PartitionSegment segment,
       uint rank = prefix + popcount(votes[k] & ((1u << lane) - 1u));
       uint dst = (votes[k] & (1u << lane)) ? bases[0] + rank : bases[1] + (pos - rank);
       output[dst] = row[k];
+      if (HasGrad) grad_out[dst] = grad_vals[k];
       if (ordered) ordered[dst] = codes[row[k]];
     }
     prefix += popcount(votes[k]);
@@ -1847,27 +2089,40 @@ inline uint partition_scatter(PartitionTask task, PartitionSegment segment,
 }
 
 // With Bins, a parent whose planner found an equal cut compares the
-// feature-major bin of the same data instead of gathering row-major floats.
-template <bool Bins, bool Plan = false, uint Rows = 1>
+// feature-major bin (or 1B packed_bins when Packed is true)
+// of the same data instead of gathering row-major floats.
+template <bool Bins, bool Plan = false, uint Rows = 1, typename GradT = uint,
+          bool HasGrad = false, uint TileRows = 256u, bool Packed = false>
 inline uint partition_two_ended_tile(device const float* data, device const uint* rows,
                                      device const Split* splits, device const PartitionTask* tasks,
                                      device const PartitionSegment* segments, device atomic_uint* cursors,
                                      device uint* output, device const uint* categories,
-                                     constant PartitionParams& p, uint block, uint tid,
-                                     threadgroup uint* sums, threadgroup uint* bases, thread uint& segment_id,
+                                     PartitionParams p, uint block, uint tid,
+                                     threadgroup uint* sums, threadgroup uint* bases,
+                                     threadgroup uint* cat_mask, threadgroup uint* cat_fast,
+                                     thread uint& segment_id,
                                      device const ushort* bins = nullptr,
                                      device const uint* bin_splits = nullptr,
-                                     device const uint* codes = nullptr, device uint* ordered = nullptr) {
+                                     device const uint* codes = nullptr, device uint* ordered = nullptr,
+                                     device const GradT* grad_in = nullptr, device GradT* grad_out = nullptr) {
   PartitionTask task;
   if (Bins && (p.padding & kPartitionImplicitTiles)) {
-    // Each SIMD group locates the owning range in the at-most-32 sorted
-    // ends. The controller emits no per-tile records for these frontiers.
+    // Locate the owning range in the sorted segment ends without per-tile
+    // task records. Coalesced 32-lane SIMD scan with warp-uniform early exit:
+    // 1 iteration for <=32 parents, ~1.5 iterations avg for 64 parents (d=7).
     uint lane = tid & 31u;
-    uint end = lane < (p.nodes >> 1) ? segments[lane].task_end : 0xffffffffu;
-    uint id = simd_sum(uint(end <= block));
+    uint parents = p.nodes >> 1;
+    uint id = 0u;
+    for (uint base = 0u; base < parents; base += 32u) {
+      uint idx = base + lane;
+      uint end = idx < parents ? segments[idx].task_end : 0xffffffffu;
+      uint step = simd_sum(uint(end <= block));
+      id += step;
+      if (step < 32u) break;
+    }
     PartitionSegment segment = segments[id];
-    uint begin = segment.begin + (block - segment.task_begin) * 256u;
-    task = PartitionTask{begin, begin + min(256u, segment.end - begin), id, id};
+    uint begin = segment.begin + (block - segment.task_begin) * TileRows;
+    task = PartitionTask{begin, begin + min(TileRows, segment.end - begin), id, id};
   } else {
     task = tasks[block];
   }
@@ -1878,7 +2133,38 @@ inline uint partition_two_ended_tile(device const float* data, device const uint
   PartitionSegment segment = segments[task.segment];
   Split split = splits[task.node];
   uint bin_split = Bins ? bin_splits[task.node] : 0xffffffffu;
+  if (split.split_type) {
+    if (tid < 8u) cat_mask[tid] = 0u;
+    if (tid == 0u) cat_fast[0] = 1u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    bool ok = true;
+    for (uint i = tid; i < split.category_count; i += (TileRows / Rows)) {
+      uint c = categories[split.category_begin + i];
+      if (c < 256u) {
+        atomic_fetch_or_explicit(reinterpret_cast<threadgroup atomic_uint*>(cat_mask + (c >> 5)),
+                                 1u << (c & 31u), memory_order_relaxed);
+      } else {
+        ok = false;
+      }
+    }
+    if (!ok) atomic_store_explicit(reinterpret_cast<threadgroup atomic_uint*>(cat_fast), 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  bool use_packed_mask = Packed && ((p.padding & kPartitionPackedMask) != 0u);
+  uint packed_chunk = Packed ? max(p.padding >> 16, 1u) : 1u;
+  uint feat_u = uint(split.feature);
+  uint wg = Packed ? (feat_u >> 2) : 0u;
+  uint byte_shift = Packed ? ((feat_u & 3u) * 8u) : 0u;
+  uint mask_bit = Packed ? (4u * (wg % packed_chunk) + (feat_u & 3u)) : 0u;
+  device const uint* packed_words = Packed
+      ? (reinterpret_cast<device const uint*>(bins) + ulong(wg / packed_chunk) * p.rows * packed_chunk + (wg % packed_chunk))
+      : nullptr;
+  device const ushort* packed_miss = (Packed && use_packed_mask)
+      ? (bins + packed_missing_plane(p.rows, p.cols, packed_chunk) + ulong(wg / packed_chunk) * p.rows)
+      : nullptr;
+  bool seq_grad = HasGrad && ((p.padding & kPartitionOrderedGradIn) != 0u);
   uint row[Rows], votes[Rows];
+  GradT grad_vals[Rows];
   uint first = warp * (Rows * 32) + lane, count = task.end - task.begin;
   #pragma unroll
   for (uint k = 0; k < Rows; ++k) {
@@ -1887,18 +2173,36 @@ inline uint partition_two_ended_tile(device const float* data, device const uint
     if (pos < count) {
       uint index = task.begin + pos;
       row[k] = p.padding & kPartitionIdentityRows ? index : rows[index];
+      if (HasGrad) grad_vals[k] = grad_in[seq_grad ? index : row[k]];
       if (Bins && bin_split != 0xffffffffu) {
-        uint bin = load_bin(bins, ulong(split.feature) * p.rows + row[k], 0);
-        left = bin == 0xffffffffu ? bool(split.default_left) : bin <= bin_split;
+        if (Packed) {
+          bool is_miss = use_packed_mask && (((packed_miss[row[k]] >> mask_bit) & 1u) != 0u);
+          uint bin = (packed_words[ulong(row[k]) * packed_chunk] >> byte_shift) & 255u;
+          left = is_miss ? bool(split.default_left) : (bin <= bin_split);
+        } else {
+          uint bin = load_bin(bins, ulong(feat_u) * p.rows + row[k], 0);
+          left = bin == 0xffffffffu ? bool(split.default_left) : bin <= bin_split;
+        }
       } else {
-        float v = data[ulong(row[k]) * p.cols + uint(split.feature)];
-        left = split_left(v, split.threshold, split.default_left, split.split_type,
-                          split.category_begin, split.category_count, categories);
+        float v = data[ulong(row[k]) * p.cols + feat_u];
+        if (split.split_type && cat_fast[0]) {
+          if (isnan(v)) left = bool(split.default_left);
+          else if (!fp32_less(v, 0.0f) && v < 256.0f) {
+            uint c = uint(v);
+            left = ((cat_mask[c >> 5] >> (c & 31u)) & 1u) == 0u;
+          } else {
+            left = true;
+          }
+        } else {
+          left = split_left(v, split.threshold, split.default_left, split.split_type,
+                            split.category_begin, split.category_count, categories);
+        }
       }
     }
     votes[k] = uint(simd_vote::vote_t(simd_ballot(left)));
   }
-  return partition_scatter<Plan, Rows>(task, segment, row, votes, cursors, output, tid, sums, bases, codes, ordered);
+  return partition_scatter<Plan, Rows, GradT, HasGrad, TileRows>(
+      task, segment, row, votes, cursors, output, tid, sums, bases, codes, ordered, grad_vals, grad_out);
 }
 #define PARTITION_TWO_ENDED_ARGUMENTS \
     device const float* data [[buffer(0)]], device const uint* rows [[buffer(1)]], \
@@ -1909,20 +2213,20 @@ inline uint partition_two_ended_tile(device const float* data, device const uint
 kernel void partition_two_ended(PARTITION_TWO_ENDED_ARGUMENTS,
                                 uint block [[threadgroup_position_in_grid]],
                                 uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup uint sums[8], bases[2];
+  threadgroup uint sums[8], bases[2], cat_mask[8], cat_fast[1];
   uint id;
   partition_two_ended_tile<false>(data, rows, splits, tasks, segments, cursors, output, categories,
-                                  p, block, tid, sums, bases, id);
+                                  p, block, tid, sums, bases, cat_mask, cat_fast, id);
 }
 kernel void partition_two_ended_bins(PARTITION_TWO_ENDED_ARGUMENTS,
                                      device const ushort* bins [[buffer(9)]],
                                      device const uint* bin_splits [[buffer(10)]],
                                      uint block [[threadgroup_position_in_grid]],
                                      uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup uint sums[8], bases[2];
+  threadgroup uint sums[8], bases[2], cat_mask[8], cat_fast[1];
   uint id;
   partition_two_ended_tile<true>(data, rows, splits, tasks, segments, cursors, output, categories,
-                                 p, block, tid, sums, bases, id, bins, bin_splits);
+                                 p, block, tid, sums, bases, cat_mask, cat_fast, id, bins, bin_splits);
 }
 kernel void partition_bins_codes(PARTITION_TWO_ENDED_ARGUMENTS,
                                      device const ushort* bins [[buffer(9)]],
@@ -1931,12 +2235,12 @@ kernel void partition_bins_codes(PARTITION_TWO_ENDED_ARGUMENTS,
                                      device uint* ordered [[buffer(12)]],
                                      uint block [[threadgroup_position_in_grid]],
                                      uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup uint sums[8], bases[2];
+  threadgroup uint sums[8], bases[2], cat_mask[8], cat_fast[1];
   uint id;
   partition_two_ended_tile<true>(data, rows, splits, tasks, segments, cursors, output, categories,
-                                 p, block, tid, sums, bases, id, bins, bin_splits, codes, ordered);
+                                 p, block, tid, sums, bases, cat_mask, cat_fast, id, bins, bin_splits, codes, ordered);
 }
-#define PARTITION_PLAN_BINS(name, n) \
+#define PARTITION_PLAN_BINS(name, n, tr, pk) \
 kernel void name(PARTITION_TWO_ENDED_ARGUMENTS, \
                                     device const ushort* bins [[buffer(9)]], \
                                     device const uint* bin_splits [[buffer(10)]], \
@@ -1950,18 +2254,231 @@ kernel void name(PARTITION_TWO_ENDED_ARGUMENTS, \
                                     constant HistogramPlanParams& hp [[buffer(18)]], \
                                     uint block [[threadgroup_position_in_grid]], \
                                     uint tid [[thread_index_in_threadgroup]]) { \
-  threadgroup uint sums[8], bases[2]; \
+  threadgroup uint sums[8], bases[2], cat_mask[8], cat_fast[1]; \
   uint id; \
-  uint left = partition_two_ended_tile<true, true, n>(data, rows, splits, tasks, segments, cursors, output, \
-                                                    categories, p, block, tid, sums, bases, id, bins, bin_splits); \
+  uint left = partition_two_ended_tile<true, true, n, uint, false, tr, pk>(data, rows, splits, tasks, segments, cursors, output, \
+                                                    categories, p, block, tid, sums, bases, cat_mask, cat_fast, id, bins, bin_splits); \
   if (left != 0xffffffffu) { \
     plan_child_histograms(segments[id], id, left, offsets, parents, histogram_tasks, subtraction, \
                           arguments, fill_nodes, fill_args, hp); \
   } \
 }
-PARTITION_PLAN_BINS(partition_and_plan_bins, 1)
-PARTITION_PLAN_BINS(partition_and_plan_bins_4, 4)
+PARTITION_PLAN_BINS(partition_and_plan_bins, 1, 256u, false)
+PARTITION_PLAN_BINS(partition_and_plan_bins_4, 4, 256u, false)
+PARTITION_PLAN_BINS(partition_and_plan_bins_4_512, 4, 512u, false)
+PARTITION_PLAN_BINS(partition_and_plan_bins_4_packed, 4, 256u, true)
+PARTITION_PLAN_BINS(partition_and_plan_bins_4_512_packed, 4, 512u, true)
 #undef PARTITION_PLAN_BINS
+
+// GPU-dynamic dual-grid (16B vs 8B u64) partition+plan helper reading ctrl->level_u64.
+#define PARTITION_PLAN_BINS_CTRL(name, n, GradT, has_grad, tr, pk) \
+kernel void name(device const float* data [[buffer(0)]], \
+                 device const uint* rows [[buffer(1)]], \
+                 device const Split* splits [[buffer(2)]], \
+                 device const PartitionTask* tasks [[buffer(3)]], \
+                 device const PartitionSegment* segments [[buffer(4)]], \
+                 device atomic_uint* cursors [[buffer(5)]], \
+                 device uint* output [[buffer(6)]], \
+                 device const uint* categories [[buffer(7)]], \
+                 device TreeDriverControlBlock* ctrl [[buffer(8)]], \
+                 device const ushort* bins [[buffer(9)]], \
+                 device const uint* bin_splits [[buffer(10)]], \
+                 device uint* offsets [[buffer(11)]], \
+                 device const uint* parents [[buffer(12)]], \
+                 device HistTask* histogram_tasks [[buffer(13)]], \
+                 device HistSubtract* subtraction [[buffer(14)]], \
+                 device uint* fill_nodes [[buffer(15)]], \
+                 device const GradT* grad_in [[buffer(16)]], \
+                 device GradT* grad_out [[buffer(17)]], \
+                 uint block [[threadgroup_position_in_grid]], \
+                 uint tid [[thread_index_in_threadgroup]]) { \
+  threadgroup uint sums[8], bases[2], cat_mask[8], cat_fast[1]; \
+  PartitionParams pp = ctrl->partition; \
+  uint id; \
+  uint left = partition_two_ended_tile<true, true, n, GradT, has_grad, tr, pk>( \
+      data, rows, splits, tasks, segments, cursors, output, \
+      categories, pp, block, tid, sums, bases, cat_mask, cat_fast, id, \
+      bins, bin_splits, nullptr, nullptr, grad_in, grad_out); \
+  if (left != 0xffffffffu) { \
+    bool u64 = ctrl->level_u64 != 0u; \
+    auto h_args = reinterpret_cast<device atomic_uint*>(u64 ? &ctrl->hist_u64_grid.x : &ctrl->hist_16b_grid.x); \
+    auto f_args = reinterpret_cast<device atomic_uint*>(u64 ? &ctrl->fill_u64_grid.x : &ctrl->fill_16b_grid.x); \
+    plan_child_histograms(segments[id], id, left, offsets, parents, histogram_tasks, subtraction, \
+                          h_args, fill_nodes, f_args, ctrl->histogram); \
+  } \
+}
+PARTITION_PLAN_BINS_CTRL(partition_and_plan_bins_ctrl, 1, uint, false, 256u, false)
+PARTITION_PLAN_BINS_CTRL(partition_and_plan_bins_4_ctrl, 4, uint, false, 256u, false)
+PARTITION_PLAN_BINS_CTRL(partition_and_plan_bins_4_512_ctrl, 4, uint, false, 512u, false)
+PARTITION_PLAN_BINS_CTRL(partition_and_plan_bins_ord_f32_ctrl, 1, float, true, 256u, false)
+PARTITION_PLAN_BINS_CTRL(partition_and_plan_bins_4_ord_f32_ctrl, 4, float, true, 256u, false)
+PARTITION_PLAN_BINS_CTRL(partition_and_plan_bins_4_512_ord_f32_ctrl, 4, float, true, 512u, false)
+#undef PARTITION_PLAN_BINS_CTRL
+
+#define PARTITION_PLAN_BINS_ORD(name, n, GradT, tr, pk) \
+kernel void name(PARTITION_TWO_ENDED_ARGUMENTS, \
+                                    device const ushort* bins [[buffer(9)]], \
+                                    device const uint* bin_splits [[buffer(10)]], \
+                                    device uint* offsets [[buffer(11)]], \
+                                    device const uint* parents [[buffer(12)]], \
+                                    device HistTask* histogram_tasks [[buffer(13)]], \
+                                    device HistSubtract* subtraction [[buffer(14)]], \
+                                    device atomic_uint* arguments [[buffer(15)]], \
+                                    device uint* fill_nodes [[buffer(16)]], \
+                                    device atomic_uint* fill_args [[buffer(17)]], \
+                                    constant HistogramPlanParams& hp [[buffer(18)]], \
+                                    device const GradT* grad_in [[buffer(19)]], \
+                                    device GradT* grad_out [[buffer(20)]], \
+                                    uint block [[threadgroup_position_in_grid]], \
+                                    uint tid [[thread_index_in_threadgroup]]) { \
+  threadgroup uint sums[8], bases[2], cat_mask[8], cat_fast[1]; \
+  uint id; \
+  uint left = partition_two_ended_tile<true, true, n, GradT, true, tr, pk>( \
+      data, rows, splits, tasks, segments, cursors, output, \
+      categories, p, block, tid, sums, bases, cat_mask, cat_fast, id, \
+      bins, bin_splits, nullptr, nullptr, grad_in, grad_out); \
+  if (left != 0xffffffffu) { \
+    plan_child_histograms(segments[id], id, left, offsets, parents, histogram_tasks, subtraction, \
+                          arguments, fill_nodes, fill_args, hp); \
+  } \
+}
+PARTITION_PLAN_BINS_ORD(partition_and_plan_bins_ord_f32, 1, float, 256u, false)
+PARTITION_PLAN_BINS_ORD(partition_and_plan_bins_4_ord_f32, 4, float, 256u, false)
+PARTITION_PLAN_BINS_ORD(partition_and_plan_bins_4_512_ord_f32, 4, float, 512u, false)
+PARTITION_PLAN_BINS_ORD(partition_and_plan_bins_ord_f32x2, 1, float2, 256u, false)
+PARTITION_PLAN_BINS_ORD(partition_and_plan_bins_4_ord_f32x2, 4, float2, 256u, false)
+PARTITION_PLAN_BINS_ORD(partition_and_plan_bins_4_512_ord_f32x2, 4, float2, 512u, false)
+#undef PARTITION_PLAN_BINS_ORD
+
+#define PARTITION_PLAN_BINS_FUSED(name, n, tr, pk) \
+kernel void name(device const float* data [[buffer(0)]], \
+                 device const uint* rows [[buffer(1)]], \
+                 device const Split* splits [[buffer(2)]], \
+                 device const PartitionTask* tasks [[buffer(3)]], \
+                 device const PartitionSegment* segments [[buffer(4)]], \
+                 device atomic_uint* cursors [[buffer(5)]], \
+                 device uint* output [[buffer(6)]], \
+                 device const uint* categories [[buffer(7)]], \
+                 device TreeDriverControlBlock* ctrl [[buffer(8)]], \
+                 device const ushort* bins [[buffer(9)]], \
+                 device const uint* bin_splits [[buffer(10)]], \
+                 device uint* offsets [[buffer(11)]], \
+                 device const uint* parents [[buffer(12)]], \
+                 device HistTask* histogram_tasks [[buffer(13)]], \
+                 device HistSubtract* subtraction [[buffer(14)]], \
+                 device uint* fill_nodes [[buffer(15)]], \
+                 device FusedHistTask* fused_tasks [[buffer(16)]], \
+                 device uint* eval_nodes [[buffer(17)]], \
+                 device uint* fused_state [[buffer(18)]], \
+                 device uint2* node_sync [[buffer(19)]], \
+                 device uchar* node_fused [[buffer(20)]], \
+                 device uchar* node_nz_valid [[buffer(21)]], \
+                 device const long2* sums [[buffer(22)]], \
+                 device const float2* scales [[buffer(23)]], \
+                 constant SplitParams& sp [[buffer(24)]], \
+                 constant uint& fused_max_rows [[buffer(25)]], \
+                 uint block [[threadgroup_position_in_grid]], \
+                 uint tid [[thread_index_in_threadgroup]]) { \
+  threadgroup uint sums_tg[8], bases[2], cat_mask[8], cat_fast[1]; \
+  if (block == 0u && tid == 0u) { \
+    fused_state[0] = 0u; fused_state[1] = 0u; \
+    fused_state[2] = 0u; fused_state[3] = 1u; fused_state[4] = 1u; \
+    fused_state[5] = 0u; fused_state[6] = 1u; fused_state[7] = 1u; \
+  } \
+  PartitionParams pp = ctrl->partition; \
+  uint id; \
+  uint left = partition_two_ended_tile<true, true, n, uint, false, tr, pk>(data, rows, splits, tasks, segments, cursors, output, \
+                                                    categories, pp, block, tid, sums_tg, bases, cat_mask, cat_fast, \
+                                                    id, bins, bin_splits); \
+  if (left != 0xffffffffu) { \
+    auto fused_grid = reinterpret_cast<device atomic_uint*>( \
+        (fused_max_rows & kFusedPlanDynU64) \
+            ? (ctrl->parent_u64 ? &ctrl->hist_u64_grid.x : &ctrl->hist_16b_grid.x) \
+            : &ctrl->plan_histogram_args.x); \
+    plan_child_histograms_fused(segments[id], id, left, offsets, parents, histogram_tasks, subtraction, \
+                                reinterpret_cast<device atomic_uint*>(&ctrl->histogram_args.x), \
+                                fill_nodes, \
+                                reinterpret_cast<device atomic_uint*>(&ctrl->subtract_args.x), \
+                                fused_tasks, fused_grid, \
+                                eval_nodes, \
+                                reinterpret_cast<device atomic_uint*>(&ctrl->evaluate_args.x), \
+                                node_sync, node_fused, node_nz_valid, \
+                                ctrl->histogram, sums, scales, sp, fused_max_rows); \
+  } \
+}
+PARTITION_PLAN_BINS_FUSED(partition_and_plan_bins_fused, 1, 256u, false)
+PARTITION_PLAN_BINS_FUSED(partition_and_plan_bins_fused_4, 4, 256u, false)
+PARTITION_PLAN_BINS_FUSED(partition_and_plan_bins_fused_4_512, 4, 512u, false)
+PARTITION_PLAN_BINS_FUSED(partition_and_plan_bins_fused_4_packed, 4, 256u, true)
+PARTITION_PLAN_BINS_FUSED(partition_and_plan_bins_fused_4_512_packed, 4, 512u, true)
+#undef PARTITION_PLAN_BINS_FUSED
+
+#define PARTITION_PLAN_BINS_FUSED_ORD(name, n, GradT, tr, pk) \
+kernel void name(device const float* data [[buffer(0)]], \
+                 device const uint* rows [[buffer(1)]], \
+                 device const Split* splits [[buffer(2)]], \
+                 device const PartitionTask* tasks [[buffer(3)]], \
+                 device const PartitionSegment* segments [[buffer(4)]], \
+                 device atomic_uint* cursors [[buffer(5)]], \
+                 device uint* output [[buffer(6)]], \
+                 device const uint* categories [[buffer(7)]], \
+                 device TreeDriverControlBlock* ctrl [[buffer(8)]], \
+                 device const ushort* bins [[buffer(9)]], \
+                 device const uint* bin_splits [[buffer(10)]], \
+                 device uint* offsets [[buffer(11)]], \
+                 device const uint* parents [[buffer(12)]], \
+                 device HistTask* histogram_tasks [[buffer(13)]], \
+                 device HistSubtract* subtraction [[buffer(14)]], \
+                 device uint* fill_nodes [[buffer(15)]], \
+                 device FusedHistTask* fused_tasks [[buffer(16)]], \
+                 device uint* eval_nodes [[buffer(17)]], \
+                 device uint* fused_state [[buffer(18)]], \
+                 device uint2* node_sync [[buffer(19)]], \
+                 device uchar* node_fused [[buffer(20)]], \
+                 device uchar* node_nz_valid [[buffer(21)]], \
+                 device const long2* sums [[buffer(22)]], \
+                 device const float2* scales [[buffer(23)]], \
+                 constant SplitParams& sp [[buffer(24)]], \
+                 device const GradT* grad_in [[buffer(25)]], \
+                 device GradT* grad_out [[buffer(26)]], \
+                 constant uint& fused_max_rows [[buffer(27)]], \
+                 uint block [[threadgroup_position_in_grid]], \
+                 uint tid [[thread_index_in_threadgroup]]) { \
+  threadgroup uint sums_tg[8], bases[2], cat_mask[8], cat_fast[1]; \
+  if (block == 0u && tid == 0u) { \
+    fused_state[0] = 0u; fused_state[1] = 0u; \
+    fused_state[2] = 0u; fused_state[3] = 1u; fused_state[4] = 1u; \
+    fused_state[5] = 0u; fused_state[6] = 1u; fused_state[7] = 1u; \
+  } \
+  PartitionParams pp = ctrl->partition; \
+  uint id; \
+  uint left = partition_two_ended_tile<true, true, n, GradT, true, tr, pk>( \
+      data, rows, splits, tasks, segments, cursors, output, \
+      categories, pp, block, tid, sums_tg, bases, cat_mask, cat_fast, \
+      id, bins, bin_splits, nullptr, nullptr, grad_in, grad_out); \
+  if (left != 0xffffffffu) { \
+    auto fused_grid = reinterpret_cast<device atomic_uint*>( \
+        (fused_max_rows & kFusedPlanDynU64) \
+            ? (ctrl->parent_u64 ? &ctrl->hist_u64_grid.x : &ctrl->hist_16b_grid.x) \
+            : &ctrl->plan_histogram_args.x); \
+    plan_child_histograms_fused(segments[id], id, left, offsets, parents, histogram_tasks, subtraction, \
+                                reinterpret_cast<device atomic_uint*>(&ctrl->histogram_args.x), \
+                                fill_nodes, \
+                                reinterpret_cast<device atomic_uint*>(&ctrl->subtract_args.x), \
+                                fused_tasks, fused_grid, \
+                                eval_nodes, \
+                                reinterpret_cast<device atomic_uint*>(&ctrl->evaluate_args.x), \
+                                node_sync, node_fused, node_nz_valid, \
+                                ctrl->histogram, sums, scales, sp, fused_max_rows); \
+  } \
+}
+PARTITION_PLAN_BINS_FUSED_ORD(partition_and_plan_bins_fused_ord_f32, 1, float, 256u, false)
+PARTITION_PLAN_BINS_FUSED_ORD(partition_and_plan_bins_fused_4_ord_f32, 4, float, 256u, false)
+PARTITION_PLAN_BINS_FUSED_ORD(partition_and_plan_bins_fused_4_512_ord_f32, 4, float, 512u, false)
+PARTITION_PLAN_BINS_FUSED_ORD(partition_and_plan_bins_fused_ord_f32x2, 1, float2, 256u, false)
+PARTITION_PLAN_BINS_FUSED_ORD(partition_and_plan_bins_fused_4_ord_f32x2, 4, float2, 256u, false)
+PARTITION_PLAN_BINS_FUSED_ORD(partition_and_plan_bins_fused_4_512_ord_f32x2, 4, float2, 512u, false)
+#undef PARTITION_PLAN_BINS_FUSED_ORD
 #undef PARTITION_TWO_ENDED_ARGUMENTS
 
 kernel void partition_segment_flags(device const float* data [[buffer(0)]],
@@ -2180,10 +2697,9 @@ kernel void predict(device const float* data [[buffer(0)]],
 }
 
 // Coalesced column-major bin prediction for deferred single-round numeric margin
-// updates (one tree per output group, <= 512 nodes cached in 8 KiB TG SRAM).
-// Falls back per node to float comparison on non-cut/clamped thresholds and
-// falls back per threadgroup to the standard traversal for > 512 nodes.
-struct PredictBinsParams { PredictParams p; uint hist_bins; };
+// updates (one tree per output group, compact 8B PredictBinNode TG SRAM cache
+// up to 2048 nodes = 16 KiB, eliminating the 512-node cliff at depth 10).
+// Reuses pre-emitted bin_nodes when available (zero cuts binary searches).
 kernel void predict_bins(device const float* data [[buffer(0)]],
                          device const Node* nodes [[buffer(1)]],
                          device const TreeMeta* trees [[buffer(2)]],
@@ -2197,88 +2713,73 @@ kernel void predict_bins(device const float* data [[buffer(0)]],
                          device const ushort* bins [[buffer(10)]],
                          device const float* cuts [[buffer(11)]],
                          device const uint* cut_counts [[buffer(12)]],
-                         constant PredictBinsParams& bp [[buffer(13)]],
+                         device const PredictBinNode* bin_nodes [[buffer(13)]],
+                         constant PredictBinsParams& bp [[buffer(14)]],
+                         threadgroup PredictBinNode* s_nodes [[threadgroup(0)]],
                          uint2 block [[threadgroup_position_in_grid]],
                          uint tid [[thread_index_in_threadgroup]]) {
   constant PredictParams& p = bp.p;
-  uint hist_bins = bp.hist_bins;
-  threadgroup ushort s_left[512];
-  threadgroup ushort s_right[512];
-  threadgroup int s_feat[512];
-  threadgroup uint s_bcut[512];
-  threadgroup float s_val[512];
+  threadgroup atomic_uint tg_fallback;
   uint group = block.y;
   uint row = block.x * 256u + tid;
   if (group >= p.groups) return;
-  uint match = 0xffffffffu, match_count = 0;
+  if (tid == 0u) atomic_store_explicit(&tg_fallback, 0u, memory_order_relaxed);
+  uint match = 0xffffffffu, match_count = 0u;
   for (uint t = p.tree_begin; t < p.trees; ++t) {
     TreeMeta tm = trees[t];
-    if ((tm.outputs == 1 && tm.group != group) || tm.round < p.begin || tm.round >= p.end) continue;
+    if ((tm.outputs == 1u && tm.group != group) || tm.round < p.begin || tm.round >= p.end) continue;
     match = t;
     ++match_count;
   }
-  if (match_count == 1 && !p.has_tree_weights) {
+  bool use_tg_cache = false;
+  bool use_dev_bin = false;
+  uint tree_begin = 0u;
+  if (match_count == 1u && !p.has_tree_weights) {
     TreeMeta tm = trees[match];
-    if (tm.outputs == 1 && tm.count <= 512) {
-      for (uint i = tid; i < tm.count; i += 256) {
-        Node n = nodes[tm.begin + i];
-        if (n.left < 0) {
-          s_feat[i] = -1;
-          s_val[i] = n.leaf;
-        } else {
-          s_left[i] = ushort(n.left);
-          s_right[i] = ushort(n.right);
-          s_feat[i] = n.feature;
-          s_val[i] = n.threshold;
-          uint k = 0x7fffffffu;
-          if (!n.split_type && n.feature >= 0) {
-            uint nbins = cut_counts[uint(n.feature)];
-            device const float* col = cuts + ulong(uint(n.feature)) * hist_bins;
-            uint lo = 0, hi = nbins;
-            while (lo < hi) {
-              uint mid = lo + ((hi - lo) >> 1);
-              if (fp32_less(col[mid], n.threshold)) lo = mid + 1;
-              else hi = mid;
-            }
-            if (lo + 1 < nbins && fp32_equal(col[lo], n.threshold)) k = lo;
+    tree_begin = tm.begin;
+    if (tm.outputs == 1u && tm.count > 0u) {
+      if (tm.count <= bp.tree_node_cap && tm.count <= 2048u) {
+        use_tg_cache = true;
+        bool bad = false;
+        if (bp.use_bin_nodes) {
+          for (uint i = tid; i < tm.count; i += 256u) {
+            PredictBinNode bn = bin_nodes[tree_begin + i];
+            s_nodes[i] = bn;
+            bad = bad || (bn.meta == 0xe0000000u);
           }
-          s_bcut[i] = (uint(n.default_left != 0) << 31) | k;
-        }
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (row >= p.rows) return;
-      uint cur = 0;
-      while (true) {
-        int feat = s_feat[cur];
-        if (feat < 0) break;
-        uint bcut = s_bcut[cur];
-        uint k = bcut & 0x7fffffffu;
-        bool go_left;
-        if (k != 0x7fffffffu) {
-          uint bin = load_bin(bins, ulong(uint(feat)) * p.rows + row, 0);
-          go_left = bin == 0xffffffffu ? bool(bcut >> 31) : bin <= k;
         } else {
-          float value = data[ulong(row) * p.cols + uint(feat)];
-          go_left = isnan(value) ? bool(bcut >> 31) : fp32_less(value, s_val[cur]);
+          for (uint i = tid; i < tm.count; i += 256u) {
+            PredictBinNode bn = pack_node_to_bin_node(nodes[tree_begin + i], cuts, cut_counts, bp.hist_bins);
+            s_nodes[i] = bn;
+            bad = bad || (bn.meta == 0xe0000000u);
+          }
         }
-        cur = go_left ? uint(s_left[cur]) : uint(s_right[cur]);
+        if (bad) atomic_store_explicit(&tg_fallback, 1u, memory_order_relaxed);
+      } else if (bp.use_bin_nodes == 1u && p.cols < 32768u && tm.count <= 16384u) {
+        use_dev_bin = true;
       }
-      ulong idx = ulong(row) * p.groups + group;
-      float sum = p.has_margin ? base_margin[ulong(row) * p.margin_groups + group] : base_score[group];
-      output[idx] = sum + s_val[cur] * 1.0f;
-      return;
     }
   }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (use_tg_cache && atomic_load_explicit(&tg_fallback, memory_order_relaxed)) use_tg_cache = false;
   if (row >= p.rows) return;
   ulong idx = ulong(row) * p.groups + group;
   float sum = p.has_margin ? base_margin[ulong(row) * p.margin_groups + group] : base_score[group];
+  if (use_tg_cache) {
+    output[idx] = sum + traverse_predict_bin_nodes(s_nodes, bins, data, row, p.rows, p.cols);
+    return;
+  }
+  if (use_dev_bin) {
+    output[idx] = sum + traverse_predict_bin_nodes(bin_nodes + tree_begin, bins, data, row, p.rows, p.cols);
+    return;
+  }
   for (uint t = p.tree_begin; t < p.trees; ++t) {
     TreeMeta tree = trees[t];
-    if ((tree.outputs == 1 && tree.group != group) || tree.round < p.begin || tree.round >= p.end) continue;
+    if ((tree.outputs == 1u && tree.group != group) || tree.round < p.begin || tree.round >= p.end) continue;
     uint node = leaf_index(DenseRow{data + ulong(row) * p.cols}, nodes, tree.begin, categories,
                            p.bin_partition ? category_bounds : nullptr);
-    float leaf = tree.outputs > 1 ? leaf_weights[tree.leaf_begin + ulong(nodes[tree.begin + node].right) * tree.outputs + group]
-                                 : nodes[tree.begin + node].leaf;
+    float leaf = tree.outputs > 1u ? leaf_weights[tree.leaf_begin + ulong(nodes[tree.begin + node].right) * tree.outputs + group]
+                                   : nodes[tree.begin + node].leaf;
     sum += leaf * (p.has_tree_weights ? weights[t] : 1.0f);
   }
   output[idx] = sum;

@@ -68,6 +68,46 @@ template<class Storage>
 inline void mass_atomic_float(Storage output, float value) {
   mass_atomic_bits(output, as_type<uint>(value));
 }
+// Exact SIMD-level mantissa aggregation before updating threadgroup mass.
+// Must be called uniformly by all 32 lanes of a SIMD group (pass 0 for
+// inactive lanes). Bit-identical to per-lane mass_atomic_bits for all float32.
+template<class Storage>
+inline void mass_simd_add(Storage output, uint bits) {
+  uint exponent = (bits >> 23) & 255u;
+  uint mantissa = (bits & 0x7fffffu) | (exponent ? 0x800000u : 0u);
+  uint shift = exponent ? exponent - 1u : 0u;
+  uint word = shift >> 5;
+  uint rem = shift & 31u;
+  uint wmin = simd_min(bits ? word : 0xffffffffu);
+  uint wmax = simd_max(bits ? word : 0u);
+  if (wmin == 0xffffffffu) return;
+  if (wmax - wmin <= 1u) {
+    uint lo = bits ? (mantissa << rem) : 0u;
+    uint hi = (bits && rem) ? (mantissa >> (32u - rem)) : 0u;
+    bool at_min = (word == wmin);
+    uint c0 = at_min ? lo : 0u;
+    uint c1 = at_min ? hi : lo;
+    uint c2 = at_min ? 0u : hi;
+    uint s0_lo = simd_sum(c0 & 0x07ffffffu);
+    uint s0_hi = simd_sum(c0 >> 27) + (s0_lo >> 27);
+    uint s1_lo = simd_sum(c1 & 0x07ffffffu);
+    uint s1_hi = simd_sum(c1 >> 27) + (s1_lo >> 27);
+    uint s2_lo = simd_sum(c2 & 0x07ffffffu);
+    uint s2_hi = simd_sum(c2 >> 27) + (s2_lo >> 27);
+    if (simd_is_first()) {
+      ulong v0 = (ulong(s0_hi) << 27) | ulong(s0_lo & 0x07ffffffu);
+      ulong v1 = ((ulong(s1_hi) << 27) | ulong(s1_lo & 0x07ffffffu)) + (v0 >> 32);
+      ulong v2 = ((ulong(s2_hi) << 27) | ulong(s2_lo & 0x07ffffffu)) + (v1 >> 32);
+      uint v3 = uint(v2 >> 32);
+      if (uint(v0)) mass_atomic_word(output, wmin, uint(v0));
+      if (uint(v1)) mass_atomic_word(output, wmin + 1u, uint(v1));
+      if (uint(v2)) mass_atomic_word(output, wmin + 2u, uint(v2));
+      if (v3) mass_atomic_word(output, wmin + 3u, v3);
+    }
+  } else if (bits) {
+    mass_atomic_bits(output, bits);
+  }
+}
 inline ObjectiveMass mass_rank(ObjectiveMass total, float alpha) {
   // All cumulative masses are integers, so comparison with alpha * total is
   // equivalent to comparison with its exact ceiling. Do not round a rank to f32.

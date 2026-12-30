@@ -14,15 +14,10 @@ inline ulong scalar_square_fast_bits(float weight, ulong widened_weight) {
   ulong product = ulong(mantissa) * mantissa;
   uint leading = uint(product >> 47);  // Exact product has 47 or 48 bits.
   uint shift = 23 + leading;
-  uint quotient = uint(product >> shift);
-  ulong remainder = product & ((1ul << shift) - 1);
-  ulong midpoint = 1ul << (shift - 1);
-  if (remainder > midpoint || (remainder == midpoint && (quotient & 1))) ++quotient;
-  uint exponent = 2 * (magnitude >> 23) - 127 + leading;
-  if (quotient & 0x1000000u) { quotient >>= 1; ++exponent; }
-  // The guard makes exponent lie in [1,253]. Encode the rounded float32 as
-  // binary64 directly, exactly as cox_float_bits does for a normal input.
-  return (ulong(exponent + 896) << 52) | (ulong(quotient & 0x7fffffu) << 29);
+  // Branchless RTNE: rounded lies in [2^23, 2^24]; adding to (exponent + 895) << 52
+  // carries bit 24 directly into the exponent when rounding overflows the significand.
+  ulong rounded = (product + ((1ul << (shift - 1)) - 1ul) + ((product >> shift) & 1ul)) >> shift;
+  return (ulong(2 * (magnitude >> 23) + 768 + leading) << 52) + (rounded << 29);
 }
 
 inline float scalar_gain_fast(ulong2 value, float weight, constant SplitParams& p) {

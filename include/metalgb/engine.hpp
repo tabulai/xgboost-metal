@@ -223,6 +223,12 @@ struct Prediction { Buffer values; std::vector<std::uint64_t> shape; };
 // GPU outputs of a committed GPU-driven tree whose host replay is deferred
 // (metal_async_rounds). The emitted Node table feeds the next round's margin
 // update; the replay of state/flags/history remains the model's only source.
+struct CsrMaskedCache {
+  u32 cols{0}, bins{0};
+  std::array<u32, 2> slots{0, 0};
+  std::array<Buffer, 2> histogram{}, bin_mask{};
+};
+
 struct GpuTreeRound {
   Buffer state, flags, history, nodes, meta;
   float eta{0};
@@ -230,6 +236,7 @@ struct GpuTreeRound {
   bool record_paths{true}, emit_nodes{true}, root_is_batch_only{false};
   Buffer unit_mismatch{}, screen_counters{};
   u32 unit_groups{0};
+  Buffer bin_nodes{}, categories{}, history_categories{};
   explicit operator bool() const { return static_cast<bool>(state); }
 };
 // Host assembly of a completed GPU-driven tree, shared by both round modes.
@@ -323,6 +330,7 @@ class Learner {
   std::vector<std::vector<std::uint8_t>> tree_workspace_inputs_;
   std::vector<std::vector<Buffer>> parallel_workspaces_;
   std::vector<std::vector<std::vector<std::uint8_t>>> parallel_workspace_inputs_;
+  std::vector<CsrMaskedCache> csr_masked_caches_;
   // Persistent per-round scratch (metal_round_buffers). Pooled buffers are
   // reused only when no host reference remains, so a margin buffer returned
   // to a caller is never rewritten.
@@ -339,7 +347,7 @@ class Learner {
   struct InFlightRound {
     std::unique_ptr<Command> command;
     std::vector<GpuTreeRound> trees;
-    Buffer batch_nodes, batch_metas;
+    Buffer batch_nodes, batch_metas, batch_bin_nodes;
   };
   std::deque<InFlightRound> inflight_;
   u32 async_tuning_round_{UINT32_MAX};
@@ -446,6 +454,8 @@ class Learner {
     Buffer csr_col_idx{}, csr_val{};
     Buffer bins{}, cuts{}, cut_counts{};
     u32 hist_bins{0};
+    Buffer bin_nodes{};
+    u32 tree_node_cap{0};
   };
   struct PredictionCache {
     std::weak_ptr<Matrix const> matrix;
