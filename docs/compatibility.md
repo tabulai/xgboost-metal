@@ -7,7 +7,10 @@ imply compatibility with every upstream feature.
 
 ## Changes for 3.6
 
-xgboost-metal 0.1.3 through 0.1.5 target the same XGBoost 3.6.0-dev snapshot.
+xgboost-metal 0.1.3 through 0.1.6 target the same XGBoost 3.6.0-dev snapshot.
+Version 0.1.6 speeds up tree training, especially for categorical and wide
+inputs. It also reduces the time needed to construct a `QuantileDMatrix`.
+
 Version 0.1.5 improves training, prediction, data ingestion and model I/O.
 It also defers loading optional dependencies until needed, so the first
 CSR export from a dense matrix can include the cost of importing SciPy.
