@@ -7,7 +7,10 @@ imply compatibility with every upstream feature.
 
 ## Changes for 3.6
 
-xgboost-metal 0.1.3 through 0.1.7 target the same XGBoost 3.6.0-dev snapshot.
+xgboost-metal 0.1.3 through 0.1.8 target the same XGBoost 3.6.0-dev snapshot.
+Version 0.1.8 automates wheel publication to PyPI. The Python API, Metal
+backend and model formats are unchanged from 0.1.7.
+
 Version 0.1.7 speeds up training with tree dropout (DART), multi-output
 trees and the `gblinear` booster. The Python API and model formats are unchanged.
 
